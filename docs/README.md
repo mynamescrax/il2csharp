@@ -10,6 +10,8 @@ sources are untouched by the move. All repo paths below are root-relative.
 
 - [Shift v31 overnight recovery: results and next batch](handoff-2026-11-27.md).
 
+- [Morning handoff: second gameplay-recovery campaign](handoff-2026-11-28.md) ? 61 complete methods, execution gates, measurements and open boundaries.
+
 - [Keep temporary .NET tool directories out of the Windows PATH](windows-dotnet-path.md) — machine setting, test-runner safeguard, and a one-test verification.
 - `docs/todo.md` — current work (codegen-intrinsic landing 1, r10
   promoted tree), validation status, next priorities, replacement
