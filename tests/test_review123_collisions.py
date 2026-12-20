@@ -8,24 +8,6 @@ proven per file against the metadata short-name table.
 """
 from il2cpp.csharp import collision_heads, strip_namespaces
 
-from test_game_goldens import game_decompiler  # noqa: F401 (fixture)
-import pytest
-
-
-@pytest.mark.game
-def test_fulldepth_generic_args_resolve(game_decompiler):
-    il, dec = game_decompiler
-    from il2cpp import Emitter
-    em = Emitter(il, None, with_bodies=False)
-    td = next(t for t in il.meta.typedefs
-              if (t.name or "") == "JsonSerializer"
-              and t.namespace == "Newtonsoft.Json")
-    out = []
-    em.emit_type(td, out)
-    hits = [l.strip() for l in out if "ErrorEventArgs> Error" in l]
-    assert hits, [l.strip()[:100] for l in out if "Error;" in l]
-    assert "EventHandler_1<Newtonsoft.Json.Serialization.ErrorEventArgs>" in hits[0]
-
 
 SHORT_TO_NS = {
     "Hashtable": {"System.Collections", "ExitGames.Client.Photon"},

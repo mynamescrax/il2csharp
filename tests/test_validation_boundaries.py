@@ -143,7 +143,9 @@ def test_full_snapshot_needs_explicit_untracked_ignored_destination(tmp_path):
     with pytest.raises(SystemExit, match='explicit'):
         snapshot_path(None, True)
     with pytest.raises(SystemExit):
-        snapshot_path(ROOT / 'tests/goldens_review84.json', True)
+        snapshot_path(ROOT / 'tests/goldens.json', True)
+    with pytest.raises(SystemExit):
+        snapshot_path(ROOT / 'pytest.ini', True)
     subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
     saved = tmp_path / 'tracked.json'
     saved.write_text('pins')

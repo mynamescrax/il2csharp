@@ -68,7 +68,7 @@ What gets resolved inside bodies:
 | icall thunk caches                | BSS cells caching `resolve_icall` results are recovered **by fill-site scan** (`lea rcx,[rel sig]; call resolve; mov [rel CELL],rax`): every cell maps to its managed method (2,285/2,285, nested `A/B::m` signatures included), cell reads carry the MethodDef into `_call` so the site renders on the ordinary resolved-call path (arity trim, arg typing, `ref`, sret) instead of `f(...) /*indirect*/(...)`; the lazy-fill guard is swallowed, stray `resolve_icall` calls render the resolved method, and indirect tail calls whose value is the return render `return <call>;` |
 | P/Invoke declarations (DllImport) | a `[DllImport]` method has no managed body: IL2CPP compiles it to a stub that caches the resolved function pointer in a RIP-relative cell (`mov rax,[cell]; test rax,rax; jne`) and passes a fully populated `PInvokeArguments` (module name + character length as UTF-16, entry point + length, calling convention, charset, parameter size, `isNoMangle`) to `il2cpp_codegen_resolve_pinvoke`, so the row prints the original `[System.Runtime.InteropServices.DllImport(...)] static extern ...;` instead of the marshalling plumbing (fixture: 1,944 of 1,951 flagged rows; `EntryPoint`/`CallingConvention`/`CharSet`/`ExactSpelling` print only when the binary recorded a value C# can spell, and `SetLastError` is not a struct field at all, so it is unrecoverable) |
 | static inner-component reads      | static value-type storage in the blob is unboxed, so `[blob + fieldBase + inner]` resolves through the owning field's own value type (`typeof(Vector3).zeroVector.z`, `simpleVert.normal.y`); nested layouts recurse (UIElements `BindingId` = nested `PropertyPath` + `m_Path`, 0x98 bytes: `__static_N` 1,906 -> 273), and valuetype-underlying GENERICINST statics reconstruct their inflated layout from the open def + class args (`TMP_TextProcessingStack<MaterialReference>` = 0x58, proven by the cctor copy and the next static's offset: genericinst-vt 25 -> 0, honest tokens 62 -> 24) |
-| delegate calls                    | `d.invoke_impl(d.method_code, <args>, d.method, d.invoke_impl)` folds to `d.Invoke(<args>)` with the receiver's concrete generic args substituted (626 -> 3, the residue genuinely untyped); cached-delegate backers fold to `T objA = CACHE ?? (CACHE = new T(a1, a2));` once the join-edge phi copies sit before the fork (fix 75/75b, in flight -- see `docs/archive/batches-c.md` §0as) |
+| delegate calls                    | `d.invoke_impl(d.method_code, <args>, d.method, d.invoke_impl)` folds to `d.Invoke(<args>)` with the receiver's concrete generic args substituted; cached-delegate backers fold to `T objA = CACHE ?? (CACHE = new T(a1, a2));` once the join-edge phi copies sit before the fork |
 | struct returns (sret)             | Win64/MSVC returns structs of size 1/2/4/8 by value and everything else through a hidden first-argument buffer (sizes from `typeDefinitionsSizes`, 16,916/16,916 exact); entry setup, arg hinting/positioning and the resolved-call arity trim all count that slot, so `get_position()`-style getters stop printing a bogus argument |
 | jump tables                       | decode-window proof pass (70KB methods keep their tables) + one-`lea`-per-function reuse walk + sparse group-table case maps + no case renumbering on throw-stub pruning: switches 559 -> 758, `no_lea` never a real bucket; small (<=2-label) switches render as if/else, flat `==`-chains of 3+ arms synthesize `switch` (+40) |
 | flag conditions / movzx masks     | `flags` stamps its writing instruction: JS/JNS after TEST and JP after SSE compares render `x < 0` / NaN checks (`unknown` conditions -51.5%), unmodelled writers degrade to `unknown` instead of naming stale text; `& 0xFF/*z*/` masks strip via a literal-aware paren walk with mandatory-delimiter checks (14,365 -> 0) |
@@ -351,54 +351,16 @@ compilation checks in the [README](../README.md#testing) separately.
 
 ## Validation
 
-Gates at the r10 tree (historical; current suite and compile-gate
-numbers are at the top of `docs/todo.md`): **1253 tests (1027 portable + 226 game)**;
-a strict 11,183-file/114,458-body build with no failures or fallbacks; a
-0-error syntax parse of every C# file; and a paired 116,178-method direct
-sweep with 0 crashes and structural metrics unchanged (into_block
-8,075/2,046, identical to r9). Exact reports: `validation_reports/
-promotion_r10.json` (promotion proof, aggregate `b0c87509…b9fe`, 0
-mismatches), `validation_reports/audit_batch3.json` (landing evidence),
-and the older `review84`/`review123` sets plus `promotion_r9.json` for
-history. At Review 84 the same strict build held with **358 tests**.
+The corpus checks take different inputs:
 
-The two corpus checks take different inputs:
-
-- **tree-sitter parse gate** (`work/lib/ts_gate.py`; the portable
-  equivalent is `tools/validate_corpus.py parse`): parses every
-  emitted `.cs` with the tree-sitter C# grammar and counts ERROR /
-  MISSING nodes per line. Historical numbers (Review-77 source, Shift At
-  Midnight): **0 bad files / 0 ERROR / 0 MISSING across 11,107
-  files** -- the first fully clean parse landed at batch 53
-  (`b63_out1`), when the CFG block cap 1500 -> 3000 let the two
-  long-standing TextMeshPro cfg-too-large fallbacks lift structurally;
-  held through batches 74 (and still 0/0/0 at `b76_out1`, `work/artifacts/ts_gate_b76_out1.txt`).
-  Trajectory: 708/2,261/487 when the gate first ran, 302/427/210 at batch 18, 183/118/193 at batch 19, 16/15/2
-  at batch 22, 2/2,206/4 at batch 52, 0/0/0 since batch 53 (see
-  `docs/archive/batches-a.md`–`batches-e.md` for the batch-by-batch numbers). This is the gate that sees what brace
-  counting can't: bare `do { }` without a `while` closer,
-  `try { } else { }`, NUL bytes and `...` inside statements, missing
-  call parens, `|`/`@`/`.` in identifiers, and unlexable literals
-  (`inf.0d`, `nanf`). A clean gate only proves nothing is
-  unparseable, never that nothing is wrong -- the golden snapshots,
-  the sweep and reading real output carry the rest.
-- **per-method structural sweep** (`work/lib/sweep_1a_audit.py`; the portable
-  equivalent is `tools/validate_corpus.py sweep`): literal-aware
-  brace balance, dangling gotos, goto-into-block, empty args, follower,
-  crashes. Review-77 source: **crashes 0/116,178, brace 0,
-  into_block 13,642 (2,997 methods)** under the new validator
-  (13,518/2,979 under `sweep_1a_audit.py` -- different tool, not a
-  regression; the funnel-blocked residue kept honest; batch 43's tail
-  duplication recovered half of batch 42's un-hoists).
-  Batch 75 source-only sweep (`work/sweep_b75.log`, fix 75 only):
-  13,518/2,979, lines +71,345; internal detail is in `docs/archive/`.
-  Golden snapshots (`work/lib/test_goldens.py`, 50 bodies): 50/50 at the
-  gated `b73_out1` build (regenerated; fix-75's 8 phi-placement
-  renumberings read, `docs/archive/batches-c.md` §0as); `tests/` holds the portable 64-snapshot
-   suite (MethodDef-keyed) added in Review 77 (now 64 in `tests/goldens_review84.json`, 56 unchanged from Review 83
-   at the Review 84 promotion; Reviews 85–89 regenerated with only name-only deltas;
-   fix 97 regenerated with declaration-only deltas (24 snapshots, all bare→typed
-   declarations); fix 97e regenerated with 0 body changes).
+- **tree-sitter parse gate** (`tools/validate_corpus.py parse`): parses every
+  emitted `.cs` with the tree-sitter C# grammar and counts ERROR / MISSING
+  nodes per line (catching bare `do { }` without `while`, `try { } else { }`,
+  NUL bytes, missing call parens, illegal identifiers and unlexable literals).
+  A clean parse proves only syntax validity, never semantic equivalence.
+- **per-method structural sweep** (`tools/validate_corpus.py sweep`): lifts
+  every method in memory and checks literal-aware brace balance, dangling
+  gotos, duplicate labels, goto-into-block, empty arguments and lift crashes.
 
 `parse` reads an emitted tree. `sweep` needs the metadata and binary and
 lifts methods in memory. Both return a nonzero status on a structural failure.
@@ -420,19 +382,10 @@ Ordered by how much they cost readability:
 1. **Unresolved addresses.** Function pointers, unrecognized initialization
    cells and read-only tables can remain as `data_` names. An image base
    alone does not identify an invoker table.
-2. **SEH, round four.** try/catch/finally lands (see the table), the
-   compressed IP2State stream is decoded for exactly-one-span trys
-   (most of them), and independent try regions in one method render as
-   independent clauses instead of only the first. Still open: a
-   region's close point occasionally lands on an `if`/`else` merge
-   point and renders invalid `try { } else { }` (the `try { } else { }`
-   shape is now 0 sites tree-wide; one switch-reached +3-open artifact
-   survives in CustomAttributeTypedArgument.ToString — see `docs/reference.md` §6,
-   Known artifacts); multi-span trys (reached from
-   more than one switch/goto entry point) still use the structural
-   open/close scan rather than exact data — recovering them needs the
-   pad's own continuation address, not a heuristic; the catch variable
-   is unnamed (the clause header types it; the body's uses render raw).
+2. **SEH, round four.** `try`/`catch`/`finally` recovers for single-span
+   protected regions and independent try regions in one method. Multi-span
+   trys reached from multiple switch/goto entry points still rely on
+   structural open/close scans, and the catch variable itself is unnamed.
 3. **Enumerator-based foreach** (needs state machines); the array-index
    shape and the `is`-pattern landed.
 4. **Stack frames.** RSP and verified RBP frame aliases share one offset
@@ -455,8 +408,7 @@ Ordered by how much they cost readability:
    bounds-checked element address). Open slices: bounds `&arr[i]`
    render, multi-parameter dispatch, untyped-R9 sites,
    single-field-struct returns, non-newarr klass provenance,
-   generic-instance/nested-array elements, field-store identity. Live
-   status and counts in `docs/todo.md`.
+   generic-instance/nested-array elements, field-store identity.
 
 The lifter leaves imperative loops and tuple assignments explicit. It
 cannot tell whether the original source used LINQ, tuple deconstruction

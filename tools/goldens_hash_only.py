@@ -3,12 +3,11 @@
 Local full snapshots contain game-derived code. This
 transform keeps every pin (mi, va, type, name, focus, fixture hashes) and
 replaces each `body` list with its sha256 over "\\n".join(body) plus a line
-count, so `tests/test_game_goldens.py` can still verify a body it can lift
-when the full file is absent.
+count, so a hash-only snapshot can verify lifted bodies without shipping source.
 
 Usage:
     python tools/goldens_hash_only.py work/review.full.json \
-        --output path/to/goldens_review84.json
+        --output path/to/goldens.json
 
 Refuses to overwrite its input.
 """

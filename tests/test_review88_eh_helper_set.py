@@ -30,8 +30,6 @@ screen the per-method evidence and the program-wide set alike.
 """
 import types
 
-import pytest
-
 from il2cpp import Decompiler
 
 # sub rsp,28h; add rsp,28h; ret; int3 padding -- ordinary code, it returns
@@ -152,79 +150,3 @@ def test_acceptance_rule_stays_decisive():
     # -- a coin flip that decides `throw;` against `throw x;`.
     assert Decompiler._EH_HELPER_MIN_WITNESSES >= 25
     assert Decompiler._EH_HELPER_MIN_DOMINANCE >= 4
-
-
-# --- native fixtures: the real binary -----------------------------------
-
-import il2cpp as I  # noqa: E402
-from test_game_goldens import game_decompiler  # noqa: E402,F401
-
-RETHROW_HELPER = 0x180435740          # 3403 rethrow witnesses vs 126 raise
-RAISE_HELPER = 0x180435670            # 183 raise witnesses vs 25 rethrow
-METADATA_INIT_THUNK = 0x180435420     # jmp -> il2cpp_codegen_initialize_...
-RAISE_IOOR = 0x1804356A0              # raise_IndexOutOfRangeException
-RAISE_NRE = 0x1804356B0               # raise_NullReferenceException
-RETURNING_HIGH_WITNESS = 0x180002650  # 45 methods taught it; it returns
-TRACE_EVENT_TYPE = 77946              # GetTraceEventType, no EH pads
-
-
-def _fresh(il):
-    return Decompiler(I.Lifter(il))
-
-
-def _body(dec, il, mi):
-    m = il.meta.methods[mi]
-    return dec.lift_method(m, il.meta.typedefs[m.declaring])
-
-
-@pytest.mark.game
-def test_proven_set_is_the_decisively_witnessed_pair(game_decompiler):
-    il, _ = game_decompiler
-    dec = _fresh(il)
-    _body(dec, il, TRACE_EVENT_TYPE)   # any lift builds the set once
-    assert dec.L.eh_helper_set == {
-        RETHROW_HELPER: "rethrow_va",
-        RAISE_HELPER: "raise_va",
-    }
-
-
-@pytest.mark.game
-def test_runtime_plumbing_is_rejected_on_the_real_binary(game_decompiler):
-    _, dec = game_decompiler
-    for va in (METADATA_INIT_THUNK, RAISE_IOOR, RAISE_NRE,
-               RETURNING_HIGH_WITNESS):
-        assert dec._eh_helper_ok(va) is False, hex(va)
-    for va in (RETHROW_HELPER, RAISE_HELPER):
-        assert dec._eh_helper_ok(va) is True, hex(va)
-
-
-@pytest.mark.game
-def test_returning_target_is_detected_from_its_own_bytes(game_decompiler):
-    _, dec = game_decompiler
-    assert dec._eh_helper_returns(RETURNING_HIGH_WITNESS) is True
-    assert dec._eh_helper_returns(RETHROW_HELPER) is False
-
-
-@pytest.mark.game
-def test_named_raisers_keep_their_evidence_derived_names(game_decompiler):
-    _, dec = game_decompiler
-    names = dec.L.rt_names
-    assert (names.get(RAISE_IOOR) or "").startswith("raise_")
-    assert (names.get(RAISE_NRE) or "").startswith("raise_")
-
-
-@pytest.mark.game
-def test_metadata_init_is_not_flattened_to_a_throw(game_decompiler):
-    # This method has no EH pads, so only the program-wide set can render a
-    # throw in it at all. The first draft printed three bare `throw;` here,
-    # each one eating an il2cpp_codegen_initialize_runtime_metadata call,
-    # while the one genuine win is the raise helper at the end.
-    il, _ = game_decompiler
-    dec = _fresh(il)
-    body = _body(dec, il, TRACE_EVENT_TYPE)
-    # fix 125/126 re-pin (reviewed): the init statement itself is no longer
-    # emitted, so the guard is now that nothing became a bare `throw;` and the
-    # one genuine throw keeps its concrete exception.
-    assert [ln for ln in body if ln.strip() == "throw;"] == []
-    assert any(ln.strip().startswith("throw ") for ln in body)
-    assert any("new System.ArgumentOutOfRangeException(\"level\")" in ln for ln in body)

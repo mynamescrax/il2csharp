@@ -19,7 +19,7 @@ else:
     from goldens_hash_only import body_digest, hash_only
 
 
-DEFAULT_OUTPUT = Path(__file__).resolve().parents[1] / 'tests/goldens_review84.json'
+DEFAULT_OUTPUT = Path(__file__).resolve().parents[1] / 'tests/goldens.json'
 
 
 def snapshot_path(output, full):

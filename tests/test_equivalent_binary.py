@@ -1,4 +1,3 @@
-import os
 from dataclasses import replace
 from struct import pack, pack_into
 from types import SimpleNamespace as NS
@@ -134,18 +133,3 @@ def test_closed_public_by_value_signature_is_required(obj, field, value):
     meta = lift.il.meta
     setattr({'param': meta.params[1], 'method': meta.methods[0], 'type': meta.typedefs[0]}[obj], field, value)
     assert equivalent_binary(lift, HELPER, TY) is None
-
-
-@pytest.mark.game
-def test_exact_downstream_helper():
-    from il2cpp.cli import _load_runtime
-    from tools.corpus_common import sha256
-
-    metadata, binary = (os.getenv('IL2CSHARP_'+v) for v in ('METADATA', 'BINARY'))
-    if (not metadata or not binary or sha256(metadata) != 'bd92f36e124ec3b236ef6bc3ead42eed3c322b15f403ecdc078f7c8dee5c75e1'
-            or sha256(binary) != '163982a57e2e6e4c8f4558f6e968e9ba73e422d9b736cb4efef1e0674d5ab806'):
-        pytest.skip('requires the second Shift v31 build')
-    meta, il = _load_runtime(metadata, binary, False)
-    method = meta.methods[55788]
-    ty = il.types[meta.typedefs[method.declaring].byval]
-    assert equivalent_binary(Lifter(il), 0x1804fe6e0, ty) is method

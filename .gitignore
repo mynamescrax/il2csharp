@@ -53,12 +53,8 @@ il2csharp_out*/
 *_dbg/
 *.zip
 
-# validation_reports: keep summaries/verification + SHA256SUMS, ignore big blobs
+# Large report / snapshot artifacts (keep local, never track)
 *.tail-args.jsonl.gz
 *.full.json
 *.methods.jsonl.gz
 *.log.gz
-validation_reports/**/output_changes.diff.gz
-validation_reports/**/*comparison.json
-validation_reports/**/output_audit.json
-validation_reports/**/*_vs*.json

@@ -5,19 +5,6 @@ Windows x64 method bodies from `GameAssembly.dll`. With other supported
 64-bit binaries, including `libil2cpp.so`, use `--probe` to inspect the
 registrations or `--decls-only` to recover declarations.
 
-**Historical fixture results (2026-11-26):** On the second *Shift At Midnight* v31 build,
-the strict game-script rebuild lifted 6,791 bodies into 503 files with no
-failures or fallbacks. All files passed the syntax gate. That census
-still has **360 unresolved shared calls** and **3,125 `object objN`
-declarations**. See [recovery notes and compiled behavior checks](docs/todo.md#shift-at-midnight-second-v31-build-2026-11-25).
-
-**Promoted fixture: r11 (2026-10-01).** 1435 tests passed (1197 portable + 238 game
-fixture-backed); the strict build covers 11,183 files / 114,458 bodies with
-0 failures or structured fallbacks; the brace audit and the tree-sitter
-parse gate are clean. The recovered game **does not yet compile** — clean
-parsing and passing tests are not semantic equivalence. Current work and
-the remaining compiler backlog live in [`docs/todo.md`](docs/todo.md).
-
 ## Example
 
 Recovered calls retain their managed names when the target is known:
@@ -146,7 +133,7 @@ Full mapping with ground-truth notes:
 5. **Emitter** writes one file per type plus project files and JSON maps.
 
 Architecture details: [`CLAUDE.md`](CLAUDE.md) and
-[`docs/reference.md`](docs/reference.md).
+[`docs/construct-mapping.md`](docs/construct-mapping.md).
 
 ## Project layout
 
@@ -154,25 +141,21 @@ Architecture details: [`CLAUDE.md`](CLAUDE.md) and
 il2csharp.py        CLI launcher
 il2cpp/             the package: metadata/binary frontends, runtime,
                     lifter/, dec/ pipeline, emitter/headers/cli
-tests/              portable unit tests + fixture-backed regressions
-tools/              inspect_methods.py, validate_corpus.py, validator kit
-docs/               reference docs, review log, public-release checklist
-validation_reports/ frozen gate evidence
+tests/              portable unit and compiled-behavior test suite
+tools/              inspect_methods.py, validate_corpus.py, compile_gate.py, etc.
+docs/               construct mapping and environment notes
 ```
 
-`final_out/` (last promoted output), `testgame/` (licensed fixture) and
-`work/` (probes and gates) are local-only and git-ignored; a fresh clone
-contains the decompiler, tests, tools and docs. See
-[`docs/public_release.md`](docs/public_release.md) for the fixture rules
-and the 2026-09-28 history-scrub record.
+`final_out/`, `testgame/` and `work/` are local-only and git-ignored; a fresh
+clone contains only the decompiler, tests, tools and docs. Never commit or
+redistribute licensed game data or decompiled output.
 
 ## Testing
 
 ```text
 python -m pip install -r requirements-dev.txt
-python -m pytest -q tests/test_demo.py  # end-to-end, no game
-python -m pytest -q -m "not game"   # portable
-python -m pytest -q                 # + fixture-backed (needs testgame/)
+python -m pytest -q tests/test_demo.py  # fast end-to-end demo check
+python -m pytest -q                     # full portable suite
 ```
 
 The demo tests compare serial and parallel output byte-for-byte and check
@@ -201,14 +184,9 @@ the sweep to fail. The syntax gate runs the Roslyn parser without
 building the generated projects. The compilation check combines sources
 into one diagnostic assembly and never runs the recovered code.
 
-Latest r11 evidence: `validation_reports/promotion_r11.json` (aggregate
-`735f2e9a…1707f`, 0 mismatches); r10 audit evidence: `validation_reports/audit_batch3.json`.
-Gate history and methodology: [`docs/reference.md`](docs/reference.md).
-
 ## Limitations
 
 * A successful lift does not guarantee compilable or equivalent C#.
-  See `docs/todo.md` for the remaining compiler errors on historical builds.
   The Roslyn gate reports syntax errors separately from binding diagnostics.
 * A shared body can have several valid owners. Some complete leaf operations
   can be expressed directly. Other unresolved calls keep a

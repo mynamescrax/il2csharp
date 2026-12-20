@@ -6,5 +6,6 @@ tools/**/*.py text eol=lf
 tools/**/*.cs text eol=lf
 .gitignore text eol=lf
 .gitattributes text eol=lf
+pytest.ini text eol=lf
 *.md text eol=lf
 requirements*.txt text eol=lf
