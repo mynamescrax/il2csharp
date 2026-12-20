@@ -53,28 +53,91 @@ class Emitter(_ConstructorMixin):
         self._ctor_targets = {}
 
     # -- type header ------------------------------------------------------
-    def _type_generic_params(self, td: TypeDef) -> str:
-        """`<T, ...>` from the typedef's generic container, else ''."""
-        # A nested container holds mirrored owner parameters plus its
-        # own trailing ones: declare only the own suffix (possibly none).
-        # Unprovable splits keep the legacy full-container rendering.
+    def _type_gparam_rows(self, td: TypeDef):
+        """Generic parameter rows owned by `td` itself (excluding mirrored outer ones)."""
+        if td.generic_container == -1 or td.is_enum:
+            return []
+        gc = self.meta.generic_containers[td.generic_container]
+        rows = [self.meta.generic_parameters[gc[3] + k]
+                for k in range(gc[1]) if gc[3] + k < len(self.meta.generic_parameters)]
         try:
             if self.il._nested_owner(td.index) is not None:
                 own = self.il._nested_own_params(td)
                 if own is not None:
-                    return '<%s>' % ', '.join(own) if own else ''
+                    return rows[len(rows) - len(own):] if own else []
         except Exception:
             pass
-        gparams = ''
-        if td.generic_container != -1 and not td.is_enum:
-            gc = self.meta.generic_containers[td.generic_container]
-            gp = []
-            for k in range(gc[1]):
-                gi = gc[3] + k
-                if gi < len(self.meta.generic_parameters):
-                    gp.append(safe_ident(self.meta.generic_parameters[gi][1]))
-            gparams = '<%s>' % ', '.join(gp) if gp else ''
-        return gparams
+        return rows
+
+    def _method_gparam_rows(self, m: MethodDef):
+        if m.generic_container == -1:
+            return []
+        gc = self.meta.generic_containers[m.generic_container]
+        return [self.meta.generic_parameters[gc[3] + k]
+                for k in range(gc[1]) if gc[3] + k < len(self.meta.generic_parameters)]
+
+    @staticmethod
+    def _format_gparams(rows, *, variance=False) -> str:
+        if not rows:
+            return ''
+        parts = []
+        for gp in rows:
+            name = safe_ident(gp[1])
+            prefix = ''
+            if variance and len(gp) > 5:
+                v = gp[5] & 3
+                if v == 1:
+                    prefix = 'out '
+                elif v == 2:
+                    prefix = 'in '
+            parts.append(prefix + name)
+        return '<%s>' % ', '.join(parts)
+
+    def _where_clauses(self, rows) -> str:
+        """Render C# `where T : ...` clauses from metadata flags and constraints."""
+        if not rows:
+            return ''
+        cs_table = getattr(self.meta, 'generic_parameter_constraints', ())
+        clauses = []
+        for gp in rows:
+            if len(gp) < 6:
+                continue
+            _, raw_name, cstart, ccount, _, flags = gp
+            name = safe_ident(raw_name)
+            is_struct = bool(flags & 0x08)
+            is_class = bool(flags & 0x04) and not is_struct
+            has_new = bool(flags & 0x10) and not is_struct
+            base_cs, other_cs = [], []
+            if ccount > 0 and 0 <= cstart <= len(cs_table) - ccount:
+                for ti in cs_table[cstart:cstart + ccount]:
+                    ct = self.il.types[ti] if 0 <= ti < len(self.il.types) else None
+                    if ct is None:
+                        continue
+                    te = self.il._type_enum(ct)
+                    if te == 0x1c:  # System.Object
+                        continue
+                    tn = self.il.type_name(ct)
+                    if is_struct and tn == 'System.ValueType':
+                        continue
+                    ctd = self.il.td_of_ty(ct) if te in (0x12, 0x15) else None
+                    if (ctd is not None and 0 <= ctd < len(self.meta.typedefs) and
+                            not (self.meta.typedefs[ctd].flags & 0x20)):
+                        base_cs.append(tn)
+                    else:
+                        other_cs.append(tn)
+            items = []
+            if is_struct:
+                items.append('struct')
+            elif base_cs:
+                items.extend(base_cs)
+            elif is_class:
+                items.append('class')
+            items.extend(other_cs)
+            if has_new:
+                items.append('new()')
+            if items:
+                clauses.append('where %s : %s' % (name, ', '.join(items)))
+        return ' ' + ' '.join(clauses) if clauses else ''
 
     _arity_qualifier_cache = None
 
@@ -300,7 +363,8 @@ class Emitter(_ConstructorMixin):
             if f & 0x100:
                 kw = vis + 'sealed ' + kw[len(vis):]
         name = td.name
-        gparams = self._type_generic_params(td)
+        grows = self._type_gparam_rows(td)
+        gparams = self._format_gparams(grows, variance=bool(td.flags & 0x20))
         base = []
         if td.parent >= 0 and not td.is_enum and not td.is_valuetype \
                 and not (td.flags & 0x20):
@@ -328,6 +392,7 @@ class Emitter(_ConstructorMixin):
         hdr = '%s %s%s%s' % (kw, safe_ident(sanitize(name)), gparams, ebase if td.is_enum else '')
         if base:
             hdr += ' : ' + ', '.join(base)
+        hdr += self._where_clauses(grows)
         lines.append(hdr)
         return lines
 
@@ -511,6 +576,8 @@ class Emitter(_ConstructorMixin):
                 # an overridable C# member; it is not a sealed override.
         rt = self.il.types[m.return_type] if 0 <= m.return_type < len(self.il.types) else None
         rtname = self.il.type_name(rt) if rt else 'void'
+        if rt and rt[1] & (1 << 29):
+            rtname = 'ref ' + rtname
         # explicit-interface `IFoo.Bar`: escape the member component only.
         # The qualifier keeps its generic structure: a blanket sanitize()
         # here would eat the commas (`IDictionary<TKey, TValue>`), so split
@@ -523,15 +590,8 @@ class Emitter(_ConstructorMixin):
             name = sanitize_qualifier(self._arity_qualifier(qual, td)) + '.' + safe_ident(raw)
         else:
             name = safe_ident(raw)
-        gp = ''
-        if m.generic_container != -1:
-            gc = self.meta.generic_containers[m.generic_container]
-            gplist = []
-            for k in range(gc[1]):
-                gi = gc[3] + k
-                if gi < len(self.meta.generic_parameters):
-                    gplist.append(safe_ident(self.meta.generic_parameters[gi][1]))
-            gp = '<%s>' % ', '.join(gplist) if gplist else ''
+        grows = self._method_gparam_rows(m)
+        gp = self._format_gparams(grows)
         params = source_params(self.meta, m)
         ps = self._render_param_list(m, params)
         if m.name in ('op_Explicit', 'op_Implicit') and m.is_static \
@@ -562,7 +622,8 @@ class Emitter(_ConstructorMixin):
             mods += 'unsafe '
         if extern_:
             mods += 'extern '
-        return '%s%s %s%s(%s)' % (mods, rtname, name, gp, ', '.join(ps))
+        where = '' if explicit or 'override ' in mods else self._where_clauses(grows)
+        return '%s%s %s%s(%s)%s' % (mods, rtname, name, gp, ', '.join(ps), where)
 
     def _unity_serialized(self, td: TypeDef, field_name: str) -> bool:
         """[SerializeField]: a MonoBehaviour / ScriptableObject descendant.
@@ -675,14 +736,17 @@ class Emitter(_ConstructorMixin):
             rt = self.il.types[inv.return_type] \
                 if 0 <= inv.return_type < len(self.il.types) else None
             rtname = self.il.type_name(rt) if rt else 'void'
+            if rt and rt[1] & (1 << 29):
+                rtname = 'ref ' + rtname
             ps = []
             for p in source_params(self.meta, inv):
                 pt = self.il.types[p.type] \
                     if 0 <= p.type < len(self.il.types) else None
                 tn = self.il.type_name(pt) if pt else 'object'
                 ps.append('%s%s %s' % (parameter_modifier(pt), tn, safe_ident(p.name)))
-            nm = safe_ident(sanitize(td.name)) + \
-                self._type_generic_params(td)
+            grows = self._type_gparam_rows(td)
+            nm = safe_ident(sanitize(td.name)) + self._format_gparams(grows, variance=True)
+            where = self._where_clauses(grows)
             unsafe = 'unsafe ' if '*' in rtname or any(
                 '*' in p for p in ps) else ''
             out.append('')
@@ -691,8 +755,8 @@ class Emitter(_ConstructorMixin):
                 # qualified so the using tracker imports System; the file
                 # boundary strips it back when unambiguous.
                 out.append(pre + '[System.Serializable]')
-            out.append('%s%s%sdelegate %s %s(%s);' % (
-                pre, vis, unsafe, rtname, nm, ', '.join(ps)))
+            out.append('%s%s%sdelegate %s %s(%s)%s;' % (
+                pre, vis, unsafe, rtname, nm, ', '.join(ps), where))
             return True
         except Exception:
             return False
@@ -921,7 +985,10 @@ class Emitter(_ConstructorMixin):
         if getter is None:
             return 'object'
         t = self.il.types[getter.return_type] if 0 <= getter.return_type < len(self.il.types) else None
-        return self.il.type_name(t) if t else 'object'
+        if not t:
+            return 'object'
+        name = self.il.type_name(t)
+        return 'ref ' + name if t[1] & (1 << 29) else name
 
     def render_params(self, m: MethodDef) -> str:
         params = source_params(self.meta, m)

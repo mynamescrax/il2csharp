@@ -505,7 +505,8 @@ class _RegistrationMixin:
         for label, indices in (
                 ('return', (m.return_type for m in meta.methods)), ('parameter', (p.type for p in meta.params)),
                 ('field', (f.type for f in meta.fields)), ('event', (e[1] for e in meta.events)),
-                ('interface', meta.interfaces)):
+                ('interface', meta.interfaces),
+                ('constraint', getattr(meta, 'generic_parameter_constraints', ()))):
             for row, index in enumerate(indices):
                 if not 0 <= index < len(types) or types[index] is None:
                     raise ValueError('invalid %s type index %d at row %d' % (label, index, row))

@@ -140,3 +140,62 @@ def test_property_staticness():
     out2 = []
     e2.emit_property(td2, out2, "    ", ("P", 0, -1, 0, 0), None)
     assert "static" in out2[0] and "get;" in out2[0]
+
+
+def test_generic_variance_and_where_constraints():
+    e = make_emitter()
+    # Types: 0=object, 1=ValueType, 2=BaseClass, 3=IFlag, 4=IEquatable_1<T>
+    e.meta.typedefs = [
+        td_base(index=0, name="Object", flags=1),
+        td_base(index=1, name="ValueType", flags=1),
+        td_base(index=2, name="Record", flags=1),
+        td_base(index=3, name="IFlag", flags=0x21),
+        td_base(index=4, name="IEquatable`1", flags=0x21),
+    ]
+    names = {0: "object", 1: "System.ValueType", 2: "Demo.Record", 3: "Demo.IFlag", 4: "System.IEquatable_1<T>"}
+    e.il.types = [(0, 0x1c << 16), (1, 0x12 << 16), (2, 0x12 << 16), (3, 0x12 << 16), (4, 0x15 << 16)]
+    e.il.type_name = lambda t: names.get(t[0], "T") if t else "object"
+    e.il._type_enum = lambda t: (t[1] >> 16) & 0xFF
+    e.il.td_of_ty = lambda t: t[0] if t and ((t[1] >> 16) & 0xFF) in (0x12, 0x15) else None
+    e.meta.generic_parameter_constraints = [3, 2, 1, 4, 0]
+    # Interface: <out T, in U> where T : class where U : Demo.Record, Demo.IFlag, new()
+    # Notice constraint order in metadata puts interface (3) before base class (2): emitter must order base first.
+    e.meta.generic_containers = [(10, 2, 0, 0), (11, 1, 0, 2), (12, 1, 1, 3)]
+    e.meta.generic_parameters = [
+        (0, "T", 4, 1, 0, 1 | 4),       # out T : class (System.Object constraint skipped)
+        (0, "U", 0, 2, 1, 2 | 4 | 16),  # in U : Record, IFlag, new() (class omitted with base class)
+        (1, "T", 2, 2, 0, 8 | 16),      # struct + new() -> struct, IEquatable_1<T> (ValueType & new() omitted)
+        (2, "V", 0, 1, 0, 16),          # method param: where V : IFlag, new()
+    ]
+    iface = td_base(index=10, name="IPipe`2", flags=0x21, generic_container=0)
+    assert e.type_decl_line(iface) == [
+        "public partial interface IPipe_2<out T, in U> where T : class where U : Demo.Record, Demo.IFlag, new()"
+    ]
+    # Class must ignore variance bits even if present.
+    cls = td_base(index=10, name="Pipe`2", flags=1, generic_container=0)
+    assert e.type_decl_line(cls) == [
+        "public partial class Pipe_2<T, U> where T : class where U : Demo.Record, Demo.IFlag, new()"
+    ]
+    # Struct constraint omits System.ValueType and redundant new().
+    st = td_base(index=11, name="Box`1", flags=1, generic_container=1)
+    st.is_valuetype = True
+    assert e.type_decl_line(st) == [
+        "public partial struct Box_1<T> where T : struct, System.IEquatable_1<T>"
+    ]
+    # Delegate preserves variance and where clauses.
+    inv = NS(name="Invoke", is_static=False, return_type=0, flags=0x46, declaring=10,
+             generic_container=-1, parameter_start=0, ps=[P(0, "x")])
+    e._delegate_invoke = lambda td: inv
+    out = []
+    assert e.emit_delegate(cls, out, "    ") is True
+    assert out[1] == "    public delegate object Pipe_2<out T, in U>(object x) where T : class where U : Demo.Record, Demo.IFlag, new();"
+    # Generic method emits where on virtual/normal, omits on override and explicit impl.
+    m_virt = NS(name="Wrap", is_static=False, return_type=0, flags=0x146, declaring=10,
+                generic_container=2, parameter_start=0, ps=[])
+    m_over = NS(name="Wrap", is_static=False, return_type=0, flags=0x46, declaring=10,
+                generic_container=2, parameter_start=0, ps=[])
+    m_expl = NS(name="IFoo.Wrap", is_static=False, return_type=0, flags=0x161, declaring=10,
+                generic_container=2, parameter_start=0, ps=[])
+    assert e.method_sig(m_virt, cls) == "public virtual object Wrap<V>() where V : Demo.IFlag, new()"
+    assert e.method_sig(m_over, cls) == "public override object Wrap<V>()"
+    assert e.method_sig(m_expl, cls) == "object IFoo.Wrap<V>()"

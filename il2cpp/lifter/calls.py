@@ -428,7 +428,7 @@ class _CallsMixin:
             return None
         return sg[1]
 
-    def _emit_tail(self, ip, call, asm, void=False, marker=True):
+    def _emit_tail(self, ip, call, asm, void=False, marker=True, ref_return=False):
         """Emit a tail call, honoring a void caller. -- fix 95
 
         `void` is the callee-side proof the existing tails already
@@ -438,6 +438,8 @@ class _CallsMixin:
         """
         if void or self._caller_is_void():
             self.emit(ip, '%s; return;' % call, asm)
+        elif ref_return:
+            self.emit(ip, 'return ref %s;%s' % (call, ' /* tail */' if marker else ''), asm)
         elif marker:
             self.emit(ip, 'return %s; /* tail */' % call, asm)
         else:
@@ -956,7 +958,13 @@ class _CallsMixin:
         if info and info[0] == 'method':
             call, method = self._tail_generic_call(self._info_name(info), info[1], args, exprs, direct_target=target)
             rt = self.il.types[method.return_type] if 0 <= method.return_type < len(self.il.types) else None
-            self._emit_tail(ip, call, asm, void=self.il._type_enum(rt) == 1)
+            cm = getattr(self, '_current_method', None)
+            crt = self.il.types[cm.return_type] if cm and 0 <= cm.return_type < len(self.il.types) else None
+            closed = getattr(self.il, '_closed_type_key', None)
+            ref_ret = bool(closed and crt and crt[1] & (1 << 29) and rt and rt[1] & (1 << 29) and
+                           (k := closed((crt[0], crt[1] & ~(1 << 29)))) and
+                           k == closed((rt[0], rt[1] & ~(1 << 29))))
+            self._emit_tail(ip, call, asm, void=self.il._type_enum(rt) == 1, ref_return=ref_ret)
             return
         name = hidden[0] if hidden else self._call_name(target)
         if name == 'il2cpp_runtime_class_init' and target not in getattr(self, 'rt_class_result', ()):
@@ -2041,10 +2049,13 @@ class _CallsMixin:
         if not cache[target] or not arg_exprs:
             return None
         value = arg_exprs[0]
-        if value is None or value._unk or value.kind not in (
-                'obj', 'int', 'str', 'arr', 'local', '?') \
-                or not value.text or value.text.startswith('&') \
-                or not self._IDENTITY_PURE_ARG.fullmatch(value.text):
+        if value is None or value._unk or not value.text:
+            return None
+        if value.kind == 'byref':
+            if not (value.text.startswith('&') and value.text[1:] in getattr(self, '_ref_params', ())):
+                return None
+        elif (value.kind not in ('obj', 'int', 'str', 'arr', 'local', '?') or
+              value.text.startswith('&') or not self._IDENTITY_PURE_ARG.fullmatch(value.text)):
             return None
         for extra in list(arg_exprs[1:4]) + [e for _, e in xmm]:
             if extra is None or extra._unk:
@@ -3119,11 +3130,12 @@ class _CallsMixin:
                 if result:
                     identity = Expr(*result, 'int')
             if identity is not None:
-                if identity._defpos is None:
-                    blk = getattr(self.out, 'block', None)
-                    identity._defpos = (
-                        blk, len(blk.stmts) if blk is not None else len(self.out))
-                self._bind(identity)
+                if identity.kind != 'byref':
+                    if identity._defpos is None:
+                        blk = getattr(self.out, 'block', None)
+                        identity._defpos = (
+                            blk, len(blk.stmts) if blk is not None else len(self.out))
+                    self._bind(identity)
                 self._clobber_call()
                 self.regs['RAX'] = identity
                 if self.asm_comments and asm:
@@ -4090,6 +4102,19 @@ class _CallsMixin:
                 if terminal_statement(self,action,mi,call,gpr_exprs[0]):return
             dstreg = self._return_value_register(rty)
             isf = dstreg == 'XMM0'
+            closed = getattr(self.il, '_closed_type_key', None)
+            if (closed and rty[1] & (1 << 29) and mi is not None and not shared_rty and
+                    name != 'VIRT_CALL' and '/*shared body,' not in call):
+                pointee = (rty[0], rty[1] & ~(1 << 29))
+                tn = self.il.type_name(pointee) if closed(pointee) else ''
+                if tn and tn != 'void' and '*' not in tn and not _is_unresolved_gp(pointee):
+                    v = self.new_var()
+                    self._var_types[v] = pointee
+                    if hasattr(self, '_ref_params'):
+                        self._ref_params.add(v)
+                    self.emit(ins.ip, 'ref %s %s = ref %s;' % (tn, v, call), asm)
+                    self.regs[dstreg] = Expr('&' + v, rty, 'byref')
+                    return
             # The return register determines the lane, not the managed layout.
             # String and array results still support indexing and Length.
             kind = self._ty_kind(rty) if not rty[1] & (1 << 29) else 'ptr'

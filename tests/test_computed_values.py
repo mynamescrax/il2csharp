@@ -1890,3 +1890,63 @@ def test_only_late_predecessors_need_a_provisional_lift(native, monkeypatch):
     calls.clear()
     native('31c0 85c9 7406 01c8 ffc9 75fa c3')
     assert {dry for dry, _ in calls} == {True,False}
+
+
+def test_returned_managed_references_alias_exact_storage_and_keep_call_effects(native, tmp_path):
+    ref = (0, (8<<16)|(1<<29))
+    first = native('488bc1 c3', ret=ref, types=[ref])
+    field = native('488d4110 c3', instance=True, ret=ref)
+    at = native('4863d2 488d449120 c3', ret=ref, array=8)
+    element = native('488d4120 c3', ret=ref, array=8)
+    pick = native('488bc2 833900 480f45c1 c3', ret=ref, types=[ref,ref])
+    il = native.il
+    callee = il.meta.methods[6]
+    callee.flags |= 0x10
+    callee.return_type = len(il.types)
+    il.types.append(ref)
+    forward = native('4883ec28 A 4883c428 c3', ret=ref, name='Cell')
+    mutate = native('4883ec28 A ff00 8b00 4883c428 c3', name='Cell')
+    discard = native('4883ec28 A 4883c428 c3', ret=1, name='Cell')
+    for body in (first,field,at,element,pick,forward):
+        assert 'return ref ' in body and '&' not in body and 'unknown' not in body,body
+    for body in (forward,mutate,discard):
+        assert body.count('Cell()')==1 and 'byte*' not in body,body
+    execute(tmp_path,'''namespace Demo {
+        class ScoreBoard {
+            int score;
+            static int calls, other;
+            public static ref int Cell(){calls++;return ref other;}
+            static ref int First(ref int x){''' + first + '''}
+            ref int Field(){''' + field + '''}
+            static ref int At(int[] x,int y){''' + at + '''}
+            static ref int Head(int[] x){''' + element + '''}
+            static ref int Pick(ref int x, ref int y){''' + pick + '''}
+            static ref int Forward(){''' + forward + '''}
+            static int Inc(){''' + mutate + '''}
+            static void Drop(){''' + discard + '''}
+            static void Main(){
+                int x=0,y=5;
+                Pick(ref x,ref y)=3;
+                if(x!=0||y!=3)throw new Exception("right");
+                First(ref x)=1;Pick(ref x,ref y)=2;
+                if(x!=2||y!=3)throw new Exception("left");
+                var board=new ScoreBoard();
+                board.Field()=77;
+                if(board.score!=77)throw new Exception("field");
+                var a=new[]{9,11};
+                At(a,1)=21;Head(a)=4;
+                if(a[0]!=4||a[1]!=21)throw new Exception("array");
+                try{At(a,-1)=2;throw new Exception("bounds");}catch(IndexOutOfRangeException){}
+                try{Head(null)=3;throw new Exception("null");}catch(NullReferenceException){}
+                Forward()=15;
+                if(Inc()!=16 || other!=16 || calls!=2)throw new Exception("call");
+                Drop();if(calls!=3)throw new Exception("discard");
+            }
+        }
+    }''')
+
+
+@pytest.mark.parametrize('code', ['488d442408 c3','488bc1 c3','488d4114 c3','8bc1 c3'])
+def test_a_ref_return_does_not_make_a_private_home_or_plain_value_escapable(native,code):
+    body = native(code, ret=(0,(8<<16)|(1<<29)))
+    assert 'return ref ' not in body,body

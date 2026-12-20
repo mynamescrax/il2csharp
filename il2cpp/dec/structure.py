@@ -224,7 +224,7 @@ class _StructureMixin:
         if not m:
             return None
         typ = m.group(1)
-        if typ == 'var' \
+        if typ == 'var' or typ.startswith(('ref ', 'scoped ref ')) \
                 or not re.fullmatch(r'[A-Za-z_@][\w@.<>,\[\]*? ]+', typ):
             return None
         return typ, m.group(2), rhs

@@ -58,7 +58,7 @@ class Expr:
                   # LEA records the address; an initializer returns its value.
                    '_usage_slot', '_field',
                    # Proven NEG carry / self-SBB / Boolean mask, with next IP.
-                   '_mask_step', '_sign_of', '_low_bool', '_zero_width')
+                   '_mask_step', '_sign_of', '_low_bool', '_zero_width', '_ref_select')
 
     def __init__(self, text, ty=None, kind='?', recv=None):
         self.text = text      # rendered C# expression
@@ -71,7 +71,7 @@ class Expr:
         self._mi = self._alloc = self._arr_klass = self._dry_proof = None
         self._unk = self._no_bind = self._newarr = False
         self._stack_offset = self._slice = self._ifm = self._vslot = None
-        self._array_addr = self._matrix = None
+        self._array_addr = self._matrix = self._ref_select = None
 
     def __repr__(self):
         return 'E(%s)' % self.text

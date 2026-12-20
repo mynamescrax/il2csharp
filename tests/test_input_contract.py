@@ -968,3 +968,22 @@ def test_metadata_tokens_cannot_silently_alias_another_table(tmp_path,table,offs
     Path(md).write_bytes(data)
     with pytest.raises(ValueError,match='token'):
         _load_runtime(md,binary,False)
+
+
+@pytest.mark.parametrize('bad', ['range', 'negative', 'type', None])
+def test_generic_parameter_constraints_validate_bounds_and_type_indices(tmp_path, bad):
+    demo.write_demo(tmp_path)
+    md, binary = find_game_files(tmp_path)
+    raw = bytearray(Path(md).read_bytes())
+    struct.pack_into('<i', raw, demo_section(raw, 'typeDefinitions') + 24, 0)
+    add_demo_rows(raw, 'genericContainers', struct.pack('<4i', 0, 1, 0, 0))
+    cstart, ccount = (1, 1) if bad == 'range' else (0, -1) if bad == 'negative' else (0, 1)
+    add_demo_rows(raw, 'genericParameters', struct.pack('<2ihhHH', 0, 1, cstart, ccount, 0, 0))
+    add_demo_rows(raw, 'genericParameterConstraints', struct.pack('<i', 999 if bad == 'type' else 0))
+    Path(md).write_bytes(raw)
+    if bad:
+        with pytest.raises(ValueError, match='constraint'):
+            _load_runtime(md, binary, False)
+    else:
+        meta, _ = _load_runtime(md, binary, False)
+        assert meta.generic_parameter_constraints == [0]

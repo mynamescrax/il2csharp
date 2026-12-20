@@ -88,8 +88,24 @@ class _DataflowMixin:
     _LDEF_RX = re.compile(r'^(?!return\b|throw\b|yield\b)(?:(?:var|(?:ref )?[A-Za-z_][\w.]*(?:<[^=]*?>)?(?:\[\d*\])*(?:\*+)?) )?'
                           r'(obj\d+|num\d+|flag\d+|real\d+|v\d+|t\d+) = (.*);$')
 
+    _REF_CALL_DECL_RX = re.compile(r'^(\s*)(?:scoped\s+)?ref\s+[^=;]+?\s+([A-Za-z_]\w*)\s*=\s*ref\s+(.+);$')
+
     def _drop_dead_locals(self, lines: List[str]) -> List[str]:
-        return self._drop_unused(lines, self._LDEF_RX)
+        lines = self._drop_unused(lines, self._LDEF_RX)
+        clean = [s.strip() for s in masked_lines(lines)]
+        uses = {}
+        for i, code in enumerate(clean):
+            for tok in self._local_refs(code):
+                uses.setdefault(tok, set()).add(i)
+        out = []
+        for i, line in enumerate(lines):
+            m = self._REF_CALL_DECL_RX.match(line)
+            if (m and uses.get(m[2]) == {i} and m[3].rstrip().endswith(')') and
+                    not m[3].lstrip().startswith('(')):
+                out.append(m[1] + m[3].rstrip() + ';')
+            else:
+                out.append(line)
+        return out
 
     _LD_GOTO_RX = re.compile(r'\bgoto\s+([A-Za-z_]\w*)\s*;')
     _LD_LBL_RX = re.compile(r'^([A-Za-z_]\w*):')

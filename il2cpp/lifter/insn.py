@@ -5,7 +5,8 @@ from il2cpp.expr import Expr, acc_get, _ARR_BIAS_RX, _BARE_TOKEN_RX, _BOOL_TY, _
 from il2cpp.lifter.integer import (_INT_SIZE, _LONG_TY, address_value, bit_test, enum_lane, extend, int_lane, integer_part, read_part, repeat_store, write_part,
                                    result_flags, return_lane, logical_lane, numeric_lane,
                                    prior_flag, rotate, sign_high, signed_value, update_with_flags, wide_math, with_carry, write_lane)
-from il2cpp.names import repr_f32, repr_f64
+from il2cpp.metadata import source_params
+from il2cpp.names import repr_f32, repr_f64, safe_ident
 from il2cpp.runtime.meta import IMM_OPS, meta_lit_repr
 from il2cpp.text import bit_condition, _ATOM_PREC, _BIN_PREC, _bin_txt, _fold_bin, _int_lit, _outer_parens, _term_up, disp_add, imm_of, reg_name, sdisp, strip_outer
 from il2cpp.x64 import ARG_REGS, KLASS_VTABLE, RMW_OPS, STORE_MNEMONICS, _CMOV_AS_J, _SET_AS_J, _reg_size, compare_text, flags_dead
@@ -152,6 +153,62 @@ class _InsnMixin:
         out._parts = [*parts, (width, zero, 0, 16-width)]
         return out
 
+    def _ref_return_target(self, expr, want_key):
+        """Return an escapable C# storage expression matching `want_key`, else None."""
+        if not expr or expr._unk or expr._stack_offset is not None:
+            return None
+        select = getattr(expr, '_ref_select', None)
+        if select:
+            cond, yes, no = select
+            if not cond or cond == 'unknown':
+                return None
+            a = self._ref_return_target(yes, want_key)
+            b = self._ref_return_target(no, want_key)
+            return '(%s ? ref %s : ref %s)' % (cond, a, b) if a and b else None
+        if expr.kind == 'byref' and expr.text.startswith('&') and expr.ty and expr.ty[1] & (1 << 29):
+            name = expr.text[1:]
+            pt = (expr.ty[0], expr.ty[1] & ~(1 << 29))
+            if self.il._closed_type_key(pt) == want_key and name in getattr(self, '_ref_params', ()):
+                return name
+            return None
+        addr = getattr(expr, '_array_addr', None)
+        if addr:
+            af = self._arr_elem_expr(*addr, None)
+            if (af and not af._unk and af.ty and not af.ty[1] & (1 << 29) and
+                    self.il._closed_type_key(af.ty) == want_key and not af.text.startswith('*(')):
+                return af.text
+            return None
+        if expr.kind == 'ptr' and expr.text.startswith('&') and expr.ty and not expr.ty[1] & (1 << 29):
+            if self.il._closed_type_key(expr.ty) != want_key:
+                return None
+            target = expr.text[1:]
+            if not target or target.startswith('*('):
+                return None
+            if target.endswith(']') and '[' in target:
+                head = target.split('[', 1)[0]
+                if re.fullmatch(r'[A-Za-z_@]\w*(?:\.[A-Za-z_@]\w*)*', head):
+                    return target
+                return None
+            if '.' in target and re.fullmatch(r'[A-Za-z_@]\w*(?:\.[A-Za-z_@]\w*)+', target):
+                root = target.split('.', 1)[0]
+                if root == 'this':
+                    m = getattr(self, '_current_method', None)
+                    td = self.meta.typedefs[m.declaring] if m and 0 <= m.declaring < len(self.meta.typedefs) else None
+                    return target if td is not None and not td.is_valuetype else None
+                if root in getattr(self, '_ref_params', ()):
+                    return target
+                rty = self.slot_types.get(root) or getattr(self, '_var_types', {}).get(root)
+                if rty is not None:
+                    return target if self._is_ref_elem(rty) else None
+                m = getattr(self, '_current_method', None)
+                if m is not None:
+                    for param in source_params(self.meta, m):
+                        if safe_ident(param.name) == root and 0 <= param.type < len(self.il.types):
+                            return target if self._is_ref_elem(self.il.types[param.type]) else None
+                if not re.match(r'^(?:s_[0-9a-fA-F]+|t\d+|v\d+)$', root):
+                    return target
+        return None
+
     def _return_text(self):
         """Only the declared Win64 result lane is live at RET or a forwarded tail."""
         if getattr(self, '_dynamic_rsp', False):
@@ -166,6 +223,12 @@ class _InsnMixin:
         rv = self.reg(reg)
         if rv is None or rv._unk:
             return 'unknown' if rt is not None else ''
+        if rt and rt[1] & (1 << 29) and hasattr(self.il, '_closed_type_key'):
+            want = self.il._closed_type_key((rt[0], rt[1] & ~(1 << 29)))
+            if want:
+                target = self._ref_return_target(rv, want)
+                if target:
+                    return 'ref ' + target
         if rt and self._is_ref_elem(rt):
             if rv.kind == 'null' or (rv.kind == 'int' and rv.text in ('0', '0L')):
                 return 'null'
@@ -672,8 +735,14 @@ class _InsnMixin:
                                 self.set_reg(dst, self._mk('(byte*)%s %s' % (_term_up(base.text, mul=True), dtxt),
                                                            ty, 'ptr'))
                             else:
-                                self.set_reg(dst, self._mk('(%s %s)' % (_term_up(base.text), dtxt),
-                                                           ty, 'ptr'))
+                                pe = self._mk('(%s %s)' % (_term_up(base.text), dtxt),
+                                              ty, 'ptr')
+                                if (width == 8 and base.kind == 'arr' and not base._unk and
+                                        base.ty and not base.ty[1] & (1 << 29) and
+                                        self.il._type_enum(base.ty) == 0x1d and disp >= 0x20 and
+                                        not ins.has_segment_prefix):
+                                    pe._array_addr = (base, None, 0, disp)
+                                self.set_reg(dst, pe)
                 else:
                     self.set_reg(dst, self._indexed_lea(ins, base))
                 return
@@ -913,7 +982,7 @@ class _InsnMixin:
                 # LEA can form the scaled address before ADD supplies the header.
                 if mn == Mnemonic.ADD and width == 8 and a and a.ty and A(1) in IMM_OPS:
                     address = a._array_addr
-                    if address:
+                    if address and address[1] is not None:
                         array, index, scale, bias = address
                         address = (array, index, scale, bias + imm_of(ins))
                         af = self._arr_elem_expr(*address, None)
@@ -939,6 +1008,9 @@ class _InsnMixin:
             if width == 8 and a and mn == Mnemonic.ADD:
                 if A(1) in IMM_OPS:
                     self._record_index(e, a, 1, v)
+                    if (not a._unk and a.kind == 'arr' and a.ty and not a.ty[1] & (1 << 29) and
+                            self.il._type_enum(a.ty) == 0x1d and a._array_addr is None and v >= 0x20):
+                        e._array_addr = (a, None, 0, v)
                 elif ins.op0_register == ins.op1_register:
                     self._record_index(e, a, 2, 0)
             if width == 8 and a and be and not a._unk and not be._unk:
@@ -1497,9 +1569,12 @@ class _InsnMixin:
                 if selected:
                     self.set_reg(reg_name(ins.op0_register), selected)
                     return
-            write_lane(self, ins.op0_register, self._mk('(%s ? %s : %s)' % (
+            res = self._mk('(%s ? %s : %s)' % (
                 cond, src.text if src is not None else '?',
-                old.text if old is not None else '?'), ty, kind))
+                old.text if old is not None else '?'), ty, kind)
+            if width == 8 and cond != 'unknown' and src and old and not src._unk and not old._unk:
+                res._ref_select = (cond, src, old)
+            write_lane(self, ins.op0_register, res)
             return
         if mn == Mnemonic.XCHG and A(0) == A(1) == OpKind.REGISTER:
             left, right = ins.op0_register, ins.op1_register
@@ -1682,7 +1757,7 @@ class _InsnMixin:
             be0, d0 = self._arr_unbias(base, disp)
             # LEA can form just array + index*stride; a later instruction
             # supplies the header bias or member offset. Keep the operands.
-            if be0.text.isidentifier():
+            if be0.text.isidentifier() or re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+', be0.text):
                 # Length is immutable even if a later call replaces an element.
                 reads = idx.text.replace(be0.text + '.Length', '')
                 if idx._matrix or not self._HEAP_READ.search(reads):
@@ -1783,13 +1858,19 @@ class _InsnMixin:
     def _arr_elem_expr(self, be, ie, scale, disp, size) -> Optional[Expr]:
         """Translate a byte offset into exact SZArray elements. The SIB scale
         is not necessarily the stride (an unrolled loop may skip elements)."""
-        if (not ie or ie._unk or scale <= 0 or not be.ty or be.ty[1] & (1 << 29)
-                or not _recv_shaped(be.text)):
+        if not be.ty or be.ty[1] & (1 << 29) or not _recv_shaped(be.text):
             return None
         ty = self._elem_type(be.ty)
         if not ty or ty[1] & (1 << 29):
             return None
         stride = self.il._sf_field_size(ty, 0)
+        if ie is None and scale == 0:
+            offset = sdisp(disp) - 0x20
+            if self.il._type_enum(be.ty) != 0x1d or not stride or stride < 0 or not 0 <= offset < 0x100000:
+                return None
+            return self._array_item(be, ty, str(offset // stride), stride, offset % stride, size)
+        if not ie or ie._unk or scale <= 0:
+            return None
         if self.il._type_enum(be.ty) == 0x1d and stride and (scale % stride or sdisp(disp) < 0x20):
             ie, scale, disp = self._array_index(ie, scale, disp)
         offset = sdisp(disp) - 0x20
@@ -1866,7 +1947,7 @@ class _InsnMixin:
                      ins.mnemonic == Mnemonic.MOV and ins.op1_kind == OpKind.MEMORY)):
                 return Expr(saved.text[1:], _INT_TY, 'int')
             address = getattr(saved, '_array_addr', None)
-            if address and _reg_size(ins.memory_base) == 8:
+            if address and address[1] is not None and _reg_size(ins.memory_base) == 8:
                 base, index, scale, bias = address
                 return self._arr_elem_expr(base, index, scale, bias + sdisp(ins.memory_displacement),
                                            MemorySizeExt.size(ins.memory_size))

@@ -1762,7 +1762,7 @@ class _StateMixin:
         for name in ('_prec', '_unk', '_usg_idx', '_mi', '_td', '_usage_slot', '_field',
                      '_no_bind', '_alloc', '_slice', '_stack_offset', '_bytes', '_parts',
                      '_newarr', '_arr_klass', '_dry_proof', '_ifm', '_vslot', '_low_bool', '_zero_width', '_array_addr', '_matrix',
-                     '_index_terms', '_array_delta', '_byval_addr'):
+                     '_index_terms', '_array_delta', '_byval_addr', '_ref_select'):
             val = getattr(e, name, None)
             if val is not None and not (name == '_unk' and not val):
                 setattr(c, name, val)

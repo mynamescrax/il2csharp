@@ -752,6 +752,7 @@ class _HighLevelMixin:
 
     _LIFT_TOKEN = re.compile(r'(?<![\w.])(?:[vt]\d+|s_[0-9a-fA-F]+)\b')
     _LOCAL_DECL = re.compile(r'^(\s*)(var )?(\w+) = (?![=>])(.*)$')
+    _REF_DECL = re.compile(r'^\s*(?:scoped\s+)?ref\s+[^=;]+?\s+(\w+)\s*=\s*ref\s+')
     _FOR_INIT = re.compile(r'^(\s*)for \((\w+) = (?!=)([^;]*);')
     _BARE_ASSIGN = re.compile(r'^\s*(\w+)\s*=\s*([A-Za-z_]\w*)\s*;\s*$')
 
@@ -1106,6 +1107,12 @@ class _HighLevelMixin:
                     declared.add(nm)
                     scopes[-1].add(nm)
                     out.append('%s%s %s;' % (head[1], dt, nm))
+            ref_decl = self._REF_DECL.match(st)
+            if ref_decl:
+                declared.add(ref_decl[1])
+                scopes[-1].add(ref_decl[1])
+                out.append(st)
+                continue
             match = self._LOCAL_DECL.match(st)
             if match and match[3] in tok_of:
                 indent, var, nm, rhs = match.groups()

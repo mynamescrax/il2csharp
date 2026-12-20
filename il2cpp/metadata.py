@@ -281,12 +281,15 @@ class Metadata:
                           genericContainers=16, vtableMethods=4,
                           parameterDefaultValues=8 + self.type_idx, fieldDefaultValues=8 + self.type_idx)
             # Index-only arrays may retain 32-bit storage on older producers.
-            for name, width in (('nestedTypes', self.td_idx), ('interfaces', self.type_idx)):
+            for name, width in (('nestedTypes', self.td_idx), ('interfaces', self.type_idx),
+                                ('genericParameterConstraints', self.type_idx)):
                 count = self.hdr[name + 'Count']
                 widths[name] = 4 if self.tsize(name) == 4 * count else width
-            self.nested_stride, self.interface_stride = widths['nestedTypes'], widths['interfaces']
+            self.nested_stride = widths['nestedTypes']
+            self.interface_stride = widths['interfaces']
+            self.constraint_stride = widths['genericParameterConstraints']
         else:
-            self.type_idx = self.nested_stride = self.interface_stride = 4
+            self.type_idx = self.nested_stride = self.interface_stride = self.constraint_stride = 4
         for name, stride in widths.items():
             size = self.tsize(name)
             if size % stride or (self.v39 and self.hdr[name + 'Count'] != size // stride):
@@ -522,6 +525,10 @@ class Metadata:
                 cs, cc, num, flags = struct.unpack_from('<hhHH', d, b + 8)
                 self.generic_parameters.append((owner, name, cs, cc, num, flags))
 
+        gpco, gpcc = h['genericParameterConstraintsOffset'], h['genericParameterConstraintsSize']
+        self.generic_parameter_constraints = [
+            self._ridx(p, self.constraint_stride) for p in range(gpco, gpco + gpcc, self.constraint_stride)]
+
         # misc index tables
         nto, ntc = h['nestedTypesOffset'], h['nestedTypesSize']
         self.nested_types = [self._ridx(p, self.nested_stride) for p in range(nto, nto + ntc, self.nested_stride)]
@@ -634,6 +641,9 @@ class Metadata:
                 param = parameters[start + number]
                 if param[0] != ci or param[4] != number:
                     raise ValueError('inconsistent generic parameter ownership')
+                cstart, ccount = param[2], param[3]
+                if ccount < 0 or ccount and not 0 <= cstart <= len(self.generic_parameter_constraints) - ccount:
+                    raise ValueError('invalid generic parameter constraints')
         if sum(c[1] for c in containers) != len(parameters):
             raise ValueError('unowned generic parameter')
 

@@ -115,8 +115,9 @@ A short sample of the native-construct coverage:
 
 * calls — direct, virtual, delegate and icall thunks render
   `Type.Method(args)` / `recv.Method(...)` with real metadata names;
-* properties, indexers, events, `lock`, `using`, `foreach`, `is`,
-  null-conditional and ternary expressions. `String.Format` and
+* properties, indexers, events, generic variance (`in`/`out`) and `where`
+  constraints, `ref` returns and `ref` locals, `lock`, `using`, `foreach`,
+  `is`, null-conditional and ternary expressions. `String.Format` and
   `String.Concat` calls stay explicit to preserve overloads and evaluation order;
 * object and array allocation, boxing and checked unboxing, field and
   element stores, array covariance checks, GC write barriers, checked span
