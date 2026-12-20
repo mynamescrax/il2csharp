@@ -1231,7 +1231,7 @@ class _HighLevelMixin:
             if not m or m.group(1) in self._NOBJ_KW:
                 continue
             ty, nm = m.group(1), m.group(2)
-            if re.fullmatch(r'obj\d+', nm):
+            if nm.startswith('obj') and nm[3:].isdigit():
                 if ty == 'object':
                     objdecl.add(nm)
                 else:
@@ -3174,7 +3174,11 @@ class _HighLevelMixin:
         except Exception:
             return {}
 
+    _RECV_CALL_RX = re.compile(r"(?<![\w.])([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*\(")
+
     def _stub_receiver_types_inner(self, lines):
+        if not any('sub_' in l for l in lines):
+            return {}
         masked_all = [self._stub_mask_line(l) for l in lines]
         decls = {}
         for i, l in enumerate(lines):
@@ -3189,23 +3193,23 @@ class _HighLevelMixin:
         for nm, idxs in decls.items():
             if len(idxs) != 1:
                 continue
-            wpat = (r"[&]\s*NM\b|\bref\s+NM\b|\bout\s+NM\b"
-                    r"|\bNM\s*(?:\+\+|--|[+\-*/%%&|^]?=(?![=>]))"
-                    r"|(?:\+\+|--)NM\b").replace("NM", re.escape(nm))
+            wpat = re.compile((r"[&]\s*NM\b|\bref\s+NM\b|\bout\s+NM\b"
+                               r"|\bNM\s*(?:\+\+|--|[+\-*/%%&|^]?=(?![=>]))"
+                               r"|(?:\+\+|--)NM\b").replace("NM", re.escape(nm)))
             bad = False
             for i, mk in enumerate(masked_all):
-                if i == idxs[0]:
+                if i == idxs[0] or nm not in mk:
                     continue
-                if re.search(wpat, mk):
+                if wpat.search(mk):
                     bad = True
                     break
             if bad:
                 continue
             uses = []
             for i, mk in enumerate(masked_all):
-                if i == idxs[0]:
+                if i == idxs[0] or nm not in mk or '.' not in mk:
                     continue
-                for rm in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*\(", mk):
+                for rm in self._RECV_CALL_RX.finditer(mk):
                     if rm.group(1) == nm:
                         uses.append((i, rm.group(2), rm.end()))
             if len(uses) != 1:
@@ -3785,7 +3789,8 @@ class _HighLevelMixin:
             return 'object'
         if tn.startswith('ref '):
             tn = tn[4:]
-        tn = re.sub(r'`\d+(?=<|$)', '', tn)   # List`1<T> -> List<T>
+        if '`' in tn:
+            tn = self._BACKTICK_STRIP_RX.sub('', tn)
         if not tn or tn == 'void':
             return 'object'
         try:
@@ -3801,6 +3806,12 @@ class _HighLevelMixin:
             return closed
         return tn
 
+    _BACKTICK_STRIP_RX = re.compile(r'`\d+(?=<|$)')
+    _SEM_MOD_RX = re.compile(r'^(?:ref|out|in)\s+')
+    _SEM_OK_RX = re.compile(r'[A-Za-z0-9_@.<>,\[\]*? ]+')
+    _SEM_ARR_RX = re.compile(r'\[[,0-9 ]*\]$')
+    _SEM_BACKTICK_RX = re.compile(r'`\d+$')
+    _SEM_WORDS_RX = re.compile(r'[A-Z]+(?=[A-Z][a-z]|\d|_|$)|[A-Z]?[a-z]+|\d+')
     _SEM_LOCAL_DECL_RX = re.compile(
         r'^\s*(?!(?:return|throw|yield|case|goto|if|else|while|do|for|'
         r'foreach|switch|using|lock)\b)'
@@ -3816,19 +3827,19 @@ class _HighLevelMixin:
         whose declaration already says `GameObject`, `System.Type`, `T[]`,
         etc. can be renamed without inventing any new type or value fact.
         """
-        t = re.sub(r'^(?:ref|out|in)\s+', '', (type_text or '').strip())
+        t = _HighLevelMixin._SEM_MOD_RX.sub('', (type_text or '').strip())
         if not t:
             return None
         # Reject statement fragments and exotic spellings this deliberately
         # small cosmetic pass cannot parse.  Ordinary metadata type names,
         # generics, arrays, pointers and nullable suffixes are sufficient.
-        if not re.fullmatch(r'[A-Za-z0-9_@.<>,\[\]*? ]+', t):
+        if not _HighLevelMixin._SEM_OK_RX.fullmatch(t):
             return None
         t = t.replace('global::', '').strip()
         is_array = False
-        while re.search(r'\[[,0-9 ]*\]$', t):
+        while t.endswith(']') and _HighLevelMixin._SEM_ARR_RX.search(t):
             is_array = True
-            t = re.sub(r'\[[,0-9 ]*\]$', '', t).strip()
+            t = _HighLevelMixin._SEM_ARR_RX.sub('', t).strip()
         pointer_depth = 0
         while t.endswith('*'):
             pointer_depth += 1
@@ -3840,7 +3851,7 @@ class _HighLevelMixin:
             return None
 
         outer = t.split('<', 1)[0].strip()
-        simple = re.sub(r'`\d+$', '', outer.rsplit('.', 1)[-1].lstrip('@'))
+        simple = _HighLevelMixin._SEM_BACKTICK_RX.sub('', outer.rsplit('.', 1)[-1].lstrip('@'))
         simple = simple.strip('_')
         if not simple:
             return None
@@ -3859,9 +3870,7 @@ class _HighLevelMixin:
         }
         stem = special.get(simple)
         if stem is None:
-            words = re.findall(
-                r'[A-Z]+(?=[A-Z][a-z]|\d|_|$)|[A-Z]?[a-z]+|\d+',
-                simple.replace('__', '_'))
+            words = _HighLevelMixin._SEM_WORDS_RX.findall(simple.replace('__', '_'))
             if not words:
                 return None
             stem = words[0].lower() + ''.join(

@@ -133,6 +133,15 @@ class _TextPassMixin:
     _TYPEOF_STORE_0_RX = re.compile(r'^(\s*)typeof\([^)]*\)\s*=\s*[^=].*;')
     _DEFAULT_OP_RX = re.compile(r'(?<![:\w])\bdefault(?=\s*[><=!&|+*/%]|\s*\.)')
     _DEFAULT_DEQUE_RX = re.compile(r'\bdefault(?:\s+default)+\b|\(\s*\w+\s+default\s*\)')
+    _DOLLAR_RX = re.compile(r'\$(?!@?")')
+    _UNK_PAIR_RX = re.compile(r'\bunknown\s+unknown\b')
+    _UNK_DEFAULT_RX = re.compile(r'\bunknown\.([A-Za-z_]\w*)\s*:\s*default\b')
+    _DEFAULT_STORE_RX = re.compile(r'^(\s*)default\s*=.*;$')
+    _RAW_BYTE_DISCARD_RX = re.compile(r'^\(\(byte\*\)[^()=]*\)(?:\[0\])?;')
+    _COLON_DEFAULT_RX = re.compile(r':\s*default\b')
+    _UNK_WORD_RX = re.compile(r'[A-Za-z_]\w*$')
+    _UNK_TAIL_RX = re.compile(r'\s*(?:[<>=|+*/%^\[\].&:-]|!(?==))|\s*[.,);}]|\s*$|\s*\?')
+    _ASSIGN_SEMI_RX = re.compile(r';|(?<![=!<>])=(?!=)')
 
     def _fix_select(self, ln: str) -> str:
         """`(c ? Y)` (lifter select with no false branch) -> `(c ? Y : default)`.
@@ -221,19 +230,19 @@ class _TextPassMixin:
             return text
         for _ in range(16):
             m = text
-            text = sub_code(self._CAST_NCONST_RX, r'(\1)\2', text)
             if '*' in text:
+                text = sub_code(self._CAST_NCONST_RX, r'(\1)\2', text)
                 code = _mask_line_spans(text, False)[0]
                 text = sub_code(self._DSTAR_RX,
                                 lambda h: '((byte*)%s)[0]' % h[1] if _unary_star(code, h.start()) else h[0],
                                 text, code)
             text = self._widen_marked(text)
             if text == m:
-                m2 = self._LVAL_OFF_RX.match(text)
+                m2 = self._LVAL_OFF_RX.match(text) if '+' in text and '=' in text else None
                 if m2:
                     text = '((byte*)%s + %s)[0] = %s' % (m2.group(1), m2.group(2),
                                              text[m2.end():].lstrip())
-                else:
+                elif '*(' in text:
                     masked, _ = _mask_line_spans(text, False)
                     mm = next((h for h in self._RAW_DEREF_RX.finditer(masked)
                                if _unary_star(masked, h.start())), None)
@@ -277,7 +286,7 @@ class _TextPassMixin:
                             # of those four comparison operators -- or a
                             # statement-terminating `;` should still
                             # block the conversion.
-                            elif not re.search(r';|(?<![=!<>])=(?!=)', inner):
+                            elif not self._ASSIGN_SEMI_RX.search(inner):
                                 text = text[:mm.start()] + '((byte*)%s)[0]' % inner + text[j + 1:]
                     if text == m:
                         break
@@ -332,9 +341,9 @@ class _TextPassMixin:
     def _sanitize_unicode(ln: str) -> str:
         return ln if ln.isascii() else sub_code(_NONASCII_RX, _escape_unicode, ln)
 
-    @staticmethod
-    def _sanitize_dollar(ln: str) -> str:
-        return ln if '$' not in ln else sub_code(re.compile(r'\$(?!@?")'), '_', ln)
+    @classmethod
+    def _sanitize_dollar(cls, ln: str) -> str:
+        return ln if '$' not in ln else sub_code(cls._DOLLAR_RX, '_', ln)
 
     def _render(self, raw: List[str]) -> List[str]:
         # residual pointer syntax: `*(E + N)` -> `((byte*)E + N)[0]`,
@@ -342,7 +351,7 @@ class _TextPassMixin:
         # in an unsafe block below (C# permits pointer ops only there)
         raw = [self._sanitize_dollar(ln) for ln in raw]
         raw = [self._sanitize_unicode(ln) for ln in raw]
-        raw = [sub_code(self._DATA_ADDR_RX, r'\1', ln) for ln in raw]
+        raw = [sub_code(self._DATA_ADDR_RX, r'\1', ln) if '&data_' in ln else ln for ln in raw]
         # `typeof(X) = 0;` (a static-field blob store whose offset 0 has no
         # field name to attach) cannot be an lvalue; keep the fact as a
         # comment. A bare `default` that got rewritten into an operator
@@ -353,14 +362,16 @@ class _TextPassMixin:
         # of these (e.g. after `case`/`else` funneled into a single elided
         # store) left a MISSING-node parse error: `L_x: /* ... */` needs a
         # statement after the label, and a comment alone doesn't count.
-        raw = [sub_code(self._TYPEOF_STORE_0_RX, r'\1/* typeof(X) blob store at offset 0 */;', ln) for ln in raw]
+        raw = [sub_code(self._TYPEOF_STORE_0_RX, r'\1/* typeof(X) blob store at offset 0 */;', ln)
+               if 'typeof(' in ln else ln for ln in raw]
         raw = [self._TYPEOF_KSTORE_RX.sub(
             lambda m: m.group(0).replace('typeof(' + m.group(2) + ')', m.group(2), 1),
-            ln) for ln in raw]
-        raw = [sub_code(self._RCONST_RX, r'return ((byte*)\1)[0];', ln) for ln in raw]
-        raw = [sub_code(self._DEFAULT_OP_RX, '0', ln) for ln in raw]
+            ln) if 'typeof(' in ln else ln for ln in raw]
+        raw = [sub_code(self._RCONST_RX, r'return ((byte*)\1)[0];', ln)
+               if '*' in ln and 'return' in ln else ln for ln in raw]
+        raw = [sub_code(self._DEFAULT_OP_RX, '0', ln) if 'default' in ln else ln for ln in raw]
         for _ in range(3):
-            raw = [sub_code(self._DEFAULT_DEQUE_RX, 'default', ln) for ln in raw]
+            raw = [sub_code(self._DEFAULT_DEQUE_RX, 'default', ln) if 'default' in ln else ln for ln in raw]
         # fix 54b: the `&X` -> `ref X` rewrite that used to wrap this
         # call is gone. Its lookbehind (`(?<=[(,])`) could only ever
         # reach the argument immediately after `(`, because args join
@@ -371,7 +382,7 @@ class _TextPassMixin:
         # lone `?` marks an undecodable native value; the lifter's ternary
         # renders are protected: a `?` followed by a real operand
         # (`(c ? X)` no-colon select form and the full `? :` form) stays
-        raw = [sub_code('?addr', 'default', ln) for ln in raw]
+        raw = [sub_code('?addr', 'default', ln) if '?addr' in ln else ln for ln in raw]
         # lone `?` marks an undecodable native value. Rewrite ONLY operand
         # positions into the parseable `unknown` name: a `?` preceded by an
         # expression (`(c ? Y)` no-false-arm select, `? 1 : 0` ternary,
@@ -423,7 +434,7 @@ class _TextPassMixin:
                         k -= 1
                     back = s[k] if k >= 0 else ''
                     if back.isalnum() or back == '_':
-                        w = re.search(r'[A-Za-z_]\w*$', s[:k + 1])
+                        w = self._UNK_WORD_RX.search(s, 0, k + 1)
                         if w and w.group(0) in _OPENS_EXPR:
                             back = ''
                     # `?` is deliberately NOT a back-value: a `? ?` chain
@@ -432,7 +443,7 @@ class _TextPassMixin:
                     if not (re.match(r'[A-Za-z0-9_)\]>]', prev)
                             or re.match(r'[A-Za-z0-9_)\]]', back)):
                         tail = s[i + 1:]
-                        if re.match(r'\s*(?:[<>=|+*/%^\[\].&:-]|!(?==))|\s*[.,);}]|\s*$|\s*\?', tail):
+                        if self._UNK_TAIL_RX.match(tail):
                             out.append('unknown')
                             i += 1
                             continue
@@ -448,14 +459,15 @@ class _TextPassMixin:
         # a chain of two unknown operands with an unknown operator between
         # them (`? ? ?` -> `unknown unknown unknown`) collapses to one.
         for _ in range(3):
-            raw = [sub_code(re.compile(r'\bunknown\s+unknown\b'), 'unknown', ln) for ln in raw]
+            raw = [sub_code(self._UNK_PAIR_RX, 'unknown', ln) if 'unknown' in ln else ln for ln in raw]
         # `?.NAME : default` is the selective-shock `?` receiver: the rewrite
         # above already produced `unknown.NAME`; drop the dangling ` : default`
         # ternary tail that would leave an unparseable `expr : default` in an
         # argument list (RuntimeHelpers.InitializeArray family). A real
         # ternary keeps its `?` outside strings, so a `: default` whose
         # enclosing statement region has none is a dangling tail.
-        raw = [sub_code(re.compile(r'\bunknown\.([A-Za-z_]\w*)\s*:\s*default\b'), 'unknown.\\1', ln) for ln in raw]
+        raw = [sub_code(self._UNK_DEFAULT_RX, 'unknown.\\1', ln)
+               if 'unknown.' in ln and 'default' in ln else ln for ln in raw]
 
         def _strip_dangling_default(ln: str) -> str:
             if 'default' not in ln or ':' not in ln:
@@ -507,7 +519,7 @@ class _TextPassMixin:
                 elif c in ';{' or (c == '=' and i > 0 and s[i - 1] not in '!<>'):
                     live_q = []
                 if c == ':':
-                    m = re.match(r':\s*default\b', s[i:])
+                    m = self._COLON_DEFAULT_RX.match(s, i)
                     if m:
                         nxt = i + len(m.group(0))
                         if nxt >= n or s[nxt] in ');,':
@@ -524,14 +536,14 @@ class _TextPassMixin:
         raw = [self._fix_select(ln) for ln in raw]
         # a store INTO an untracked address (`?addr = v;`) cannot be
         # re-expressed; keep the fact as a comment, drop the impossible line
-        raw = [re.sub(r'^(\s*)default\s*=.*;$',
-                      r'\1/* store into untracked ?addr elided */', ln) for ln in raw]
+        raw = [self._DEFAULT_STORE_RX.sub(
+                      r'\1/* store into untracked ?addr elided */', ln) if 'default' in ln else ln for ln in raw]
         needs_unsafe = _needs_unsafe_block(raw)
         # drop pure value-discard statements: a line that IS only a
         # pointer cast/index with no assignment or call has no effect
         cleaned = []
         for ln in raw:
-            if re.match(r'^\(\(byte\*\)[^()=]*\)(?:\[0\])?;', ln):
+            if '((byte*)' in ln and self._RAW_BYTE_DISCARD_RX.match(ln):
                 continue
             cleaned.append(ln)
         out = []

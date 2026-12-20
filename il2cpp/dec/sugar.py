@@ -159,6 +159,8 @@ class _SugarMixin:
             out.setdefault(nm, set()).add(ty)
         return out
 
+    _SF_ASSIGN_RX = re.compile(r'^([A-Za-z_]\w*)\s*=\s*(.+);$')
+
     def _single_field_assign_fold(self, lines, m):
         """`T t = X.f` -> `T t = X` for single-field structs (F2-C1).
 
@@ -206,7 +208,7 @@ class _SugarMixin:
                         continue
                     ttn = next(iter(tds0))
                 else:
-                    m3 = re.match(r'^([A-Za-z_]\w*)\s*=\s*(.+);$', mm)
+                    m3 = self._SF_ASSIGN_RX.match(mm)
                     if not m3:
                         continue
                     t, rhs = m3.group(1), m3.group(2).strip()

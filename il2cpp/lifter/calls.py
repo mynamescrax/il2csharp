@@ -2008,6 +2008,7 @@ class _CallsMixin:
                     return nf
         return 'sub_%x' % target
 
+    _SUB_NAME_RX = re.compile(r'sub_[0-9a-f]+')
     _IDENTITY_PURE_ARG = re.compile(
         r'(?:&)?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|-?(?:0x[0-9a-fA-F]+|[0-9]+)')
 
@@ -3063,7 +3064,7 @@ class _CallsMixin:
         # result -- instead of the stale-GPR spray with a fabricated
         # `object` RAX result that drops the value (`0f * 20.0f`). The
         # name stays `sub_X`; the managed identity is never inferred.
-        if target is not None and re.fullmatch(r'sub_[0-9a-f]+', name) is not None \
+        if target is not None and name.startswith('sub_') and self._SUB_NAME_RX.fullmatch(name) is not None \
                 and self._is_fp32_unary_leaf(target):
             value = self.reg('XMM0')
             width = None
@@ -3944,7 +3945,7 @@ class _CallsMixin:
         arity = getattr(self, '_api_arities', {}).get(target, self.RT_ARITY.get(name))
         if arity is not None:
             args = args[:arity]
-        elif re.fullmatch(r'sub_[0-9a-f]+', name):
+        elif name.startswith('sub_') and self._SUB_NAME_RX.fullmatch(name):
             # fix 132: the callee's entry-live registers decide the
             # positional list (see il2cpp/entrylive.py); no proof keeps
             # the four-GPR spray.
@@ -4231,7 +4232,7 @@ class _CallsMixin:
             self.regs[self._return_value_register(rt)] = r
             self._bind(r)
             return
-        if re.fullmatch(r'sub_[0-9a-f]+', name):
+        if name.startswith('sub_') and self._SUB_NAME_RX.fullmatch(name):
             fw = xmm0_result_width(self.bin, ins.next_ip)
             if fw is not None:
                 r = Expr('(%s)%s' % ('float' if fw == 4 else 'double', call),

@@ -4,6 +4,49 @@ if HAVE_ICED:
     from il2cpp.lifter.aggregates import _VECTOR_MOVES
     from il2cpp.dec.ifaceprune import _dead_at, _gpr_writes
     from il2cpp.dec.typechecks import checked_array_store, checked_unbox, class_receiver_loads, hierarchy_test, null_guard
+    from il2cpp.saved_ref import saved_references, parked_properties
+    from il2cpp.array_header import header_sites
+    from il2cpp.array_member import checked_ref_elements
+    from il2cpp.indexed_lookup import fixed_lookup_elements
+    from il2cpp.parked_scalar_pair import scalar_pairs
+    from il2cpp.accessor_chain import reacquired_accessors
+    from il2cpp.sret_value import copied_values, bind_value
+    from il2cpp.field_remainder import field_divisions, division_step
+    from il2cpp.boxed_quotient import boxed_divisions, apply_division
+    from il2cpp.dispatch_fields import dispatch_fields, bind_dispatch_field
+    from il2cpp.packed_call import packed_calls, apply_packed_call
+    from il2cpp.toggle import toggle_sites, bind_toggle
+    from il2cpp.forked_index import forked_indices
+    from il2cpp.inline_static_guard import checked_statics
+    from il2cpp.virtual_edges import terminal_homes
+    from il2cpp.inherited_guard import inherited_guards
+    from il2cpp.echo_field import echo_stores, emit_copy
+    from il2cpp.split_field import split_field_sites, split_step
+    from il2cpp.scaled_projection import project_sites, project_result
+    from il2cpp.saved_binary import binary_arguments, save_echo, call_binary
+    from il2cpp.low_byte_test import mask_sites, predicate
+    from il2cpp.scalar_ratio import ratio_sites, ratio_step
+    from il2cpp.terminal_effect import terminal_effects
+    from il2cpp.unsigned_field import field_bounds, sample_bound
+    from il2cpp.sampled_return import sampled_returns
+    from il2cpp.saved_decision import decision_sites, apply_decision, continue_decision
+    from il2cpp.null_argument import null_sites
+    from il2cpp.saved_float_flags import comparison_sites, save_comparison
+    from il2cpp.cas_retry import retry_sites
+    from il2cpp.string_ratio import string_ratios, string_score
+    from il2cpp.joined_barrier import joined_marks, store_witness
+    from il2cpp.reference_cells import ref_loads, read_cell
+    from il2cpp.string_length_bound import bound_sites, difference_sites
+    from il2cpp.two_lane_scale import operand_samples
+    from il2cpp.parked_destination import destination_reads
+    from il2cpp.guarded_ref_alias import compared_fields
+    from il2cpp.sampled_vector_math import vector_polls, unordered_component
+    from il2cpp.buffered_dispatch import buffered_receivers
+    from il2cpp.sampled_membership import membership_samples
+    from il2cpp.sampled_element import sampled_elements
+    from il2cpp.truth_element import checked_elements, park_element
+    from il2cpp.parked_array_loop import parked_arrays
+    from il2cpp.precall_addend import addend_sites
 from il2cpp.cfg import Block, _Sink
 from il2cpp.common import reachable
 from il2cpp.lifter.integer import _LONG_TY
@@ -59,36 +102,24 @@ class _AnalyzeMixin:
     def _analyze_pass(self, m, td, blocks, forced):
         L = self.L
         L._saved_fp_consumers = saved_fp_consumers(blocks)
-        from il2cpp.saved_ref import saved_references,parked_properties
         L._saved_references=saved_references(L,blocks)
         L._saved_references.update(parked_properties(L,m,blocks,self._pad_bids))
-        from il2cpp.array_header import header_sites
         headers,header_calls=header_sites(L,m,blocks,self._pad_bids)
         L._saved_references.update(header_calls)
-        from il2cpp.array_member import checked_ref_elements
         checked_ref_loads=checked_ref_elements(L,m,blocks,self._pad_bids)
-        from il2cpp.indexed_lookup import fixed_lookup_elements
         checked_ref_loads.update(fixed_lookup_elements(L,m,td,blocks,self._pad_bids))
         scalar_fields,scalar_getters=scalar_sites(L,m,td,blocks,self._pad_bids)
-        from il2cpp.parked_scalar_pair import scalar_pairs
         paired_fields, paired_calls = scalar_pairs(L, m, td, blocks, self._pad_bids)
         scalar_fields.update(paired_fields)
         scalar_getters.update(paired_calls)
-        from il2cpp.accessor_chain import reacquired_accessors
         chain_fields,chain_getters=reacquired_accessors(L,m,td,blocks,self._pad_bids)
         scalar_fields.update(chain_fields);scalar_getters.update(chain_getters)
-        from il2cpp.sret_value import copied_values,bind_value
         paired_fields,value_loads=copied_values(L,m,td,blocks,self._pad_bids)
         for ip,row in paired_fields.items():scalar_fields.setdefault(ip,row)
-        from il2cpp.field_remainder import field_divisions,division_step
         divisions=field_divisions(L,m,blocks,self._pad_bids)
-        from il2cpp.boxed_quotient import boxed_divisions, apply_division
         boxed = boxed_divisions(L, m, blocks, self._pad_bids)
-        from il2cpp.dispatch_fields import dispatch_fields,bind_dispatch_field
         dispatch_reads=dispatch_fields(L,m,blocks,self._pad_bids)
-        from il2cpp.packed_call import packed_calls,apply_packed_call
         packed_sites=packed_calls(L,m,td,blocks,self._pad_bids)
-        from il2cpp.toggle import toggle_sites,bind_toggle
         toggles=toggle_sites(L,m,blocks,self._pad_bids,dispatch_reads)
         vector_getter = vector_field_getter(L,m) if len(blocks)==1 and len(blocks[0].insns)==6 and not self._pad_bids else None
         dec_getter = decrement_body(L,m) if len(blocks)==1 and len(blocks[0].insns)==3 and not self._pad_bids else None
@@ -108,9 +139,7 @@ class _AnalyzeMixin:
         L._single_array_allocs, L._single_array_counts = array_fill_sites(L, blocks, self._pad_bids, m)
         L._single_array_allocs.update(getattr(self, '_once_calls', ()))
         applications,fresh_app,parked_counts=application_sites(L,m,blocks,self._pad_bids)
-        from il2cpp.forked_index import forked_indices
         applications.update(forked_indices(L,m,blocks,self._pad_bids,scalar_getters))
-        from il2cpp.inline_static_guard import checked_statics
         for ip,action in checked_statics(L,m,blocks,self._pad_bids).items():applications.setdefault(ip,action)
         L._single_array_counts.update(parked_counts);app_values={}
         L._signed_module_slots = signed_module_slots(L, blocks)
@@ -134,8 +163,6 @@ class _AnalyzeMixin:
                     scalar_fields[load]=row;L._lookup_field_origins[ip]=load
                 L._component_lookups[ip]=lookup;L._ordinary_lookups.add(ip)
                 if ip in previous_inputs:L._previous_lookup[ip]=previous_inputs[ip]
-        from il2cpp.virtual_edges import terminal_homes
-        from il2cpp.inherited_guard import inherited_guards
         for ip,row in inherited_guards(L,m,blocks,self._pad_bids,virtuals).items():
             if ip not in applications:scalar_fields.setdefault(ip,row)
         L._terminal_virtuals=terminal_homes(L,m,blocks,self._pad_bids,virtuals)
@@ -149,10 +176,8 @@ class _AnalyzeMixin:
                 prev=ip
         L._snapshot_srets, packed_loads, snapshot_getters = snapshot_plans(L, td, blocks, self._pad_bids)
         for site,_ in element_plans.values():L._snapshot_srets.update((*site.getters,site.rotate))
-        from il2cpp.echo_field import echo_stores, emit_copy
         echo_fields = echo_stores(L, m, td, blocks, self._pad_bids)
         L._snapshot_srets.update(plan[0] for plan in echo_fields.values())
-        from il2cpp.split_field import split_field_sites, split_step
         split_fields=split_field_sites(L,m,td,blocks,self._pad_bids)
         L._snapshot_srets.update(plan[1] for plan in split_fields.values() if plan[0]=='first')
         binary_reads,binary_stores,binary_uses=binary_sites(L,m,blocks,self._pad_bids)
@@ -160,57 +185,36 @@ class _AnalyzeMixin:
         binary_values={}
         packs, extra_srets = return_plans(L, m, blocks, self._pad_bids, snapshot_getters)
         L._snapshot_srets.update(extra_srets)
-        from il2cpp.scaled_projection import project_sites,project_result
         projections=project_sites(L,m,td,blocks,self._pad_bids)
         L._snapshot_srets.update(p[0] for p in projections.values())
         L._snapshot_srets.update(fresh_app)
-        from il2cpp.saved_binary import binary_arguments,save_echo,call_binary
         saved_reads,saved_calls=binary_arguments(L,m,blocks,self._pad_bids);saved_values={}
         L._snapshot_srets.update(ip for ip,ty,home in saved_reads.values())
         L._ref_array_pads = self._pad_bids
-        from il2cpp.low_byte_test import mask_sites, predicate
         masks, mask_calls = mask_sites(L, m, blocks, self._pad_bids)
-        from il2cpp.scalar_ratio import ratio_sites, ratio_step
         ratios, ratio_calls = ratio_sites(L, m, td, blocks, self._pad_bids)
-        from il2cpp.terminal_effect import terminal_effects
         terminal_actions = terminal_effects(L, m, td, blocks, self._pad_bids)
-        from il2cpp.unsigned_field import field_bounds, sample_bound
         bounds = field_bounds(L, m, td, blocks, self._pad_bids)
-        from il2cpp.sampled_return import sampled_returns
         output_samples = sampled_returns(L, m, td, blocks, self._pad_bids)
-        from il2cpp.saved_decision import decision_sites,apply_decision,continue_decision
         decisions,decision_calls=decision_sites(L,m,td,blocks,self._pad_bids)
-        from il2cpp.null_argument import null_sites
         arg_nulls=null_sites(L,m,blocks,self._pad_bids)
-        from il2cpp.saved_float_flags import comparison_sites,save_comparison
         float_flags=comparison_sites(L,m,td,blocks,self._pad_bids)
-        from il2cpp.cas_retry import retry_sites
         retries = retry_sites(L,m,td,blocks,self._pad_bids)
-        from il2cpp.string_ratio import string_ratios,string_score
         string_scores,metric_calls=string_ratios(L,m,td,blocks,self._pad_bids)
-        from il2cpp.joined_barrier import joined_marks,store_witness
         marks,mark_calls,mark_writes=joined_marks(L,m,td,blocks,self._pad_bids)
         mark_values=set()
-        from il2cpp.reference_cells import ref_loads,read_cell
         cells=ref_loads(L,m,td,blocks,self._pad_bids)
-        from il2cpp.string_length_bound import bound_sites,difference_sites
         length_bounds=bound_sites(L,m,blocks,self._pad_bids)
         length_differences=difference_sites(L,m,blocks,length_bounds)
-        from il2cpp.two_lane_scale import operand_samples
         scale_operands,shared_divisors=operand_samples(L,m,td,blocks,self._pad_bids)
-        from il2cpp.parked_destination import destination_reads
         parked_destinations=destination_reads(L,m,td,blocks,self._pad_bids)
-        from il2cpp.guarded_ref_alias import compared_fields
         alias_reads=compared_fields(L,m,td,blocks,self._pad_bids)
-        from il2cpp.sampled_vector_math import vector_polls,unordered_component
         vector_scales,component_bounds=vector_polls(L,m,td,blocks,self._pad_bids)
         for ip,row in vector_scales.items():
             if ip not in self.skip_ips and ip not in applications and ip not in dispatch_reads:scalar_fields.setdefault(ip,row)
-        from il2cpp.buffered_dispatch import buffered_receivers
         buffered_fields=buffered_receivers(L,m,td,blocks,self._pad_bids)
         if not any(ip in self.skip_ips or ip in applications or ip in owner_loads or ip in dispatch_reads or ip in nested_fields or ip in scalar_fields for ip in buffered_fields):
             scalar_fields.update(buffered_fields)
-        from il2cpp.sampled_membership import membership_samples
         map_fields,map_calls=membership_samples(L,m,td,blocks,self._pad_bids)
         if not any(ip in self.skip_ips or ip in applications or ip in dispatch_reads or ip in owner_loads or ip in nested_fields or scalar_fields.get(ip,row)!=row for ip,row in map_fields.items()):
             scalar_fields.update(map_fields);scalar_getters.update(map_calls)
@@ -218,15 +222,12 @@ class _AnalyzeMixin:
         L._aggregate_phi_sources = {}
         L._aggregate_phi_types = {}
 
-        from il2cpp.sampled_element import sampled_elements
         sampled_fields = sampled_elements(L, m, td, blocks, self._pad_bids)
         if all(ip not in scalar_fields and ip not in owner_loads and ip not in dispatch_reads and
                ip not in applications and ip not in self.skip_ips and ip not in nested_fields for ip in sampled_fields):
             dispatch_reads.update(sampled_fields)
 
-        from il2cpp.truth_element import checked_elements, park_element
         truth_fields, truth_reads = checked_elements(L,m,td,blocks,self._pad_bids)
-        from il2cpp.parked_array_loop import parked_arrays
         truth_fields.update(parked_arrays(L,m,td,blocks,self._pad_bids))
         if any(ip in applications or ip in dispatch_reads or ip in scalar_fields or ip in owner_loads or
                ip in nested_fields or ip in self.skip_ips for ip in (*truth_fields,*truth_reads)):
@@ -235,7 +236,6 @@ class _AnalyzeMixin:
             for ip,(field,ty,kind) in truth_fields.items():
                 load=next(i for b in blocks for i in b.insns if i.ip==ip)
                 applications[ip]=('field_value',(field,ty),reg_name(load.op0_register),kind)
-        from il2cpp.precall_addend import addend_sites
         old_fields,old_calls=addend_sites(L,m,td,blocks,self._pad_bids)
         if (not set(old_fields).intersection(self.skip_ips) and
                 not any(ip in scalar_fields or ip in applications or ip in dispatch_reads or ip in owner_loads or ip in nested_fields for ip in old_fields) and

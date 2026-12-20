@@ -225,9 +225,14 @@ class _StructureMixin:
             return None
         typ = m.group(1)
         if typ == 'var' or typ.startswith(('ref ', 'scoped ref ')) \
-                or not re.fullmatch(r'[A-Za-z_@][\w@.<>,\[\]*? ]+', typ):
+                or not _StructureMixin._PHI_TAIL_NAME_RX.fullmatch(typ):
             return None
         return typ, m.group(2), rhs
+
+    _PHI_FLOW_RX = re.compile(r'^(?:return|goto|throw|break|continue)\b')
+    _PHI_WORD_RX = re.compile(r'@?\w+')
+    _PHI_PRIOR_DECL_RX = re.compile(r'^\s*[A-Za-z_@][\w@.<>,\[\]*? ]+\s+[A-Za-z_@]\w*\s*;$')
+    _PHI_TAIL_NAME_RX = re.compile(r'[A-Za-z_@][\w@.<>,\[\]*? ]+')
 
     def _phi_decl_match(self, lines, i, references, allow_non_tail=False):
         """Full hoist match at i, or None: `if (c) { ..; T x = a; } else
@@ -283,25 +288,26 @@ class _StructureMixin:
             k1, p1, k2, p2 = pairs[0]
         typ, tok, rhs1 = p1
         rhs2 = p2[2]
-        rx = re.compile(r'(?<![\w.])%s(?![\w])' % re.escape(tok))
-        flow = re.compile(r'^(?:return|goto|throw|break|continue)\b')
         for body in (then, els):
             for b in body:
-                if flow.match(b.strip()):
+                if self._PHI_FLOW_RX.match(b.strip()):
                     return None
+        refs = references(tok)
+        if not any(k > ec for k, _ in refs):
+            return None
+        esc = re.escape(tok)
+        rx = re.compile(r'(?<![\w.])%s(?![\w])' % esc)
         a1 = i + 2 + k1
         a2 = tc + 3 + k2
-        if any(rx.search(mask_literals(rhs, False)[0]) for rhs in (rhs1, rhs2)):
+        if any(tok in rhs and rx.search(mask_literals(rhs, False)[0]) for rhs in (rhs1, rhs2)):
             return None
-        addr = re.compile(r'(?<!&)&(?!&)\s*%s\b|\b(?:ref|out|in)\s+%s\b'
-                          % (re.escape(tok), re.escape(tok)))
-        decl = re.compile(r'(?<![\w.])%s(?![\w])\s*(=(?![=>])|;)'
-                          % re.escape(tok))
+        addr = re.compile(r'(?<!&)&(?!&)\s*%s\b|\b(?:ref|out|in)\s+%s\b' % (esc, esc))
+        decl = re.compile(r'(?<![\w.])%s(?![\w])\s*(=(?![=>])|;)' % esc)
         tdecl = re.compile(
             r'[A-Za-z_@][\w@.<>,\[\]*?]*\s+%s(?![\w])'
-            r'(?=\s*(?:=(?![=])|;|\bin\b|\)))' % re.escape(tok))
+            r'(?=\s*(?:=(?![=])|;|\bin\b|\)))' % esc)
         read = False
-        for k, code in references(tok):
+        for k, code in refs:
             if addr.search(code):
                 return None
             if k < i and (decl.search(code) or tdecl.search(code)):
@@ -335,7 +341,7 @@ class _StructureMixin:
                 comment = False
                 for k, line in enumerate(lines):
                     code, comment = mask_literals(line, comment)
-                    for name in set(re.findall(r'@?\w+', code)):
+                    for name in set(self._PHI_WORD_RX.findall(code)):
                         occurrences.setdefault(name, []).append((k, code))
             return occurrences.get(tok, ())
 
@@ -344,9 +350,7 @@ class _StructureMixin:
         for q in range(n):
             if not lines[q].lstrip().startswith('if ('):
                 continue
-            prior_decl = (_round and q > 0 and re.match(
-                r'^\s*[A-Za-z_@][\w@.<>,\[\]*? ]+\s+[A-Za-z_@]\w*\s*;$',
-                lines[q - 1]))
+            prior_decl = (_round and q > 0 and self._PHI_PRIOR_DECL_RX.match(lines[q - 1]))
             hit = self._phi_decl_match(lines, q, references, _round > 0 and prior_decl)
             if hit is not None:
                 found.append((q, hit))

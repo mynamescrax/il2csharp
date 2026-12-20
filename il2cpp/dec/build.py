@@ -443,6 +443,8 @@ class _BuildMixin:
                 break
         return ['%s%s __ret = default;' % (ind, tn)] + list(lines)
 
+    _TRAIL_LBL_RX = re.compile(r'^L_[0-9a-fA-F]+:$')
+
     def _final_text(self, raw: List[str]) -> List[str]:
         """Last-pass text cleanup over the fully structured statements:
         `default`-junk arrives from several later passes (select folds,
@@ -470,7 +472,7 @@ class _BuildMixin:
         # match labels by the exact `L_x:` spelling and would starve
         # on a `;`-suffixed label.
         for _i in range(len(out)):
-            if not re.match(r'^L_[0-9a-fA-F]+:$', out[_i].strip()):
+            if not out[_i].endswith(':') or not self._TRAIL_LBL_RX.match(out[_i].strip()):
                 continue
             _j = _i + 1
             # fix arm64scaf: // comment lines are transparent here too --

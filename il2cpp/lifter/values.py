@@ -606,7 +606,7 @@ class _ValuesMixin:
         """Freeze reads before an overlapping write, or a call when lv is None."""
         seen = {}
         for reg, value in self.regs.items():
-            if reg == '!flags':
+            if reg == '!flags' or value is None or value._unk and not value._slice and not getattr(value, '_parts', None):
                 continue
             saved = self._kill_one(value, lv, seen)
             if saved is not value:

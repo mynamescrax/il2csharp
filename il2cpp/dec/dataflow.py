@@ -49,7 +49,7 @@ class _DataflowMixin:
         inputs, dests = {}, []
         for masked in masked_lines(lines):
             code = masked.strip()
-            m = pattern.match(code)
+            m = pattern.match(code) if ' = ' in code else None
             if (m and (candidates is None or m[1] in candidates) and 'goto' not in m[2]
                     and not code.startswith('ref ') and self._discardable(m[2])):
                 inputs.setdefault(m[1], set()).update(self._local_refs(m[2]))
@@ -122,12 +122,14 @@ class _DataflowMixin:
                 frames.pop()
             if code:
                 previous = code
-            label = self._LD_LBL_RX.match(code)
-            if label:
-                labels.setdefault(label[1], i)
-            for target in self._LD_GOTO_RX.findall(code):
-                if target in labels:
-                    ends[labels[target]] = i
+            if ':' in code:
+                label = self._LD_LBL_RX.match(code)
+                if label:
+                    labels.setdefault(label[1], i)
+            if 'goto' in code:
+                for target in self._LD_GOTO_RX.findall(code):
+                    if target in labels:
+                        ends[labels[target]] = i
         if ends:
             last = -1
             for i in range(len(clean)):
@@ -141,11 +143,13 @@ class _DataflowMixin:
         Count later writes too: their local declaration must stay in scope."""
         clean = [s.strip() for s in masked_lines(lines)]
         unsafe = self._loop_lines(clean)
-        live = {name for code in clean for name in self._CP_REFOUT_RX.findall(code)}
+        live = {name for code in clean
+                if '&' in code or 'ref' in code or 'out' in code or 'in' in code
+                for name in self._CP_REFOUT_RX.findall(code)}
         live.update(self._param_names)
         out = []
         for line, code, cyclic in zip(reversed(lines), reversed(clean), reversed(unsafe)):
-            m = self._LDEF_RX.match(code)
+            m = self._LDEF_RX.match(code) if ' = ' in code else None
             if (not cyclic and m and m[1] not in live and not code.startswith('ref ')
                     and 'goto' not in m[2] and self._discardable(m[2])):
                 continue
@@ -251,7 +255,9 @@ class _DataflowMixin:
         last_write, scan = {}, []
         for pos, masked in enumerate(masked_lines(lines)):
             code = masked.strip()
-            decl = self._CP_DECL_RX.match(code)
+            has_eq = '=' in code
+            has_inc = '++' in code or '--' in code
+            decl = self._CP_DECL_RX.match(code) if has_eq else None
             if decl:
                 decl_ty.setdefault(decl[2], decl[1].strip())
                 if decl[1].startswith(('ref ', 'scoped ref ')):
@@ -259,8 +265,14 @@ class _DataflowMixin:
             # Without a value-vs-reference proof even an instance call can
             # mutate a struct receiver in place.
             kills = set()
-            for rx in (self._CP_KILLDEF_RX, self._CP_REFOUT_RX, self._CP_PREFIX_RX, self._CP_MEMBER_RX):
-                kills.update(rx.findall(code))
+            if has_eq or has_inc:
+                kills.update(self._CP_KILLDEF_RX.findall(code))
+            if '&' in code or 'ref' in code or 'out' in code or 'in' in code:
+                kills.update(self._CP_REFOUT_RX.findall(code))
+            if has_inc:
+                kills.update(self._CP_PREFIX_RX.findall(code))
+            if '.' in code:
+                kills.update(self._CP_MEMBER_RX.findall(code))
             for name in kills:
                 last_write[name] = pos
             scan.append((code, kills))
@@ -285,7 +297,7 @@ class _DataflowMixin:
                 for k in [k for k, v in active.items() if v == tok]:
                     del active[k]
             s2 = rename_tokens(s, code, active, self._LOC_RX) if active else s
-            m = self._LDEF_RX.match(code)
+            m = self._LDEF_RX.match(code) if ' = ' in code else None
             if (m and self._CP_BARE_RX.fullmatch(m[2]) and m[1] != m[2] and
                     m[1] not in params and m[2] not in params):
                 src = active.get(m.group(2), m.group(2))
@@ -308,7 +320,7 @@ class _DataflowMixin:
         """Local self-copies are redundant even inside loop latches."""
         params = self._param_names
         return [line for line, code in zip(lines, masked_lines(lines))
-                if not (m := self._SELFCOPY_RX.match(line.strip())) or m[1] in params or m[1] not in code]
+                if ' = ' not in line or not (m := self._SELFCOPY_RX.match(line.strip())) or m[1] in params or m[1] not in code]
 
     _VAL_DECL_RX = re.compile(
         r'^(?:(var|[A-Za-z_][\w.<>]*(?:\[\])?) )?(obj\d+|t\d+) = (.+);$')
@@ -327,13 +339,19 @@ class _DataflowMixin:
         unsafe = set(self._param_names)
         clean = list(masked_lines(lines))
         for code in clean:
-            assigned.update(self._VAL_KILL_ASSIGN_RX.findall(code))
-            unsafe.update(self._VAL_KILL_BYREF_RX.findall(code))
-            unsafe.update(self._CP_PREFIX_RX.findall(code))
-            unsafe.update(self._VAL_MEMBER_WRITE_RX.findall(code))
+            has_eq = '=' in code
+            has_inc = '++' in code or '--' in code
+            if has_eq or has_inc:
+                assigned.update(self._VAL_KILL_ASSIGN_RX.findall(code))
+                if '.' in code or '[' in code:
+                    unsafe.update(self._VAL_MEMBER_WRITE_RX.findall(code))
+            if '&' in code or 'ref' in code or 'out' in code or 'in' in code:
+                unsafe.update(self._VAL_KILL_BYREF_RX.findall(code))
+            if has_inc:
+                unsafe.update(self._CP_PREFIX_RX.findall(code))
         available, alias, out = {}, {}, []
         for line, code in zip(lines, clean):
-            m = self._VAL_DECL_RX.match(code.strip())
+            m = self._VAL_DECL_RX.match(code.strip()) if ' = ' in code else None
             if (m and assigned[m[2]] == 1 and m[2] not in unsafe and
                     self._VAL_LOAD_RX.fullmatch(m[3])):
                 key = m[1], m[3]
@@ -396,7 +414,7 @@ class _DataflowMixin:
             return False
         if '"' in frag or "'" in frag or '=>' in frag:
             return False
-        if re.search(r'\?\?|\?\.', frag):
+        if '??' in frag or '?.' in frag:
             return False
         if self._SUB_NEW_RX.search(frag):
             return False
@@ -439,13 +457,15 @@ class _DataflowMixin:
     def _subexpr_cse(self, lines: List[str]) -> List[str]:
         """Reuse pure subexpressions only within a sequence of local definitions."""
         clean = [s.strip() for s in masked_lines(lines)]
-        writes = Counter(tok for code in clean for tok in self._VAL_KILL_ASSIGN_RX.findall(code))
-        taken = {tok for code in clean for tok in self._VAL_KILL_BYREF_RX.findall(code)}
+        writes = Counter(tok for code in clean if '=' in code or '++' in code or '--' in code
+                         for tok in self._VAL_KILL_ASSIGN_RX.findall(code))
+        taken = {tok for code in clean if '&' in code or 'ref' in code or 'out' in code or 'in' in code
+                 for tok in self._VAL_KILL_BYREF_RX.findall(code)}
         taken.update(self._param_names)
         unsafe = self._loop_lines(clean)
         available = []
         for i, line in enumerate(lines):
-            m = self._LDEF_RX.match(clean[i])
+            m = self._LDEF_RX.match(clean[i]) if ' = ' in clean[i] else None
             if not m or unsafe[i] or not self._SUB_DECL_TOK_RX.match(m[1]):
                 available.clear()
                 continue
