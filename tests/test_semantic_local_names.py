@@ -144,3 +144,25 @@ def test_return_equality_is_not_misread_as_a_second_declaration():
         "char character1 = value;",
         "return character1 == 36;",
     ]
+
+
+def test_local_names_do_not_rename_members_or_use_strings_as_collision_evidence():
+    lines = [
+        '/* string obj2 = "comment";',
+        'string obj1 = null; */',
+        'string obj3 = holder.obj1;',
+        'Use(obj1, obj2, obj3, holder.obj3, "obj3", "text1"); // text2',
+    ]
+    out = decompiler()._semantic_local_names(lines)
+    assert out[0] == lines[0]
+    assert out[1] == lines[1]
+    assert out[2] == 'string text1 = holder.obj1;'
+    assert out[3] == 'Use(obj1, obj2, text1, holder.obj3, "obj3", "text1"); // text2'
+
+
+def test_initial_local_and_member_names_can_coexist():
+    dec = decompiler()
+    dec.L = SimpleNamespace(slot_types={}, _var_types={})
+    dec._var_types = {}
+    assert dec._rename_locals(['var t1 = Read();', 'Use(t1, this.t1, "obj1");']) == [
+        'object obj1 = Read();', 'Use(obj1, this.t1, "obj1");']

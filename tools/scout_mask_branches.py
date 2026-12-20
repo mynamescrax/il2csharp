@@ -8,7 +8,10 @@ from collections import Counter
 import json
 from pathlib import Path
 
-from corpus_common import load
+if __package__:
+    from .corpus_common import check_destinations, load
+else:
+    from corpus_common import check_destinations, load
 
 
 def main():
@@ -21,6 +24,8 @@ def main():
     args = p.parse_args()
     if args.first < 0 or args.stop <= args.first or args.max_insns < 4:
         p.error('need a nonempty row interval and at least four instructions')
+    if args.save:
+        check_destinations([args.metadata, args.binary], [args.save])
     il = load(args.source, args.metadata, args.binary)
     from iced_x86 import Mnemonic as M, OpKind as K
     from il2cpp import Decompiler, Lifter
@@ -69,7 +74,8 @@ def main():
         low_byte_test.predicate = formatter
     print(json.dumps(counts, sort_keys=True))
     if args.save:
-        Path(args.save).write_text(json.dumps(dict(counts=counts, rows=rows), indent=2), encoding='utf8')
+        with Path(args.save).open('x', encoding='utf-8') as stream:
+            json.dump(dict(counts=counts, rows=rows), stream, indent=2)
 
 
 if __name__ == '__main__':

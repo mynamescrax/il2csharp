@@ -1,5 +1,6 @@
 from il2cpp.prelude import *  # noqa: F401,F403
 from functools import lru_cache
+from il2cpp.common import _SYS_CSHARP, csharp_type_name
 
 _NONASCII_RX = re.compile(r'[^\x00-\x7f]+')
 
@@ -61,6 +62,23 @@ true try typeof uint ulong unchecked unsafe ushort using virtual void volatile w
 def safe_ident(n: str) -> str:
     s = sanitize(n)
     return s if s not in CSHARP_KEYWORDS else s + '_'
+
+
+@lru_cache(maxsize=32768)
+def source_path(path: str) -> str:
+    """Spell raw namespace and TypeDef segments the same way as declarations."""
+    if not path:
+        return ''
+    return '.'.join(safe_ident(part) for part in path.split('.'))
+
+
+def method_ident(name: str) -> str:
+    head, _, member = name.lstrip('.').rpartition('.')
+    return (sanitize_qualifier(csharp_type_name(head)) + '.' if head else '') + safe_ident(member)
+
+
+def type_ident(full: str) -> str:
+    return _SYS_CSHARP.get(full) or source_path(full)
 
 
 def sanitize_qualifier(s: str) -> str:
@@ -148,6 +166,14 @@ def repr_f64(v):
     return s + 'd' if ('.' in s or 'e' in s) else s + '.0d'
 
 
-# ----------------------------------------------------------------------------
-# il2cpp.h-style C header emitter (Il2CppDumper-compatible struct layout)
-# ----------------------------------------------------------------------------
+def reserve_name(used, stem, key=str.casefold):
+    """Reserve the actual spelling too: a generated Foo_2 may be a later input."""
+    base = key(stem)
+    n = used.get(base, 0) + 1
+    name = stem if n == 1 else '%s_%d' % (stem, n)
+    while key(name) in used:
+        n += 1
+        name = '%s_%d' % (stem, n)
+    used[base] = n
+    used[key(name)] = 1
+    return name

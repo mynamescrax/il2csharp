@@ -7,9 +7,8 @@ four stale args; naming routes through `il2cpp_array_addr` with arity 2
 (array, index). The stride rides in rt_array_addr for the indexed
 render follow-up.
 """
-from types import SimpleNamespace as NS
-
 from il2cpp import Lifter
+from test_runtime_helpers import HELPER, sample
 
 BODY_A = bytes.fromhex(
     '4883ec283b511873134869c2780100004883c0204803c14883c428c3e84f7e0400cc')
@@ -17,14 +16,11 @@ BODY_B = bytes.fromhex(
     '4883ec283b51187314488d045248c1e0054883c0204803c14883c428c3e81e7e0400cc')
 
 
-def lifter_for(body, target=0x5000, cands=None):
-    lift = Lifter.__new__(Lifter)
-    lift.il = NS(addr_candidates=cands or {},
-                 function_extent=lambda va: (target, target + len(body)))
-    lift.bin = NS(read=lambda va, n: body if va == target else None,
-                  is_exec_va=lambda va: va == target,
-                  exports={})
-    return lift, target
+def lifter_for(body, cands=None):
+    il = sample(b'\xc3', helper=body)
+    il.addr_candidates = cands or {}
+    il.function_extent = lambda va: (va, va + len(body))
+    return Lifter(il), HELPER
 
 
 def test_imul_variant_proves_stride():
@@ -56,33 +52,29 @@ def test_rejects_misdirected_guard():
 
 
 def test_rejects_registered_targets():
-    lift, target = lifter_for(BODY_A, cands={0x5000: [('method', 0)]})
+    lift, target = lifter_for(BODY_A, cands={HELPER: [('method', 0)]})
     assert lift._is_array_addr_helper(target) is None
 
 
 def test_lazy_name_memoizes():
     lift, target = lifter_for(BODY_A)
-    lift.rt_names = {}
-    assert lift._array_addr_name(target) == 'il2cpp_array_addr'
+    assert lift._call_name(target) == 'il2cpp_array_addr'
     assert lift.rt_names[target] == 'il2cpp_array_addr'
-    assert lift._array_addr_name(target) == 'il2cpp_array_addr'
+    assert lift._call_name(target) == 'il2cpp_array_addr'
 
 
 def test_lazy_name_declines_mutated_body():
     bad = bytearray(BODY_A)
     bad[5] ^= 0xFF
     lift, target = lifter_for(bytes(bad))
-    lift.rt_names = {}
-    assert lift._array_addr_name(target) is None
+    assert lift._call_name(target) == 'sub_2000'
     assert target not in lift.rt_names
 
 
 def test_lazy_name_caches_stride_not_true():
     lift, target = lifter_for(BODY_A)
-    lift.rt_names = {}
-    assert lift._array_addr_name(target) == 'il2cpp_array_addr'
-    assert lift.__dict__.get('rt_array_addr', {}).get(target) == 0x178
+    assert lift._call_name(target) == 'il2cpp_array_addr'
+    assert lift.rt_array_addr[target] == 0x178
     lift2, target2 = lifter_for(BODY_B)
-    lift2.rt_names = {}
-    assert lift2._array_addr_name(target2) == 'il2cpp_array_addr'
-    assert lift2.__dict__.get('rt_array_addr', {}).get(target2) == 0x60
+    assert lift2._call_name(target2) == 'il2cpp_array_addr'
+    assert lift2.rt_array_addr[target2] == 0x60

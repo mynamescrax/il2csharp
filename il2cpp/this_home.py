@@ -4,6 +4,7 @@ from bisect import bisect_right
 from il2cpp.binary import PE
 from il2cpp.prelude import *  # noqa: F401,F403
 from il2cpp.runtime.meta import IMM_OPS
+from il2cpp.runtime.registration import shared_spec_entry
 from il2cpp.text import sdisp
 
 if HAVE_ICED:
@@ -73,7 +74,53 @@ def _fixed_frame(insns, unwind, *, require_receiver_home=True):
     return (saved, sp, entry_rax) if unwind[4:4+2*unwind[2]] == b''.join(reversed(codes)) else None
 
 
-def _reloads(insns, pads, unwind, borrows=None):
+def _private_receiver_address(il, by_ip, lea, sp, pads, lift):
+    """A finally descriptor may store &this in an otherwise unread frame slot."""
+    if not il or len(pads) != 1 or lea.op0_register != IReg.RAX:
+        return False
+    store = by_ip.get(lea.next_ip)
+    if (not store or store.mnemonic != Mnemonic.MOV or store.memory_base != IReg.RSP or
+            store.memory_index or store.has_segment_prefix or store.op1_register != IReg.RAX):
+        return False
+    slot = sdisp(store.memory_displacement)
+    if not 32 <= slot <= -sp - 8:
+        return False
+    # RAX has no other use before the direct call replaces it.
+    clear = by_ip.get(store.next_ip)
+    reload = by_ip.get(clear.next_ip) if clear else None
+    call = by_ip.get(reload.next_ip) if reload else None
+    if (not call or not call.is_call_near or clear.mnemonic != Mnemonic.XOR or
+            clear.op0_register != IReg.R8D or clear.op1_register != IReg.R8D or
+            reload.mnemonic != Mnemonic.MOV or reload.op0_register != IReg.RCX or
+            reload.memory_base != IReg.RSP or reload.memory_index or reload.has_segment_prefix or
+            reload.memory_displacement != lea.memory_displacement):
+        return False
+    for i in by_ip.values():
+        if i.ip <= store.ip:
+            continue
+        if i.memory_base == IReg.RSP:
+            start = sdisp(i.memory_displacement)
+            if (i.mnemonic == Mnemonic.LEA or i.memory_index or i.has_segment_prefix or
+                    start < slot + 8 and start + MemorySizeExt.size(i.memory_size) > slot):
+                return False
+        if i.flow_control not in (FlowControl.CALL, FlowControl.INDIRECT_CALL):
+            continue
+        trap = by_ip.get(i.next_ip)
+        if i.ip > pads[0] and trap and trap.mnemonic == Mnemonic.INT3:
+            # INT3 alone says nothing about stack arguments read by the call.
+            from il2cpp.runtime.eh import rethrow_core
+            if not lift or not i.is_call_near or not rethrow_core(lift, lift._noreturn_forwarder(i.near_branch_target)):
+                return False
+            continue
+        candidates = il.addr_candidates.get(i.near_branch_target, ()) if i.is_call_near else ()
+        # Allow room for this, an sret pointer and the hidden MethodInfo.
+        if not candidates or any(kind != 'method' or not 0 <= mi < len(il.meta.methods) or
+                                 il.meta.methods[mi].param_count + 3 > slot // 8 for kind, mi in candidates):
+            return False
+    return True
+
+
+def _reloads(insns, pads, unwind, borrows=None, il=None, lift=None):
     frame = _fixed_frame(insns, unwind)
     if not frame:
         return {}
@@ -128,7 +175,8 @@ def _reloads(insns, pads, unwind, borrows=None):
                          i.op0_register == IReg.RCX and nxt.flow_control == FlowControl.CALL or
                          i.op0_register == IReg.RBX and nxt.mnemonic == Mnemonic.MOV and
                          nxt.memory_base == IReg.RSP and nxt.op1_register == IReg.RBX))
-                if not bounded and not local:
+                if not bounded and not local and not (off == 8 and not entry_rax and
+                        _private_receiver_address(il, by_ip, i, sp, pads, lift)):
                     return {}
             elif ip != saved and any(m.access in _WRITE for m in info.used_memory()):
                 if not width or off < 16 and off + width > 8:
@@ -206,11 +254,13 @@ def _bounded_borrows(il, insns, pads):
             if k < 0:
                 continue
             hidden = insns[k]
-            if hidden.mnemonic != Mnemonic.MOV or hidden.op0_register != IReg.R9 or not hidden.is_ip_rel_memory_operand:
+            if (hidden.mnemonic != Mnemonic.MOV or hidden.op0_register != IReg.R9 or
+                    hidden.memory_base != IReg.RIP or hidden.has_segment_prefix):
                 continue
             usage = il.decode_slot(hidden.ip_rel_memory_address) or {}
             si = usage.get('idx', -1)
-            if usage.get('kind') != 6 or not 0 <= si < len(il.method_specs):
+            if (usage.get('kind') != 6 or not 0 <= si < len(il.method_specs) or
+                    shared_spec_entry(il, si) != target or not il.bin.is_exec_va(target)):
                 continue
             mi = il.method_specs[si][0]
             if not 0 <= mi < len(il.meta.methods):
@@ -240,7 +290,8 @@ def _bounded_borrows(il, insns, pads):
     return spans
 
 
-def saved_this_reloads(il, method, td, insns, eh):
+def saved_this_reloads(lift, method, td, insns, eh):
+    il = lift.il
     pads = (eh or {}).get('pads') or ()
     if (not pads or not isinstance(il.bin, PE) or not il.bin.is64 or method.is_static or
             td.is_valuetype or not insns or len(insns) > 1024 or not 0 <= method.return_type < len(il.types)):
@@ -258,11 +309,20 @@ def saved_this_reloads(il, method, td, insns, eh):
     # The frame/home must already exist before the first protected range.
     data = il.bin.read(il.bin.image_base + ui, 4) or b''
     spans = (eh or {}).get('try_ranges')
-    if len(data) != 4 or not spans or any(a < method.addr + data[1] for _,_,_,ranges in spans for a,_ in ranges):
+    if len(data) != 4 or any(a < method.addr + data[1] for _,_,_,ranges in spans or () for a,_ in ranges):
         return {}
     raw = il.bin.read(il.bin.image_base + ui, 4 + 2 * data[2]) or b''
     frame = _fixed_frame(insns, raw)
     if frame is None:
         return {}
+    if not spans:
+        # An empty IP map can still describe a single filtered operation.
+        # Its funclet returns without modifying the saved receiver home.
+        from il2cpp.runtime.eh import catch_filter
+        handlers = eh.get('handlers', ())
+        if (eh.get('states') != [] or eh.get('ntry') != 1 or len(handlers) != 1 or
+                handlers[0]['continuations'] != pads or not 0x20 <= handlers[0]['catch_object'] <= -frame[1] - 8 or
+                not catch_filter(lift, handlers[0])):
+            return {}
     borrows = _bounded_borrows(il, insns, pads) if frame[2] else None
-    return _reloads(insns, pads, raw, borrows)
+    return _reloads(insns, pads, raw, borrows, il, lift)

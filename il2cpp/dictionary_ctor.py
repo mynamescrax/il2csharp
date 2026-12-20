@@ -1,5 +1,6 @@
 """Closed dictionary constructor into a Win64 getter's hidden result buffer."""
-import json
+from il2cpp.runtime.meta import meta_lit_repr
+from il2cpp.runtime.helpers import raises_exception
 
 from il2cpp.awaiter import _object_new_abi, _spec_entry
 from il2cpp.binary import PE
@@ -97,27 +98,14 @@ def _error_message(lift,method,seq):
             context.get('kind')!=3 or context.get('idx')!=method.index): return None
     ps=il.meta.method_params(md); idx=literal.get('idx',-1)
     if len(ps)!=1 or il._closed_type_key(il.types[ps[0].type])!=(0x0e,0) or not 0<=idx<len(il.meta.string_literals): return None
-    # The helper clears the newly constructed exception's two trace fields,
-    # then forwards exception + MethodInfo to the core used by the C export.
-    addr=raise_call.near_branch_target; lo,hi=il.function_extent(addr)
-    if lo!=addr or not 0<hi-lo<=64: return None
-    ii=list(Decoder(64,il.bin.read(lo,hi-lo) or b'',ip=lo))
-    if len(ii)!=13 or any(x.has_segment_prefix or x.memory_index!=R.NONE for x in ii): return None
-    save,push,sp,a,b,offset,c1,other,c2,d,c,throw,trap=ii
-    if (not _store(save,R.RSP,8,R.RBX) or push.mnemonic!=M.PUSH or push.op0_register!=R.RDI or not _sp(sp,M.SUB,32) or
-            not _rr(a,M.MOV,R.RDI,R.RCX) or not _rr(b,M.MOV,R.RBX,R.RDX) or offset.mnemonic!=M.ADD or offset.op0_register!=R.RCX or
-            offset.op1_kind!=K.IMMEDIATE8TO64 or offset.immediate8to64!=0x38 or not _load(other,R.RCX,R.RDI,0x40,M.LEA) or
-            not _call(c1) or not _call(c2) or c1.near_branch_target!=c2.near_branch_target or
-            il.bin.read(c1.near_branch_target,8)!=bytes.fromhex('48c70100000000c3') or not _rr(d,M.MOV,R.RDX,R.RBX) or not _rr(c,M.MOV,R.RCX,R.RDI) or
-            not _call(throw) or trap.mnemonic!=M.INT3): return None
-    chain=il.instance_field_chain(md.declaring) or {}
-    if [chain.get(off,(None,))[0] for off in (0x38,0x40)]!=['_stackTrace','_stackTraceString']: return None
-    exports=[p for p,n in il.bin.exports.items() if n=='il2cpp_raise_exception']
-    if len(exports)!=1:return None
-    e=exports[0];code=il.bin.read(e,12) or b''
-    if (len(code)!=12 or code[:7]!=bytes.fromhex('4883ec28 33d2 e8') or code[-1]!=0xcc or
-            e+11+int.from_bytes(code[7:11],'little',signed=True)!=throw.near_branch_target): return None
-    return json.dumps(il.meta.string_literal(idx),ensure_ascii=True)
+    addr = raise_call.near_branch_target
+    if (not lift._raise_core or addr == lift._raise_core or lift._native_entry(addr) != addr or
+            il.function_extent(addr) != (addr, addr + 46) or not raises_exception(lift, addr)):
+        return None
+    chain = il.instance_field_chain(md.declaring) or {}
+    if [chain.get(off, (None,))[0] for off in (0x38, 0x40)] != ['_stackTrace', '_stackTraceString']:
+        return None
+    return meta_lit_repr(il.meta.string_literal(idx))
 
 
 def _metadata_guard(lift,cmp,branch,token,init,ready,join,slot):
@@ -143,7 +131,7 @@ def _cache_flow(lift,seq,slot,inline):
             check.op1_kind==K.IMMEDIATE8TO64 and check.immediate8to64==0 and hot.mnemonic==M.JNE and
             hot.near_branch_target==(last.ip if inline else last.next_ip) and _load(addr,R.RDX,R.RSP,home,M.LEA) and
             zero.mnemonic==M.MOV and zero.memory_base==R.RSP and zero.memory_displacement==home and zero.op1_kind==K.IMMEDIATE8 and zero.immediate8==0 and
-            _call(box) and box.near_branch_target==lift.rt_value_box and lift.il.bin.exports.get(box.near_branch_target)=='il2cpp_value_box' and
+            _call(box) and box.near_branch_target==lift.rt_value_box and
             _slot(again,R.RCX,M.MOV)==slot and _load(stat,R.RDX,R.RCX,0xb8) and _store(store,R.RDX,0,R.RAX) and
             _rr(barrier_arg,M.MOV,R.RDX,R.RAX) and _slot(again2,R.RCX,M.MOV)==slot and _load(dest,R.RCX,R.RCX,0xb8) and
             _call(barrier) and barrier.near_branch_target in lift.rt_wbarrier and _slot(reload,R.RAX,M.MOV)==slot and _load(last,R.RAX,R.RAX,0xb8))

@@ -1,10 +1,13 @@
 """Resolve shared awaiter calls on proven Win64 stack homes."""
 import re
 
+from il2cpp.initguard import class_flag, is_class_initializer
 from il2cpp.binary import PE
 from il2cpp.csharp import FA_LITERAL, FA_STATIC, field_attrs
 from il2cpp.entrylive import entry_live_args
 from il2cpp.prelude import HAVE_ICED
+from il2cpp.runtime.helpers import object_new_core
+from il2cpp.runtime.registration import spec_entry as _spec_entry
 from il2cpp.text import reg_name, sdisp
 from il2cpp.x64 import KLASS_STATIC_FIELDS, KLASS_VTABLE
 
@@ -100,13 +103,12 @@ def _class_init_guard(lift, klass, cmp, jne, init, resume, *, eax_zero=False):
     seq = (klass, cmp, jne, init, resume)
     return (all(a.next_ip == b.ip for a,b in zip(seq, seq[1:])) and not any(i.has_segment_prefix for i in seq) and
             klass.mnemonic == Mnemonic.MOV and klass.op0_register == IReg.RCX and klass.is_ip_rel_memory_operand and
-            cmp.mnemonic == Mnemonic.CMP and cmp.memory_base == IReg.RCX and cmp.memory_index == IReg.NONE and
-            cmp.memory_displacement == 0xe4 and MemorySizeExt.size(cmp.memory_size) == 4 and
+            class_flag(lift.il, cmp) and
             ((cmp.op1_kind in (OpKind.IMMEDIATE8TO32, OpKind.IMMEDIATE32) and cmp.immediate(1) == 0) or
              (eax_zero and cmp.op1_register == IReg.EAX)) and
             jne.mnemonic == Mnemonic.JNE and jne.near_branch_target == resume.ip and
             init.mnemonic == Mnemonic.CALL and init.op0_kind == OpKind.NEAR_BRANCH64 and
-            lift._call_name(init.near_branch_target) == 'il2cpp_runtime_class_init')
+            is_class_initializer(lift, init.near_branch_target))
 
 
 def _yield_home(lift, block, ip, owner):
@@ -289,27 +291,17 @@ def _object_new_abi(lift, target):
     """
     il = lift.il
     b = getattr(il, 'bin', None)
-    if (target != getattr(lift, 'rt_alloc', None) or not isinstance(b, PE) or not b.is64 or
-            not b.is_exec_va(target) or il.addr_candidates.get(target)):
+    if (not isinstance(b, PE) or not b.is64 or not b.is_exec_va(target)
+            or il.addr_candidates.get(target) or target in getattr(il, 'addr_to_method', {})):
         return False
-    if b.exports.get(target) == 'il2cpp_object_new':
-        return True
     if target in b.exports:
-        return False
-    exports = [va for va, name in b.exports.items() if name == 'il2cpp_object_new']
-    if len(exports) != 1 or not b.is_exec_va(exports[0]):
-        return False
-    export = exports[0]
-    thunk, wrapper = b.read(target, 5) or b'', b.read(export, 18) or b''
-    # thunk: jmp core. Export: sub rsp,28h; call core; jmp epilogue;
-    # exception result: xor eax,eax; epilogue: add rsp,28h; ret.
-    if (len(thunk) != 5 or thunk[0] != 0xe9 or len(wrapper) != 18 or
-            wrapper[:5] != bytes.fromhex('4883ec28 e8') or
-            wrapper[9:] != bytes.fromhex('eb02 33c0 4883c428 c3')):
-        return False
-    core = target + 5 + int.from_bytes(thunk[1:], 'little', signed=True)
-    return (core == export + 9 + int.from_bytes(wrapper[5:9], 'little', signed=True) and
-            not export <= core < export+18 and not target <= core < target+5 and b.is_exec_va(core))
+        return b.unique_export('il2cpp_object_new') == target
+    if hasattr(lift, 'rt_names'):
+        return lift.rt_names.get(target) == 'il2cpp_object_new'
+    core = object_new_core(b)
+    raw = b.read(target, 5) or b''
+    return (core is not None and len(raw) == 5 and raw[0] == 0xe9 and not target <= core < target + 5
+            and target + 5 + int.from_bytes(raw[1:], 'little', signed=True) == core)
 
 
 def _shared_integer_body(lift, target):
@@ -595,25 +587,6 @@ def yield_producer(lift, ins, regs, xmm):
             lift.stack_map.get(getattr(regs[0], '_stack_offset', None)) == slot and
             getattr(lift.stack_values.get(slot), 'ty', None) == types[0]):
         return slot + '.GetAwaiter() /* shared implementation */', types[1]
-    return None
-
-
-def _spec_entry(il, si, mi):
-    # A MethodRef in R9 alone could be stale. The v31 registration row
-    # carries an explicit methodIndex into genericMethodPointers; its row
-    # ordinal need not equal that index. Index once per builder MethodDef,
-    # not once per async state machine. Conflicting rows are not evidence.
-    cache = il.__dict__.setdefault('_awaiter_spec_indices', {})
-    if mi not in cache:
-        indices = {}
-        for spec, index, _, _ in il.generic_method_table_list:
-            if 0 <= spec < len(il.method_specs) and il.method_specs[spec][0] == mi:
-                if indices.setdefault(spec, index) != index:
-                    indices[spec] = -1
-        cache[mi] = indices
-    index = cache[mi].get(si, -1)
-    if 0 <= index < il.generic_method_pointers_count:
-        return il.bin.qword(il.generic_method_pointers + 8 * index)
     return None
 
 

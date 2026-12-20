@@ -20,7 +20,7 @@ from il2cpp.parent_lookup import _list_member
 from il2cpp.prelude import HAVE_ICED
 from il2cpp.shared_field import reference_field_at
 from il2cpp.stack_local_frame import stack_local_frame
-from il2cpp.text import reg_name,sdisp
+from il2cpp.text import sdisp
 
 if HAVE_ICED:
     from iced_x86 import Decoder,FlowControl as F,Mnemonic as M,OpKind as K,Register as R,RegisterExt

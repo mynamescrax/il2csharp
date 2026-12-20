@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 from iced_x86 import Decoder
 
-from il2cpp import Expr, Lifter
+from il2cpp import Binary, Expr, Il2Cpp, Lifter
 
 BOOL = (0, 0x02 << 16)
 SHORT = (0, 0x06 << 16)
@@ -21,8 +21,8 @@ def lifter(regs=None, fields=None, field_types=None):
     il = NS(types=types, _type_enum=lambda t: (t[1] >> 16) & 0xFF if t else 0,
             instance_field_chain=lambda td: chain,
             type_from_ptr=lambda ptr: INT if ptr == ARRAY[0] else None,
-            # array element stride: references are 8 bytes
-            _sf_field_size=lambda fty, depth: 8 if fty is not None else None)
+            _sf_field_size=lambda fty, depth: Il2Cpp._SF_PRIM.get(Il2Cpp._type_enum(fty), 8)
+            if fty is not None else None)
     meta = NS(typedefs=[NS(is_valuetype=False)])
     lift = Lifter.__new__(Lifter)
     lift.il, lift.meta = il, meta
@@ -44,6 +44,140 @@ def execute(lift, hex_bytes):
     return [text for _, text, _ in lift.out]
 
 
+@pytest.mark.parametrize('name, family', [
+    ('RAX', 'RAX'), ('AH', 'RAX'), ('EDI', 'RDI'), ('R9D', 'R9'), ('R12W', 'R12'),
+    ('R15L', 'R15'), ('XMM0', 'XMM0'), ('YMM9', 'XMM9'), ('ZMM31', 'XMM31'),
+])
+def test_register_family_is_the_same_for_numeric_and_symbolic_inputs(name, family):
+    from iced_x86 import Register
+    from il2cpp import reg_name
+    assert reg_name(getattr(Register, name)) == family
+    assert reg_name(name) == reg_name('Register.' + name) == family
+
+
+def test_unsupported_wide_simd_write_invalidates_the_low_scalar_lane():
+    lift = lifter({'XMM0': Expr('old', FLOAT, 'float'), 'XMM1': Expr('other', FLOAT, 'float')})
+    execute(lift, 'c5f877')  # vzeroupper preserves the low 128 bits
+    assert lift.regs['XMM0'].text == 'old'
+    execute(lift, '62f17d486fc1')  # vmovdqa32 zmm0,zmm1
+    assert lift.regs['XMM0']._unk and lift.regs['XMM1'].text == 'other'
+
+
+@pytest.mark.parametrize('code', ['89c8', '6689c8', '88c8', '0fb6c1', '4863c1', '8d4110', '91'])
+def test_a_partial_address_never_names_the_original_object(code):
+    lift = lifter()
+    execute(lift, code)
+    result = lift.regs.get('RAX')
+    assert not result or (result._unk and result.ty is None)
+
+
+@pytest.mark.parametrize('code', ['89d0', '6689d0', '0fb7c2', '8d4208'])
+def test_a_truncated_stack_address_loses_its_home(code):
+    lift = lifter()
+    execute(lift, '4889e2' + code)
+    assert lift.regs['RDX']._stack_offset == 0
+    result = lift.regs.get('RAX')
+    assert not result or (result._unk and result._stack_offset is None)
+
+
+@pytest.mark.parametrize('code', ['678b4110', '67895110', '658b4110', '64895110', '678b442420', '67488d0424'])
+def test_segment_or_address_size_override_cannot_select_a_flat_home(code):
+    from il2cpp.prelude import IncompleteLift
+    lift = lifter()
+    with pytest.raises(IncompleteLift, match='address'):
+        execute(lift, code)
+    assert not lift.stack_map
+
+
+def test_unmodelled_rbp_write_does_not_reuse_a_previous_frame():
+    lift = lifter()
+    execute(lift, '4889e5')
+    assert lift._rbp_is_frame()
+    execute(lift, '480f38f029')   # movbe rbp,[rcx] (unmodelled)
+    assert not lift._rbp_is_frame()
+    execute(lift, '4889e5 4889dd')   # mov rbp,rsp; mov rbp,rbx (untracked)
+    assert not lift._rbp_is_frame()
+    execute(lift, '4889e5 480fbee9')  # movsx rbp,cl (part of a reference)
+    assert not lift._rbp_is_frame()
+
+
+@pytest.mark.parametrize('code', ['31c9', '29c9', '4831c9', '4829c9'])
+def test_integer_zero_idiom_drops_a_previous_pointer_type(code):
+    lift = lifter()
+    execute(lift, code)
+    value = lift.regs['RCX']
+    assert value.text == '0' and value.kind == 'int' and not value._unk
+    assert value.ty != OBJECT
+
+
+@pytest.mark.parametrize('ty', [OBJECT, (0, 14 << 16), (0, 28 << 16), ARRAY])
+def test_reference_compared_with_qword_zero_is_null(ty):
+    lift = lifter(fields={0x10: ('item', 0)}, field_types=[ty])
+    code = execute(lift, '48837910007401')
+    assert code == ['if (this.item == null) goto L_1008;']
+
+
+def test_scalar_zero_comparison_is_numeric():
+    lift = lifter(fields={0x10: ('count', 0)}, field_types=[(0, 10 << 16)])
+    assert execute(lift, '48837910007401') == ['if (this.count == 0) goto L_1008;']
+
+
+def test_store_uses_low_dword_of_a_sign_extended_parameter():
+    lift = lifter({'RCX': Expr('this', OBJECT, 'obj'), 'RDX': Expr('amount', INT, 'int')},
+                  fields={0x10: ('count', 0)}, field_types=[INT])
+    assert execute(lift, '4863d2 895110') == ['this.count = unchecked((int)(unchecked((long)(int)(amount))));']
+
+
+def test_integer_store_to_unsigned_storage_preserves_all_bits():
+    lift = lifter({'RCX': Expr('this', OBJECT, 'obj'), 'RDX': Expr('amount', INT, 'int')},
+                  fields={0x10: ('mask', 0)}, field_types=[(0, 9 << 16)])
+    assert execute(lift, '895110') == ['this.mask = unchecked((uint)(amount));']
+
+
+def test_field_access_through_a_byref_struct_dereferences_the_argument_once():
+    ty = (0, (0x11 << 16) | (1 << 29))
+    lift = lifter({'RCX': Expr('&d', ty, 'byref'), 'RDX': Expr('value', INT, 'int')},
+                  fields={16: ('x', 0), 20: ('y', 0)}, field_types=[INT])
+    lift.meta.typedefs[0].is_valuetype = True
+    assert execute(lift, '8b4104 8911') == ['d.x = value;']
+    assert lift.regs['RAX'].text == 'd.y'
+
+
+@pytest.mark.parametrize('offset,opcode,width', [(0x130, '0fb6', 5), (0xe4, '8b', 8)])
+def test_class_layout_scalar_fields_are_not_truncated_managed_pointers(offset, opcode, width):
+    lift = lifter({'RCX': Expr('typeof(Widget)', OBJECT, 'klass')})
+    execute(lift, opcode + '81' + struct.pack('<I', offset).hex())
+    result = lift.regs['RAX']
+    assert not result._unk and result.kind == 'int'
+    assert 'typeof(Widget).' in result.text and lift.il._type_enum(result.ty) in {width, 8}
+
+
+def test_boolean_fields_accept_setcc_and_narrow_complement_with_real_metadata_bits():
+    boolean = (45, 0x80020000)
+    lift = lifter({'RCX': Expr('this', OBJECT, 'obj'), 'RDX': Expr('on', boolean, 'int')},
+                  fields={16: ('a', 0), 17: ('b', 0)}, field_types=[(45, 0x80020006)])
+    assert execute(lift, '80f201 885110 84d2 0f95c0 884111') == [
+        'this.a = !(on);', 'this.b = !(on);']
+
+
+def test_narrow_field_arithmetic_promotes_before_truncating_at_the_store():
+    lift = lifter(fields={16: ('size', 0)}, field_types=[(0, 7 << 16)])
+    body = execute(lift, '0fb75110 8d4201 66894110 8bc2')
+    assert 'unchecked((ushort)(' in body[-1]
+    assert all(not s.startswith('ushort ') for s in body)
+
+
+def test_packed_zero_can_end_in_a_complete_enum_field():
+    enum = (1, 0x11 << 16)
+    lift = lifter(fields={16: ('a', 0), 17: ('b', 0), 18: ('mode', 1)},
+                  field_types=[BOOL, enum, (0, 7 << 16)])
+    lift.meta.typedefs.append(NS(is_valuetype=True, is_enum=True, element=2, name='Mode'))
+    lift.il.enum_members = lambda td: {0: 'None'} if td == 1 else None
+    lift.il.type_name = lambda ty: 'Options.Mode' if ty == enum else 'bool'
+    lift.il._sf_field_size = lambda ty, _: 2 if ty == enum else 1
+    assert execute(lift, 'c7411000000000') == ['this.a = false;', 'this.b = false;', 'this.mode = Options.Mode.None;']
+
+
 @pytest.mark.parametrize('code,te', [('8bc10fc8', 8), ('0fc98bc1', 9),
                                      ('488bc1480fc8', 10), ('480fc9488bc1', 11)])
 def test_bswap_leaf_uses_typed_argument_and_preserves_flags(code, te):
@@ -58,13 +192,9 @@ def test_bswap_leaf_uses_typed_argument_and_preserves_flags(code, te):
 
 
 @pytest.mark.parametrize('code,arg,ret', [
-    ('8bc10fc8c3', 8 << 16, 10 << 16),       # 32-bit write, 64-bit return
-    ('8bc1480fc8c3', 10 << 16, 10 << 16),    # zeroed high bits before the swap
-    ('480fc98bc1c3', 10 << 16, 10 << 16),    # upper half lost after the swap
     ('8bc10fc8c3', (8 << 16) | (1 << 29), 8 << 16),  # ref input
     ('8bc10fc8c3', 8 << 16, (8 << 16) | (1 << 29)),  # ref return
     ('8bc10fc8c3', 0x12 << 16, 0x12 << 16),  # reference type
-    ('8bc10fc890c3', 8 << 16, 8 << 16),      # not the direct leaf pattern
 ])
 def test_bswap_does_not_claim_unproven_return(code, arg, ret):
     lift = lifter({'RCX': Expr('bits', (0, arg), 'int')}, field_types=[(0, ret)])
@@ -112,6 +242,30 @@ def test_packed_boolean_dword_store_preserves_all_four_bytes():
         'this.b0 = true;', 'this.b1 = false;', 'this.b2 = true;', 'this.b3 = false;']
 
 
+def test_packed_store_preserves_adjacent_boolean_signed_and_unsigned_fields():
+    lift = lifter(fields={16: ('yes', 0), 17: ('no', 0), 18: ('code', 1), 20: ('mask', 2)},
+                  field_types=[BOOL, SHORT, (0, 9 << 16)])
+    assert execute(lift, 'c74110010085ff 31c0 48894110') == [
+        'this.yes = true;', 'this.no = false;', 'this.code = -123;',
+        'this.yes = false;', 'this.no = false;', 'this.code = 0;', 'this.mask = 0;']
+
+
+def test_adjacent_integer_fields_are_stored_in_little_endian_order():
+    lift = lifter(fields={16: ('low', 0), 20: ('high', 0)}, field_types=[INT])
+    assert execute(lift, '48b80100008002000000 48894110') == [
+        'this.low = -2147483647;', 'this.high = 2;']
+
+
+@pytest.mark.parametrize('second', [None, 17, 19])
+def test_a_wide_store_across_a_hole_or_overlap_is_never_one_short_field(second):
+    fields = {16: ('a', 0)}
+    if second:
+        fields[second] = ('b', 1)
+    lift = lifter(fields=fields, field_types=[SHORT, SHORT])
+    lines = execute(lift, 'c7411001000200')
+    assert len(lines) == 1 and 'uint*' in lines[0] and '131073' in lines[0]
+
+
 def test_single_byte_boolean_store_is_unchanged():
     assert execute(lifter(), 'c6411001') == ['this.first = true;']
 
@@ -150,10 +304,12 @@ def test_integer_address_math_does_not_hint_an_array_as_int():
     assert lift.regs['R8'].kind == 'arr'
 
 
-def test_unknown_scalar_arithmetic_still_receives_integer_hint():
+@pytest.mark.parametrize('code,expected', [('4183c002', INT), ('4983c002', (0, 10 << 16))])
+def test_unknown_scalar_arithmetic_receives_its_native_lane_type(code, expected):
     lift = lifter({'R8': Expr('t0', None, '?')})
-    execute(lift, '4983c002')
-    assert lift._type_hints['t0'] == INT
+    execute(lift, code)
+    assert lift._type_hints['t0'] == expected
+    assert lift.regs['R8'].ty == expected
 
 
 def test_three_operand_imul_reads_its_memory_source():
@@ -205,6 +361,48 @@ def test_register_memory_arithmetic_does_not_invent_a_second_store():
                    'RAX': Expr('slot', INT, 'int')})
     assert execute(lift, '412b4c8020') == []
     assert lift.regs['RCX'].text == 'capacity - ammo[slot]'
+
+
+def test_one_operand_memory_imul_reads_memory_and_writes_the_accumulator():
+    lift = lifter({'RCX': Expr('this', OBJECT, 'obj'), 'RAX': Expr('x', INT, 'int')},
+                  fields={16: ('factor', 0)}, field_types=[INT])
+    assert execute(lift, 'f76910') == []
+    for reg in ('RAX', 'RDX'):
+        assert 'this.factor' in lift.regs[reg].text and 'x' in lift.regs[reg].text
+
+
+@pytest.mark.parametrize('code', [
+    '8f01',          # pop [rcx]
+    'f3a5',          # rep movsd
+    'a5',            # movsd, string instruction, not the SSE scalar move
+    'f0ff03',        # locked operation at an unknown address
+    '488911',        # write to the object header, not proven bookkeeping
+])
+def test_unrepresented_memory_writes_cannot_disappear(code):
+    from il2cpp.prelude import IncompleteLift
+    with pytest.raises(IncompleteLift):
+        execute(lifter(), code)
+
+
+def test_locked_increment_is_not_rewritten_as_a_nonatomic_assignment():
+    lift = lifter(fields={16: ('count', 0)}, field_types=[INT])
+    text = '\n'.join(execute(lift, 'f0ff4110'))
+    assert 'System.Threading.Interlocked.Increment(ref this.count)' in text
+
+
+def test_fence_outside_a_metadata_guard_is_preserved():
+    assert execute(lifter(), 'f0830c2400') == ['System.Threading.Thread.MemoryBarrier();']
+
+
+def test_distinct_frame_homes_cannot_share_a_csharp_name():
+    lift = lifter()
+    first = lift.slot_var(8)
+    second = lift.slot_var(-8)
+    lift.rsp_delta -= 40
+    third = lift.slot_var(8)
+    assert len({first, second, third}) == 3
+    assert lift.slot_var(48) == first
+    assert lift.slot_var(32) == second
 
 
 def test_unsplit_wide_store_preserves_known_first_field_old_value():
@@ -337,11 +535,8 @@ def test_scalar_sse_slices_a_whole_value_fragment():
 
 # --- F1 lane modeling (SHUFPS/PSHUFD/UNPCKHPS/CVTDQ2PS/MOVSS-merge) ---
 #
-# Each handler fires only when every consumed lane is proven through
-# `_piece_value`; any unproven lane keeps today's spelling (the
-# destination is left untouched and execution falls through to the asm
-# comment, exactly as before). Invalidation of genuinely-unmodelled
-# destinations stays open (mi80548 gate).
+# Full shuffles need all consumed lanes. Scalar copies preserve only
+# the known high lanes of their destination.
 
 def lanes_lifter(regs=None):
     il = NS(types=[INT, FLOAT],
@@ -375,7 +570,7 @@ def _lane_texts(lift, reg):
     out = []
     for off in (0, 4, 8, 12):
         v = lift._piece_value(e, off, 4, FLOAT)
-        out.append(v.text if v is not None else '<None>')
+        out.append(v.text if v is not None else None)
     return out
 
 
@@ -395,19 +590,19 @@ def test_simd_lane_models(hx, want):
     assert _lane_texts(lift, 'XMM0') == want
 
 
-def test_shufps_with_unproven_lanes_keeps_todays_spelling():
+def test_shufps_with_unproven_lanes_invalidates_destination():
     dst = _packed('a', 'b', 'c', 'd')
     lift = lanes_lifter({'XMM0': dst,
                          'XMM1': Expr('stale', FLOAT, 'float')})
     execute(lift, '0fc6c1e4')
-    assert lift.regs['XMM0'] is dst
+    assert lift.regs['XMM0']._unk and lift.regs['XMM0'] is not dst
 
 
-def test_movss_with_unproven_dst_lane_keeps_full_copy():
+def test_movss_with_unproven_dst_lanes_cannot_import_source_high_lanes():
     lift = lanes_lifter({'XMM0': Expr('stale', FLOAT, 'float'),
                          'XMM1': _packed('e', 'f', 'g', 'h')})
     execute(lift, 'f30f10c1')
-    assert _lane_texts(lift, 'XMM0') == ['e', 'f', 'g', 'h']
+    assert _lane_texts(lift, 'XMM0') == ['e', None, None, None]
 
 
 def test_cvtdq2ps_models_int_lanes():
@@ -419,11 +614,11 @@ def test_cvtdq2ps_models_int_lanes():
         '(float)(1)', '(float)(-2)', '(float)(3)', '(float)(4)']
 
 
-def test_cvtdq2ps_with_float_lanes_keeps_todays_spelling():
+def test_cvtdq2ps_with_float_lanes_invalidates_destination():
     dst = _packed('a', 'b', 'c', 'd')
     lift = lanes_lifter({'XMM0': dst, 'XMM1': _packed('e', 'f', 'g', 'h')})
     execute(lift, '0f5bc1')
-    assert lift.regs['XMM0'] is dst
+    assert lift.regs['XMM0']._unk and lift.regs['XMM0'] is not dst
 
 
 # --- IsInst slice 1: closed generic-instance class elements ---
@@ -437,23 +632,18 @@ def test_cvtdq2ps_with_float_lanes_keeps_todays_spelling():
 _GCPTR = 0x18001000
 _GENINST = (_GCPTR, 0x15 << 16)
 _CLOSED_INT = (0, 0x08 << 16)
-_BASEPTR = 0x18002000
 
 
-def geninst_lifter(synth=None, typedefs=None, names=None, va2off=None,
-                   blob=None, ptrs=None):
-    il = NS(types=[INT, FLOAT],
-            _type_enum=lambda t: (t[1] >> 16) & 0xFF if t else 0,
-            _synthetic_lookup=lambda v: (synth or {}).get(v),
-            type_from_ptr=lambda p: (ptrs or {}).get(p),
-            type_name=lambda t: (names or {}).get(t, 'object'),
-            _closed_type_key=lambda t: t)
+def geninst_lifter(synth=None, typedefs=None, names=None):
     meta = NS(typedefs=typedefs if typedefs is not None
               else [NS(is_valuetype=False, is_enum=False)])
+    il = Il2Cpp(meta, Binary(b''))
+    il.types = [INT, FLOAT]
+    il._synthetic_insts = synth or {}
+    il.type_name = lambda t: (names or {}).get(t, 'object')
     lift = Lifter.__new__(Lifter)
     lift.il, lift.meta = il, meta
-    lift.bin = NS(va2off=va2off or (lambda v: None),
-                  d=blob if blob is not None else b'')
+    lift.bin = il.bin
     lift.regs = {}
     lift.out, lift._type_hints, lift._var_types = [], {}, {}
     lift.slot_types, lift.stack_map, lift.stack_values, lift.addr_of = {}, {}, {}, {}
@@ -469,10 +659,7 @@ def _closed_fire_lifter():
     return geninst_lifter(
         synth={_GCPTR: (base, [_CLOSED_INT])},
         typedefs=[NS(is_valuetype=False, is_enum=False)],
-        names={_GENINST: 'List<int>'},
-        va2off=lambda v: {_GCPTR: 0}.get(v),
-        blob=struct.pack('<Q', _BASEPTR),
-        ptrs={_BASEPTR: base})
+        names={_GENINST: 'List<int>'})
 
 
 def test_closed_generic_instance_class_folds():
@@ -499,10 +686,7 @@ def test_valuetype_definition_declines():
     lift = geninst_lifter(
         synth={_GCPTR: (base, [_CLOSED_INT])},
         typedefs=[NS(is_valuetype=True, is_enum=False)],
-        names={_GENINST: 'Nullable<int>'},
-        va2off=lambda v: {_GCPTR: 0}.get(v),
-        blob=struct.pack('<Q', _BASEPTR),
-        ptrs={_BASEPTR: base})
+        names={_GENINST: 'Nullable<int>'})
     assert lift._geninst_as_target(_GENINST) is None
 
 
@@ -529,25 +713,19 @@ def test_open_generic_direct():
     assert lift._open_generic(None) is True
     assert lift._open_generic(_CLOSED_INT) is False
     assert lift._open_generic(_GENINST) is True
-    # A lane carrying the bare `?` placeholder is proven-looking but
-    # unspellable (`real27 * ?` is unparseable -- LegsAnimator gate).
-    dst = _packed('a', 'b', 'c', 'd')
-    lift = lanes_lifter({'XMM0': dst, 'XMM1': _packed('e', '?', 'g', 'h')})
-    execute(lift, '0fc6c11b')
-    assert lift.regs['XMM0'] is dst
 
 
-def test_movss_with_placeholder_src_lane_keeps_full_copy():
+def test_movss_with_placeholder_src_lane_preserves_the_destination_high_lanes():
     lift = lanes_lifter({'XMM0': _packed('a', 'b', 'c', 'd'),
                          'XMM1': _packed('?', 'f', 'g', 'h')})
     execute(lift, 'f30f10c1')
-    assert _lane_texts(lift, 'XMM0') == ['?', 'f', 'g', 'h']
+    assert _lane_texts(lift, 'XMM0') == [None, 'b', 'c', 'd']
 
 
-def test_shufps_with_placeholder_lane_text_keeps_todays_spelling():
+def test_shufps_with_placeholder_lane_text_invalidates_destination():
     # A lane carrying the bare `?` placeholder is proven-looking but
     # unspellable (`real27 * ?` is unparseable -- LegsAnimator gate).
     dst = _packed('a', 'b', 'c', 'd')
     lift = lanes_lifter({'XMM0': dst, 'XMM1': _packed('e', '?', 'g', 'h')})
     execute(lift, '0fc6c11b')
-    assert lift.regs['XMM0'] is dst
+    assert lift.regs['XMM0']._unk and lift.regs['XMM0'] is not dst

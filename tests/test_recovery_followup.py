@@ -796,17 +796,16 @@ def test_movdqa_mem_store_emits_and_records():
     assert lift._stack_piece(0x10, 4).text == 'c'
 
 
-def test_ignored_call_result_flushes_as_bare_statement():
+def test_ignored_call_result_is_evaluated_at_call_site():
     from test_stack_args import make_call_lifter
     from il2cpp.expr import _RegState
     lift, ins = make_call_lifter([], {'RCX': 'a'}, returns=INT)
     lift.regs = _RegState(lift, lift.regs)
     lift._insn(ins, [ins], 0, None, ins.next_ip)
-    lift._flush_pending_calls()
-    assert lift.out == [(0x1000, 'Example.Target();', None)]
+    assert lift.out == [(0x1000, 'var t0 = Example.Target();', None)]
 
 
-def test_used_call_result_renders_inline_without_flush():
+def test_used_call_result_reuses_original_value():
     from test_stack_args import make_call_lifter
     from il2cpp.expr import _RegState
     lift, ins = make_call_lifter(
@@ -816,9 +815,7 @@ def test_used_call_result_renders_inline_without_flush():
     lift.regs = _RegState(lift, lift.regs)
     lift._insn(ins, [ins], 0, None, ins.next_ip)
     execute(lift, '4889442410')  # mov [rsp+10h],rax reads the result
-    lift._flush_pending_calls()
-    assert len(lift.out) == 1
-    assert lift.out[0][1] == 's_10 = Example.Target(a);'
+    assert [line for _, line, _ in lift.out] == ['var t0 = Example.Target(a);', 's_10 = t0;']
 
 
 def test_generic_return_inflates_to_closed_type():
@@ -832,7 +829,7 @@ def test_generic_return_inflates_to_closed_type():
         returns_sret=lambda ty: False,
         _type_enum=lift.il._type_enum,
         type_from_ptr=lambda ptr: None,
-        method_specs=[(0, 1)],
+        method_specs=[(0, 1, -1)],
         candidate_return_type=lambda info: INT,
         generic_method_name=lambda i: 'Example.Target',
         _method_spec_type_args=lambda i: [],
@@ -1058,15 +1055,21 @@ def phi_color_lifter():
     )
     lift = lifter(il=il)
     lift.meta = NS(typedefs=[NS(is_valuetype=True, name='Color')])
-    lift._phi_bytes = {}
+    lift._aggregate_phi_types = {}
     return lift
+
+
+def color_input(raw):
+    value = Expr('packed', None, 'float')
+    value._bytes = raw
+    return value
 
 
 def test_phi_unanimous_bytes_assemble_color():
     lift = phi_color_lifter()
     raw = struct.pack('<4f', 1.0, 0.0, 0.0, 1.0)
     lift._stack_store(0x20, 16, Expr('v999', None, 'float'))
-    lift._phi_bytes = {(7, 'v999'): {3: raw, 5: raw}}
+    lift._aggregate_phi_sources = {'v999': [color_input(raw), color_input(raw)]}
     assert lift._stack_struct(0x20, V3) == 'UnityEngine.Color.red'
 
 
@@ -1075,7 +1078,18 @@ def test_phi_disagreeing_bytes_decline():
     red = struct.pack('<4f', 1.0, 0.0, 0.0, 1.0)
     green = struct.pack('<4f', 0.0, 1.0, 0.0, 1.0)
     lift._stack_store(0x20, 16, Expr('v999', None, 'float'))
-    lift._phi_bytes = {(7, 'v999'): {3: red, 5: green}}
+    lift._aggregate_phi_sources = {'v999': [color_input(red), color_input(green)]}
+    assert lift._stack_struct(0x20, V3) is None
+
+
+def test_phi_missing_color_or_overlapping_write_cannot_supply_a_whole_color():
+    lift = phi_color_lifter()
+    raw = struct.pack('<4f', 1.0, 0.0, 0.0, 1.0)
+    lift._stack_store(0x20, 16, Expr('v999', None, 'float'))
+    lift._aggregate_phi_sources = {'v999': [color_input(raw), None]}
+    assert lift._stack_struct(0x20, V3) is None
+    lift._aggregate_phi_sources['v999'][1] = color_input(raw)
+    lift._stack_store(0x24, 4, None)
     assert lift._stack_struct(0x20, V3) is None
 
 

@@ -1,28 +1,17 @@
+"""Shared binary, graph and C# name helpers."""
 from il2cpp.prelude import *  # noqa: F401,F403
 
-#!/usr/bin/env python3
-"""
-il2csharp - IL2CPP to C# recovery tool with real method bodies.
 
-Parses global-metadata.dat + the IL2CPP binary (GameAssembly.dll / libil2cpp.so),
-resolves every method's native address, disassembles the native code and lifts it
-back into annotated pseudo-C# with:
-  * resolved calls        Foo.Bar(arg1, arg2)
-  * resolved field access this.health, obj.name (real field offsets)
-  * resolved string literals  "Player died"
-  * resolved type handles     typeof(List<int>)
-  * branch structure          if/else/goto labels
-Not an Il2CppDumper fork: original codebase. Metadata formats cross-checked
-against the runtime structures (v24.2-v31 and v39, primary target v29/v31).
+def reachable(edges, roots):
+    """Transitive closure including roots, allowing leaves without outgoing edges."""
+    work, seen = list(roots), set()
+    while work:
+        node = work.pop()
+        if node not in seen:
+            seen.add(node)
+            work.extend(edges.get(node, ()))
+    return seen
 
-Usage:
-    python il2csharp.py <game-dir | metadata-file> [options]
-"""
-
-
-# ----------------------------------------------------------------------------
-# helpers
-# ----------------------------------------------------------------------------
 
 def u32(d, o): return struct.unpack_from('<I', d, o)[0]
 def i32(d, o): return struct.unpack_from('<i', d, o)[0]
@@ -33,23 +22,32 @@ def i64(d, o): return struct.unpack_from('<q', d, o)[0]
 def align(x, a): return (x + a - 1) & ~(a - 1)
 
 def read_compressed_uint(d, off):
-    """Unity.IL2CPP.Metadata.MetadataUtils::WriteCompressedUInt32 â€” the
+    """Unity.IL2CPP.Metadata.MetadataUtils::WriteCompressedUInt32: the
     variable-size encoding of the v29+ default-value blob. Returns
     (value, bytes_consumed)."""
+    if not 0 <= off < len(d):
+        raise ValueError('missing compressed integer')
     b = d[off]
     if b < 0x80:
         return b, 1
-    if b == 0xF0:  # full uint32 escape
+    if b in (0xFE, 0xFF):
+        return 0xFFFFFF00 | b, 1
+    if b < 0xC0:
+        size = 2
+    elif b < 0xE0:
+        size = 4
+    elif b == 0xF0:
+        size = 5
+    else:
+        raise ValueError('invalid compressed uint first byte 0x%02x' % b)
+    if off + size > len(d):
+        raise ValueError('truncated compressed integer')
+    if size == 5:
         return u32(d, off + 1), 5
-    if b == 0xFF:
-        return 0xFFFFFFFF, 1
-    if b == 0xFE:
-        return 0xFFFFFFFE, 1
-    if (b & 0xC0) == 0xC0:  # 3 more bytes
-        return ((b & 0x3F) << 24) | (d[off + 1] << 16) | (d[off + 2] << 8) | d[off + 3], 4
-    if (b & 0x80) == 0x80:  # 1 more byte
-        return ((b & 0x7F) << 8) | d[off + 1], 2
-    raise ValueError('invalid compressed uint first byte 0x%02x' % b)
+    if size == 2:
+        return ((b & 0x3F) << 8) | d[off + 1], 2
+    return ((b & 0x1F) << 24) | (d[off + 1] << 16) | (d[off + 2] << 8) | d[off + 3], 4
+
 
 def compressed_int(d, off):
     """libil2cpp ReadCompressedInt32: sign-in-low-bit zigzag over

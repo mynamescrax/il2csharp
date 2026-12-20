@@ -1,21 +1,29 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.arm64 import Arm64Lifter, is_arm64_binary
-from il2cpp.common import compressed_int, csharp_type_name, i32, i64, read_compressed_uint, u16, u32, u64
-from il2cpp.csharp import FA_INITONLY, FA_LITERAL, FA_STATIC, FIELD_VIS, METH_VIS, TYPE_VIS, UsingTracker, field_attrs, nameof_sugar, strip_namespaces, collision_heads, source_field_name
+from il2cpp.binary import body_backend_error
+from il2cpp.common import csharp_type_name
+from il2cpp.constructors import _ConstructorMixin
+from il2cpp.csharp import FA_INITONLY, FA_LITERAL, FA_STATIC, FIELD_VIS, METH_VIS, TYPE_VIS, UsingTracker, field_attrs, nameof_sugar, strip_namespaces, collision_heads, real_sub_names, source_field_name
 from il2cpp.lifter import Lifter
-from il2cpp.metadata import ImageDef, MethodDef, TypeDef, source_params
-from il2cpp.names import repr_f32, repr_f64, safe_ident, sanitize, sanitize_qualifier
+from il2cpp.metadata import ImageDef, MethodDef, TypeDef, parameter_modifier, source_params
+from il2cpp.names import reserve_name, safe_ident, sanitize, sanitize_qualifier, source_path
 from il2cpp.runtime.core import Il2Cpp
-from il2cpp.runtime.meta import meta_lit_repr
+from il2cpp.runtime.types import nested_chain
+from il2cpp.runtime.meta import scalar_literal
 from il2cpp.codegen_ident import render_codegen_idents
-from il2cpp.text import MANGLED_IDENT_RX, reindent
+from il2cpp.text import MANGLED_IDENT_RX, mask_literals, reindent, rename_tokens, sub_code
 from il2cpp import rawaddr
 from il2cpp.pinvoke import dllimport_attribute, stub_arguments
+from il2cpp.shared_field import generic_member_body
 
-class Emitter:
+def _comment_text(value):
+    """Keep metadata and diagnostic text inside a single C# comment."""
+    return ' '.join(str(value).splitlines()).replace('*/', '* /')
+
+
+class Emitter(_ConstructorMixin):
     def __init__(self, il2: Il2Cpp, out_dir: str, asm_comments=False,
                  with_bodies=True, max_methods=None, verbose=False, type_filter=None,
-                 publicize=False, raw_addr=False):
+                 publicize=False, raw_addr=False, collect_bodies=False):
         self.il = il2
         self.publicize = publicize
         self.raw_addr = raw_addr
@@ -26,21 +34,13 @@ class Emitter:
         self.max_methods = max_methods
         self.verbose = verbose
         self.type_filter = type_filter.casefold() if type_filter else None
-        self.decompiler_error = None
-        _a64 = with_bodies and HAVE_CAPSTONE and is_arm64_binary(il2.bin)
-        if _a64:
-            self.lifter = Arm64Lifter(il2, asm_comments=asm_comments)
-        elif with_bodies and HAVE_ICED and not is_arm64_binary(il2.bin):
-            self.lifter = Lifter(il2, asm_comments=asm_comments)
-        else:
-            self.lifter = None
+        self.decompiler_error = body_backend_error(il2.bin) if with_bodies else None
+        self.lifter = Lifter(il2, asm_comments=asm_comments) if with_bodies and not self.decompiler_error else None
         self.decompiler = None
         if self.lifter:
             try:
                 from il2cpp.dec import Decompiler
-                from il2cpp.arm64_dec import Arm64Decompiler
-                self.decompiler = (Arm64Decompiler(self.lifter) if _a64
-                                   else Decompiler(self.lifter))
+                self.decompiler = Decompiler(self.lifter)
             except Exception as ex:
                 self.decompiler_error = str(ex)
                 self.decompiler = None
@@ -48,7 +48,9 @@ class Emitter:
         self.failed = 0
         self.fallbacks = 0
         self.emit_failed = 0
-        self.bodies = {}
+        self.bodies = {} if collect_bodies else None
+        self.body_conflicts = set()
+        self._ctor_targets = {}
 
     # -- type header ------------------------------------------------------
     def _type_generic_params(self, td: TypeDef) -> str:
@@ -70,7 +72,7 @@ class Emitter:
             for k in range(gc[1]):
                 gi = gc[3] + k
                 if gi < len(self.meta.generic_parameters):
-                    gp.append(self.meta.generic_parameters[gi][1])
+                    gp.append(safe_ident(self.meta.generic_parameters[gi][1]))
             gparams = '<%s>' % ', '.join(gp) if gp else ''
         return gparams
 
@@ -104,21 +106,11 @@ class Emitter:
                         continue
                     short, arity = m.group(1), int(m.group(2))
                     parts = [short]
-                    seen = 0
                     ns = getattr(td, 'namespace', '')
-                    try:
-                        dd = self.il._nested_owner(td.index)
-                        while dd is not None and seen < 8:
-                            dt = self.meta.typedefs[dd]
-                            parts.append((dt.name or '').split('`')[0])
-                            seen += 1
-                            # the namespace lives on the outermost owner;
-                            # nested rows carry none of their own.
-                            if getattr(dt, 'namespace', ''):
-                                ns = dt.namespace
-                            dd = self.il._nested_owner(dd)
-                    except Exception:
-                        pass
+                    for ti in nested_chain(self.il, td.index)[1:]:
+                        outer = self.meta.typedefs[ti]
+                        parts.append(outer.name.split('`')[0])
+                        ns = outer.namespace or ns
                     path = '.'.join(reversed(parts))
                     cache.setdefault((ns, path), []).append(arity)
                 self._arity_qualifier_cache = cache
@@ -330,11 +322,9 @@ class Emitter:
         if td.interfaces_count:
             for k in range(td.interfaces_count):
                 ii = self.meta.interfaces[td.interfaces_start + k]
-                t = self.il.types[ii] if ii < len(self.il.types) else None
+                t = self.il.types[ii] if 0 <= ii < len(self.il.types) else None
                 if t:
                     base.append(self.il.type_name(t))
-        if td.is_valuetype and not td.is_enum and not base:
-            pass
         hdr = '%s %s%s%s' % (kw, safe_ident(sanitize(name)), gparams, ebase if td.is_enum else '')
         if base:
             hdr += ' : ' + ', '.join(base)
@@ -343,12 +333,12 @@ class Emitter:
 
     def enum_body(self, td: TypeDef) -> List[str]:
         out = []
-        for k, fi in enumerate(self.meta.type_fields(td)):
-            if k == 0:
-                continue  # value__
+        for fi in self.meta.type_fields(td):
             f = self.meta.fields[fi]
+            if f.name == 'value__':
+                continue
             v = self.default_value_of(fi)
-            out.append('        %s = %s,' % (safe_ident(sanitize(f.name)), v if v is not None else '?'))
+            out.append('        %s = %s,' % (source_field_name(self.il, fi), v if v is not None else '?'))
         return out
 
     def default_value_of(self, field_row, decl_ty=None) -> Optional[str]:
@@ -365,148 +355,64 @@ class Emitter:
                     0x0b: (0, 0xffffffffffffffff),
                     0x18: (-0x80000000, 0x7fffffff), 0x19: (-0x80000000, 0x7fffffff)}
 
-    def _enum_default_cast(self, enum_ty, text, te=0):
-        """Cast a bare underlying literal to its proved enum type
-        (`(CompareFunction)4`, CS0266/CS1750 shapes A+C). Unprovable (no
-        enum_members table) keeps today's raw int. Negatives parenthesize
-        (CS0075: `(E)(-32)`); out-of-underlying-range constants wrap
-        `unchecked` (CS0221). ponytail: cast, never member names -- names
-        stay on the fold paths."""
-        if enum_ty is None:
-            return text
-        try:
-            v = int(text, 0)
-        except Exception:
-            return '(%s)%s' % (enum_ty, text)
-        inner = '(%d)' % v if v < 0 else str(v)
-        r = self._UNDER_RANGE.get(te)
-        if r is not None and not r[0] <= v <= r[1]:
-            return 'unchecked((%s)%s)' % (enum_ty, inner)
-        return '(%s)%s' % (enum_ty, inner)
+    def _enum_default_cast(self, ty, value):
+        if (not ty or self.il._type_enum(ty) not in (0x55, 0x11, 0x12)
+                or not 0 <= ty[0] < len(self.meta.typedefs) or self.il.enum_members(ty[0]) is None):
+            return str(value)
+        td = self.meta.typedefs[ty[0]]
+        te = self.il._type_enum(self.il.types[td.element])
+        inner = '(%d)' % value if value < 0 else str(value)
+        cast = '(%s)%s' % (self.il.type_name(ty), inner)
+        low, high = self._UNDER_RANGE[te]
+        return cast if low <= value <= high else 'unchecked(%s)' % cast
 
-    def _proved_enum_name(self, ty):
-        """C# spelling of ty when it proves an enum (enum_members table
-        present), else None. The default blob records underlying types,
-        so the enum must come from the declaration site (param/field
-        type), never the blob. ponytail: proof-or-raw; genericinst (0x15)
-        declines until observed."""
-        try:
-            if not isinstance(ty, tuple):
-                return None
-            if (ty[1] >> 16) & 0xFF not in (0x55, 0x11, 0x12):
-                return None
-            if not 0 <= ty[0] < len(self.meta.typedefs):
-                return None
-            if self.il.enum_members(ty[0]) is None:
-                return None
-            return self.il.type_name(ty)
-        except Exception:
-            return None
-
-    def _param_default_suffix(self, m, k, p, pt, seen_opt):
-        """` = <default>` suffix for one signature parameter (CS1737).
-        A null-row (`data_idx == -1`) param after an earlier optional
-        renders `= default` (refs, nullables and structs zero-init;
-        `= null` would be illegal for structs). Byref never defaults;
-        undecodable stays bare. Returns (suffix, seen_opt). ponytail:
-        decline-by-default; the genuine-mid strip lives at the loop
-        (order+arity preserved, so call sites cannot tell)."""
-        key = m.parameter_start + k
-        row = self.meta.param_default_values.get(key)
-        byref = (pt[1] >> 29) & 1 if pt else 0
-        if row and not byref:
-            dv = self.parse_default(*row, param=True, decl_ty=pt)
-            if dv:
-                return ' = %s' % dv, True
-            if row[1] is not None and row[1] < 0 and seen_opt:
-                return ' = default', True
-        return '', seen_opt
-
-    def _strip_mid_defaults(self, ps, info):
-        """Drop rendered defaults before the first bare follower
-        (genuine-mid shape, 5 methods: a defaulted param ahead of a
-        row-less required one). Trailing defaults stay. Order and arity
-        never change, so positional call sites are unaffected."""
-        if any(info) and not all(info):
-            for i, v in enumerate(info):
-                if v and any(not w for w in info[i + 1:]):
-                    ps[i] = ps[i].rsplit(' = ', 1)[0]
+    @staticmethod
+    def _strip_mid_defaults(ps, info):
+        """Only a trailing sequence of parameters may have defaults (CS1737)."""
+        required = False
+        for i in reversed(range(len(info))):
+            if not info[i]:
+                required = True
+            elif required:
+                ps[i] = ps[i].partition(' = ')[0]
         return ps
 
+    def _render_param_list(self, m, params):
+        ps, info = [], []
+        for k, p in enumerate(params):
+            pt = self.il.types[p.type] if 0 <= p.type < len(self.il.types) else None
+            tn = self.il.type_name(pt) if pt else 'object'
+            modifier = parameter_modifier(pt)
+            row = self.meta.param_default_values.get(m.parameter_start + k)
+            default = None
+            if row and not modifier:
+                # Null defaults also cover zero-initialized value types.
+                default = 'default' if row[1] == -1 else self.parse_default(*row, decl_ty=pt)
+            suffix = ' = ' + default if default else ''
+            ps.append('%s%s %s%s' % (modifier, tn, safe_ident(p.name), suffix))
+            info.append(bool(default))
+        return self._strip_mid_defaults(ps, info)
+
     def parse_default(self, type_idx, data_idx, param=False, decl_ty=None) -> Optional[str]:
-        if data_idx is None or data_idx < 0:
+        if data_idx is None or not 0 <= type_idx < len(self.il.types):
             return None
-        t = self.il.types[type_idx] if 0 <= type_idx < len(self.il.types) else None
-        if t is None:
-            return None
-        te = self.il._type_enum(t)
-        d = self.meta.d
-        off = self.meta.dv_off + data_idx
-        # v29+ stores i4/u4/string (and enums over those underlyings) in the
-        # WriteCompressedUInt32 format; everything else stays raw fixed-size.
-        v29 = self.meta.version >= 29
-        enum_ty = None
-        rte = te  # range-check type: blob te unless an enum proves narrower
+        ty = self.il.types[type_idx]
+        te = self.il._type_enum(ty)
+        if te in (0x55, 0x11):
+            if not 0 <= ty[0] < len(self.meta.typedefs):
+                return None
+            td = self.meta.typedefs[ty[0]]
+            if not td.is_enum or not 0 <= td.element < len(self.il.types):
+                return None
+            te = self.il._type_enum(self.il.types[td.element])
+            decl_ty = ty
         try:
-            if te in (0x55, 0x11):  # enum: encode via the underlying type
-                td = self.meta.typedefs[t[0]] if t[0] < len(self.meta.typedefs) else None
-                if not td or td.element < 0:
-                    return None
-                enum_ty = self._proved_enum_name(t)
-                te = self.il._type_enum(self.il.types[td.element])
-            if enum_ty is None and decl_ty is not None:
-                # the blob records underlying types; the enum comes
-                # from the declaration site (param/field type). The range
-                # check also follows the enum (blob u4 vs enum i4:
-                # DesiredAccess 2148532224 needs unchecked).
-                enum_ty = self._proved_enum_name(decl_ty)
-                if enum_ty is not None:
-                    try:
-                        _dt = self.meta.typedefs[decl_ty[0]] \
-                            if 0 <= decl_ty[0] < len(self.meta.typedefs) else None
-                        _et = self.il.types[_dt.element] \
-                            if _dt is not None and 0 <= _dt.element < len(self.il.types) else None
-                        if _et is not None:
-                            rte = self.il._type_enum(_et)
-                    except Exception:
-                        pass
-            if te == 0x02:
-                return 'true' if d[off] else 'false'
-            if te in (0x04, 0x05):
-                v = d[off]
-                return self._enum_default_cast(enum_ty, str(v - 0x100 if te == 0x04 and v >= 0x80 else v), rte)
-            if te == 0x03:
-                c = chr(u16(d, off))
-                if c.isprintable():
-                    return "'%s'" % c
-                return "'\\u%04x'" % u16(d, off)
-            if te in (0x06, 0x07):
-                v = u16(d, off)
-                return self._enum_default_cast(enum_ty, str(v - 0x10000 if te == 0x06 and v >= 0x8000 else v), rte)
-            if te == 0x08:
-                return self._enum_default_cast(enum_ty, str(compressed_int(d, off)[0] if v29 else i32(d, off)), rte)
-            if te == 0x09:
-                return self._enum_default_cast(enum_ty, str(read_compressed_uint(d, off)[0] if v29 else u32(d, off)), rte)
-            if te == 0x0a:
-                return self._enum_default_cast(enum_ty, str(i64(d, off)), rte)
-            if te == 0x0b:
-                return self._enum_default_cast(enum_ty, str(u64(d, off)), rte)
-            if te in (0x18, 0x19):
-                return self._enum_default_cast(enum_ty, str(i32(d, off)), rte)
-            if te == 0x0c:
-                return repr_f32(struct.unpack_from('<f', d, off)[0])
-            if te == 0x0d:
-                return repr_f64(struct.unpack_from('<d', d, off)[0])
-            if te == 0x0e:
-                if v29:
-                    ln, lnlen = compressed_int(d, off)
-                else:
-                    ln, lnlen = i32(d, off), 4
-                s = d[off + lnlen:off + lnlen + max(0, min(ln, 512))].decode('utf-8', 'replace')
-                return meta_lit_repr(s)
-        except Exception:
+            value = self.meta.default_value(te, data_idx)
+        except (IndexError, ValueError, struct.error):
             return None
-        return None
+        if te in (2, 3, 12, 13, 14):
+            return scalar_literal(te, value)
+        return self._enum_default_cast(decl_ty, value)
 
     def _explicit_impl_qualifier(self, m, td):
         """Interface head for an undotted explicit implementation, else None.
@@ -605,8 +511,6 @@ class Emitter:
                 # an overridable C# member; it is not a sealed override.
         rt = self.il.types[m.return_type] if 0 <= m.return_type < len(self.il.types) else None
         rtname = self.il.type_name(rt) if rt else 'void'
-        if rtname == 'void':
-            pass
         # explicit-interface `IFoo.Bar`: escape the member component only.
         # The qualifier keeps its generic structure: a blanket sanitize()
         # here would eat the commas (`IDictionary<TKey, TValue>`), so split
@@ -626,21 +530,10 @@ class Emitter:
             for k in range(gc[1]):
                 gi = gc[3] + k
                 if gi < len(self.meta.generic_parameters):
-                    gplist.append(self.meta.generic_parameters[gi][1])
+                    gplist.append(safe_ident(self.meta.generic_parameters[gi][1]))
             gp = '<%s>' % ', '.join(gplist) if gplist else ''
-        ps = []
-        info = []
-        seen_opt = False
         params = source_params(self.meta, m)
-        for k, p in enumerate(params):
-            pt = self.il.types[p.type] if 0 <= p.type < len(self.il.types) else None
-            tn = self.il.type_name(pt) if pt else 'object'
-            byref = (pt[1] >> 29) & 1 if pt else 0
-            pmod = 'ref ' if byref else ''
-            suf, seen_opt = self._param_default_suffix(m, k, p, pt, seen_opt)
-            ps.append('%s%s %s%s' % (pmod, tn, safe_ident(p.name), suf))
-            info.append(bool(suf))
-        ps = self._strip_mid_defaults(ps, info)
+        ps = self._render_param_list(m, params)
         if m.name in ('op_Explicit', 'op_Implicit') and m.is_static \
                 and '.' not in m.name and m.generic_container == -1 and len(params) == 1 \
                 and not any(' = ' in s for s in ps):
@@ -661,7 +554,7 @@ class Emitter:
                 if truth_owner(self.il,m):_conv='implicit'
             if _conv is not None:
                 _umods = mods
-                _ops = [s[4:] if s.startswith('ref ') else s for s in ps]
+                _ops = [s[4:] if s.startswith(('ref ', 'out ')) else s for s in ps]
                 if '*' in rtname or any('*' in s for s in _ops):
                     _umods += 'unsafe '
                 return '%s%s operator %s(%s)' % (_umods, _conv, rtname, ', '.join(_ops))
@@ -787,9 +680,7 @@ class Emitter:
                 pt = self.il.types[p.type] \
                     if 0 <= p.type < len(self.il.types) else None
                 tn = self.il.type_name(pt) if pt else 'object'
-                byref = (pt[1] >> 29) & 1 if pt else 0
-                ps.append('%s%s %s' % ('ref ' if byref else '', tn,
-                                       safe_ident(p.name)))
+                ps.append('%s%s %s' % (parameter_modifier(pt), tn, safe_ident(p.name)))
             nm = safe_ident(sanitize(td.name)) + \
                 self._type_generic_params(td)
             unsafe = 'unsafe ' if '*' in rtname or any(
@@ -862,6 +753,43 @@ class Emitter:
         return ('// COMPILE-GATE OUTPUT -- NOT FAITHFUL SOURCE: %s. '
                 'Built to measure compiler errors, not to read.' % '; '.join(parts))
 
+    def _struct_layout(self, td):
+        """Emit explicit field offsets only as a complete, bounded set."""
+        kind = td.flags & 0x18
+        if not td.is_valuetype or td.is_enum or td.generic_container != -1 or kind not in (8, 16):
+            return None, {}
+        size = self.il.value_type_size(td.index)
+        if not size or not 0 < size < 1 << 31:
+            return None, {}
+        offsets = {}
+        if kind == 16 and td.field_count:
+            table = self.il.field_offsets
+            row = table[td.index] if 0 <= td.index < len(table) else None
+            if not row or len(row) != td.field_count:
+                return None, {}
+            for fi in self.meta.type_fields(td):
+                field = self.meta.fields[fi]
+                if field_attrs(self.il, field) & (FA_STATIC | FA_LITERAL):
+                    continue
+                width = self.il._sf_field_size(self.il._sf_ty_of(field.type), 0)
+                offset = row[fi - td.field_start] - 16  # remove the boxed object header
+                if not width or not 0 <= offset <= size - width:
+                    return None, {}
+                offsets[fi] = offset
+        # GlobalMetadata::StructLayoutPack stores the specified pack as an
+        # enum in bits 13..16. Zero is the runtime default.
+        pack = (td.bitfield >> 12) & 15
+        args = []
+        if 1 <= pack <= 8:
+            args.append('Pack = %d' % (1 << (pack - 1)))
+        if kind == 16 or not td.bitfield & (1 << 11):
+            args.append('Size = %d' % size)
+        if not args:
+            return None, {}
+        layout = 'Explicit' if kind == 16 else 'Sequential'
+        ns = 'global::System.Runtime.InteropServices.'
+        return f'[{ns}StructLayout({ns}LayoutKind.{layout}, {", ".join(args)})]', offsets
+
     def emit_type(self, td: TypeDef, out: List[str], indent='    ') -> bool:
         pre = indent
         if self._is_delegate_td(td) and self._delegate_viable(td):
@@ -872,9 +800,9 @@ class Emitter:
         note = self._state_machine_note(td)
         if note:
             out.append(pre + note)
-        comment = []
-        if td.generic_container != -1:
-            pass
+        layout, offsets = self._struct_layout(td)
+        if layout:
+            out.append(pre + layout)
         if (td.flags & 0x2000) and not td.is_enum and not td.is_valuetype:
             out.append(pre + '[System.Serializable]')
         out.append(pre + hdr[0])
@@ -884,13 +812,13 @@ class Emitter:
             out.append(pre + '}')
             return True
         # Preserve real storage; accessors must not recursively read themselves.
-        fmax = self.meta.type_fields(td)
-        for fi in fmax:
+        field_lines = {}
+        for fi in self.meta.type_fields(td):
             f = self.meta.fields[fi]
             ft = self.il.types[f.type] if 0 <= f.type < len(self.il.types) else None
             if ft is None:
                 continue
-            fn = safe_ident(sanitize(source_field_name(self.il, fi)))
+            fn = source_field_name(self.il, fi)
             fa = field_attrs(self.il, f)
             ftname = self.il.type_name(ft)
             is_static_field = bool(fa & FA_STATIC)
@@ -920,10 +848,14 @@ class Emitter:
                 mods += 'unsafe '
             # [SerializeField] only means something on a field Unity would
             # not serialize by itself, i.e. a non-public instance field
+            if fi in offsets:
+                out.append(pre + '    [global::System.Runtime.InteropServices.FieldOffset(%d)]' % offsets[fi])
             attr = ''
             if not is_static_field and (fa & 7) != 6 \
                     and self._unity_serialized(td, f.name):
                 attr = '[UnityEngine.SerializeField] '
+            if not is_static_field:
+                field_lines[fn] = len(out), ftname
             out.append(pre + '    %s%s%s %s;%s' % (
                 attr, mods, ftname, fn, off_note))
         # properties: accessors render inside the property, not as methods
@@ -942,19 +874,24 @@ class Emitter:
                 for x in ev[2:4]:
                     if self._rel_method(td, x) is not None:
                         accessor_idxs.add(td.method_start + x)
-        # methods
-        skip_delegate = self._is_delegate_td(td) \
-            and self._delegate_viable(td)
+        # Lift in metadata order. A field initializer needs agreement across
+        # all constructors that directly call the base class.
+        ctors = []
         for mi in self.meta.type_methods(td):
             if mi in accessor_idxs:
                 continue
             m = self.meta.methods[mi]
-            if skip_delegate and (m.name in ('.ctor', '.cctor', 'Invoke')
-                                  or m.name.startswith(
-                                      ('BeginInvoke', 'EndInvoke'))):
-                # covered by the delegate declaration itself
-                continue
-            self.emit_method(m, td, out, pre + '    ')
+            if m.name == '.ctor' and field_lines and not td.is_valuetype:
+                ctors.append((len(out), m, self._lift_body(m, td)))
+            else:
+                self.emit_method(m, td, out, pre + '    ')
+        if ctors:
+            self._sibling_initializers(ctors)
+            self._field_initializers(ctors, field_lines, out)
+            for pos, m, body in reversed(ctors):
+                lines = []
+                self.emit_method(m, td, lines, pre + '    ', constructor=body)
+                out[pos:pos] = lines
         # nested types
         for k in range(td.nested_count):
             ni = self.meta.nested_types[td.nested_start + k]
@@ -972,19 +909,13 @@ class Emitter:
             if td.index < len(self.il.field_offsets) else None
         if fo is None or td.generic_container != -1:
             return ''
-        off = self.field_off_display(td, fi)
-        if not off and not is_static:
-            return ''  # no instance field can sit in the object header
+        k = fi - td.field_start
+        if not 0 <= k < len(fo):
+            return ''
+        off = fo[k]
+        if off < 0 or not off and not is_static:
+            return ''
         return ' // static @0x%x' % off if is_static else ' // 0x%x' % off
-
-    def field_off_display(self, td, fi):
-        fo = self.il.field_offsets[td.index] if td.index < len(self.il.field_offsets) else None
-        if fo is None:
-            return 0
-        for k, off in enumerate(fo):
-            if td.field_start + k == fi:
-                return off
-        return 0
 
     def prop_type(self, getter):
         if getter is None:
@@ -993,19 +924,8 @@ class Emitter:
         return self.il.type_name(t) if t else 'object'
 
     def render_params(self, m: MethodDef) -> str:
-        ps = []
-        info = []
-        seen_opt = False
         params = source_params(self.meta, m)
-        for k, p in enumerate(params):
-            pt = self.il.types[p.type] if 0 <= p.type < len(self.il.types) else None
-            tn = self.il.type_name(pt) if pt else 'object'
-            byref = (pt[1] >> 29) & 1 if pt else 0
-            pmod = 'ref ' if byref else ''
-            suf, seen_opt = self._param_default_suffix(m, k, p, pt, seen_opt)
-            ps.append('%s%s %s%s' % (pmod, tn, safe_ident(p.name), suf))
-            info.append(bool(suf))
-        ps = self._strip_mid_defaults(ps, info)
+        ps = self._render_param_list(m, params)
         return ', '.join(ps)
 
     def ctor_sig(self, m: MethodDef, td: TypeDef) -> str:
@@ -1034,30 +954,9 @@ class Emitter:
             return None
         return 'base()'
 
-    _CTORCALL_RX = re.compile(r'^(this|base)\.\.ctor\s*\((.*?)\)\s*;(?:\s*return\s*;)?\s*$')
-
-    def _ctor_body(self, lines: List[str]):
-        """Pull base..ctor()/this..ctor() calls out of a constructor body:
-        returns (initializer-or-None, body). Trailing bare returns on an
-        otherwise finished ctor disappear with the promoted call."""
-        init = None
-        out = []
-        for st in lines:
-            m = self._CTORCALL_RX.match(st.strip())
-            if m:
-                init = '%s(%s)' % (m.group(1), m.group(2).strip())
-                continue
-            out.append(st)
-        while out and out[-1].strip() == 'return;':
-            out.pop()
-        return init, out
-
     def _void_tail_strip(self, body, m):
         rt = self.il.types[m.return_type] if 0 <= m.return_type < len(self.il.types) else None
-        if rt is not None and ((rt[1] >> 16) & 0xFF) == 0x01:
-            while body and body[-1].strip() == 'return;':
-                body.pop()
-        return body
+        return self._trim_return(body) if rt is not None and ((rt[1] >> 16) & 0xFF) == 1 else body
 
     def _lift_body(self, m: MethodDef, td: TypeDef, abstract=False):
         """Lift a body or emit an explicit unavailable-body throw.
@@ -1066,18 +965,26 @@ class Emitter:
         """
         if abstract:
             return None
-        has_body = m.addr and self.with_bodies and self.lifter
-        if self.max_methods is not None and self.lifted >= self.max_methods:
-            has_body = False
-        if not has_body:
+        enabled = self.with_bodies and self.lifter and (self.max_methods is None or self.lifted < self.max_methods)
+        if enabled and not m.addr and td.generic_container != -1:
+            body = generic_member_body(self.lifter, m, td)
+            if body is not None:
+                self.lifted += 1
+                return body
+        if not enabled or not m.addr:
             return ['throw new global::System.NotImplementedException("Method body was not recovered.");']
         structured_error = None
         if self.decompiler is not None:
             try:
                 body = self._void_tail_strip(self.decompiler.lift_method(m, td), m)
-                self.lifted += 1
-                self._record_body(m, body)
-                return body
+                if m.name == '.ctor' and getattr(self.lifter, '_current_method', None) is m:
+                    targets = tuple(self.lifter._initializer_targets or ())
+                    self._ctor_targets[m.index] = targets
+                    if len(targets) == 1 and not td.is_valuetype:
+                        body = self._inline_parent(m, td, body, targets[0])
+                return self._lift_succeeded(m, body)
+            except IncompleteLift as ex:
+                return self._failed_body(m, ex)
             except Exception as ex:
                 structured_error = ex
         self.fallbacks += 1
@@ -1088,16 +995,32 @@ class Emitter:
                 'structured backend unavailable'), file=sys.stderr)
         try:
             body = self.lifter.lift(m, td)
-            self.lifted += 1
             # The linear fallback has no type analysis: object, not var.
             body = [re.sub(r'^(\s*)var (\w+)( = )', r'\1object \2\3', l)
                     for l in body]
             body = self._void_tail_strip(body, m)
-            self._record_body(m, body)
-            return body
+            return self._lift_succeeded(m, body)
         except Exception as ex:
-            self.failed += 1
-            return ['/* lift failed: %s */' % ex]
+            return self._failed_body(m, ex)
+
+    def _lift_succeeded(self, m, body):
+        self.lifted += 1
+        if getattr(self, 'bodies', None) is not None:
+            if m.name in ('.ctor', '.cctor'):
+                # Field promotion can edit the lines. Preserve the original
+                # but publish only if this particular MethodDef succeeds.
+                self.__dict__.setdefault('_pending_ctors', {})[m.index] = tuple(body)
+            else:
+                self._record_body(m, body)
+        return body
+
+    def _failed_body(self, m, ex):
+        self.failed += 1
+        message = _comment_text(ex)
+        if self.verbose:
+            print('error: lift failed mi=%d VA=%#x: %s' % (m.index, m.addr, message), file=sys.stderr)
+        return ['/* lift failed: %s */' % message,
+                'throw new global::System.NotImplementedException("Method body was not recovered.");']
 
     def _rel_method(self, td: TypeDef, rel: int) -> Optional[MethodDef]:
         """Property/event accessor rows store method indices RELATIVE to the
@@ -1149,24 +1072,14 @@ class Emitter:
         if body is None or not aliases:
             return body
         # Only parameter tokens, never member names or literal/comment text.
-        from il2cpp.dec.highlevel import _HighLevelMixin
         mapping = {safe_ident(k): v for k, v in aliases.items() if safe_ident(k) != v}
         if not mapping:
             return body
         comment = False
         result = []
         for line in body:
-            # Temporarily protect qualified member tokens from parameter rename.
-            protected = {}
-            def protect(match):
-                key = '__accessor_member_%d__' % len(protected)
-                protected[key] = match.group(0)
-                return key
-            text = re.sub(r'\.\s*(?:' + '|'.join(re.escape(k) for k in mapping) + r')\b', protect, line)
-            text, comment = _HighLevelMixin._replace_semantic_names(text, mapping, comment)
-            for key, value in protected.items():
-                text = text.replace(key, value)
-            result.append(text)
+            code, comment = mask_literals(line, comment)
+            result.append(rename_tokens(line, code, mapping))
         return result
 
     def _emit_accessor(self, out, pre, kind, m, body, visibility='', include_slot=False):
@@ -1288,6 +1201,8 @@ class Emitter:
         Only a proven PInvokeImpl flag and a fully decoded struct qualify;
         everything else keeps its lifted body. -- fix 145
         """
+        if body_backend_error(self.il.bin):
+            return None
         cache = self.__dict__.setdefault('_pinvoke_cache', {})
         va = m.addr
         if va not in cache:
@@ -1343,7 +1258,7 @@ class Emitter:
                     hits += 1
         return self._member_name(raw, td) if hits == 1 else None
 
-    def emit_method(self, m: MethodDef, td: TypeDef, out: List[str], pre: str):
+    def emit_method(self, m: MethodDef, td: TypeDef, out: List[str], pre: str, *, constructor=None):
         if '.get_' in m.name:
             prop = self._orphan_interface_getter(m, td)
             if prop is not None:
@@ -1360,13 +1275,25 @@ class Emitter:
                 return
         sig = self.ctor_sig(m, td) if is_ctor else self.method_sig(m, td)
         abstract = bool(m.flags & 0x400) and not is_ctor
-        body = self._lift_body(m, td, abstract)
+        body = self._lift_body(m, td, abstract) if constructor is None else constructor
         ctor_init = None
         if is_ctor:
-            if body:
-                ctor_init, body = self._ctor_body(body)
-            if m.name == '.ctor' and not ctor_init:
-                ctor_init = self.ctor_base_initializer(td)
+            pending = getattr(self, '_pending_ctors', None)
+            original = pending.pop(m.index, None) if pending else None
+            try:
+                if body:
+                    ctor_init, body = self._ctor_body(body, td, m)
+            except IncompleteLift as ex:
+                self.lifted -= 1
+                body = self._failed_body(m, ex)
+            else:
+                if original is not None:
+                    self._record_body(m, original)
+            if m.name == '.ctor':
+                if getattr(self, '_ctor_targets', None):
+                    self._ctor_targets.pop(m.index, None)
+                if not ctor_init:
+                    ctor_init = self.ctor_base_initializer(td)
         if abstract:
             out.append('%s%s; // RVA: 0x%x VA: 0x%x' % (pre, sig, m.addr or 0, m.addr or 0)
                        if m.addr else '%s%s;' % (pre, sig))
@@ -1381,42 +1308,41 @@ class Emitter:
             for l in body:
                 if not l.strip():
                     out.append('')
-                elif l.startswith(' '):
-                    # structured output already carries relative indentation
-                    out.append(pre + l.rstrip())
                 else:
                     out.append(pre + l.rstrip())
         out.append('%s}' % pre)
 
     # -- assembly: one .cs file per top-level type --------------------------
+    _DEVICE = re.compile(r'(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)', re.I)
+
     def file_name_for(self, td: TypeDef) -> str:
-        m = re.match(r'^(.*?)(?:`(?:\d+))?$', td.name)
-        base = re.sub(r'[^A-Za-z0-9_.-]', '_', m.group(1)).strip('._-') or 'Type'
-        return base
+        return self.seg(re.sub(r'`\d+\Z', '', td.name), file=True)
 
-    def seg(self, part: str) -> str:
-        segm = re.sub(r'[^A-Za-z0-9_.-]', '_', part).strip('.')
-        return segm or '_'
+    @classmethod
+    def seg(cls, part: str, *, file=False) -> str:
+        # Leave room for the extension and a collision suffix. Windows device
+        # names remain reserved even with an extension, e.g. NUL.cs.
+        stem = re.sub(r'[^A-Za-z0-9_.-]', '_', part)[:230].strip('._-' if file else '.')
+        if not stem:
+            return 'Type' if file else '_'
+        return '_' + stem if cls._DEVICE.match(stem) else stem
 
-    _SUB_REF_RX = re.compile(r'(?<![\w@.])sub_([0-9a-f]+)(?![\w])')
+    _SUB_REF_RX = re.compile(r'(?<![\w@.])sub_([0-9a-f]+)(?=[\s\x00]*\()')
 
     @classmethod
     def _stub_collect(cls, text):
-        """All `sub_<hex>` VAs referenced as calls in emitted text."""
-        if not text:
+        """Unqualified call sites only, including calls with a shared-body comment."""
+        if not text or 'sub_' not in text:
             return set()
-        return set(m.group(1) for m in cls._SUB_REF_RX.finditer(text))
-
-    @classmethod
-    def _real_sub_names(cls, meta):
-        """`sub_<hex>` spellings that are REAL metadata method names."""
-        try:
-            return frozenset(
-                md.name[4:] for md in meta.methods
-                if (md.name or '').startswith('sub_')
-                and re.fullmatch(r'sub_[0-9a-f]+', md.name or ''))
-        except Exception:
-            return frozenset()
+        masked = mask_literals(text, False)[0]
+        result = set()
+        for m in cls._SUB_REF_RX.finditer(masked):
+            pos = m.start()
+            while pos and masked[pos - 1] in ' \r\n\t\x00':
+                pos -= 1
+            if not masked.endswith(('.', '::', '->'), 0, pos):
+                result.add(m[1])
+        return result
 
     def _stub_owners(self, va):
         """Short honesty note per VA: owner count/names, or unregistered."""
@@ -1456,9 +1382,7 @@ class Emitter:
         except Exception:
             return []
         try:
-            if not HAVE_ICED:
-                return []
-            if is_arm64_binary(self.il.bin):
+            if body_backend_error(self.il.bin):
                 return []
             b = self.il.bin
             if not b.is_exec_va(addr):
@@ -1501,7 +1425,7 @@ class Emitter:
         tail = ['}']
         body = []
         for va in sorted(vas):
-            body.append('    // 0x%s: %s' % (va, self._stub_owners(va)))
+            body.append('    // 0x%s: %s' % (va, _comment_text(self._stub_owners(va))))
             asm = self._stub_asm_lines(va)
             if asm:
                 body.append('    // native code at this address (no managed owner selected):')
@@ -1534,9 +1458,17 @@ class Emitter:
         return False
 
     def _asm_paths(self, img: ImageDef):
-        """(assembly name, its output directory) for one image."""
-        asm_name = self.seg(img.name[:-4] if img.name.lower().endswith('.dll') else img.name)
-        return asm_name, os.path.join(self.out_dir, asm_name)
+        if not hasattr(self, '_assembly_names'):
+            used = dict.fromkeys(('script.json', 'stringliteral.json', 'il2cpp.h', 'bodies.json'), 1)
+            names = {}
+            for item in getattr(self.meta, 'images', (img,)):
+                if item.name in names:
+                    raise ValueError('duplicate assembly name: %s' % item.name)
+                stem = item.name[:-4] if item.name.lower().endswith('.dll') else item.name
+                names[item.name] = reserve_name(used, self.seg(stem))
+            self._assembly_names = names
+        name = self._assembly_names[img.name]
+        return name, os.path.join(self.out_dir, name)
 
     def _plan_top_files(self, img: ImageDef):
         """`[(typedef, final_base_name)]` for every top-level file of an image.
@@ -1558,11 +1490,7 @@ class Emitter:
             ns = td.namespace
             rel = [self.seg(x) for x in ns.split('.')] if ns else []
             dirp = os.path.join(asm_dir, *rel)
-            base = self.file_name_for(td)
-            key = (dirp, base.lower())
-            used[key] = used.get(key, 0) + 1
-            if used[key] > 1:
-                base += '_%d' % used[key]
+            base = reserve_name(used.setdefault(dirp.casefold(), {}), self.file_name_for(td))
             plan.append((td, base))
         return plan
 
@@ -1608,9 +1536,12 @@ class Emitter:
             self.emit_failed += 1
             if self.verbose:
                 print('warning: type emission failed %s: %s' % (td.name, ex), file=sys.stderr)
-            buf = ['// emit failed for %s: %s' % (td.name, ex)]
+            buf = ['// emit failed for %s: %s' % (_comment_text(td.name), _comment_text(ex))]
         buf = render_codegen_idents(self.il, ns, buf)
+        ns = source_path(ns)
         subs = self._stub_collect('\n'.join(buf))
+        if subs:
+            subs.difference_update(real_sub_names(self.meta))
         tr = UsingTracker(self.il)
         for l in buf:
             tr.add_text(l)
@@ -1631,7 +1562,7 @@ class Emitter:
         raw = False
         if getattr(self, 'raw_addr', False):
             buf, raw = rawaddr.rewrite_lines(buf)
-        hdr = ['// Decompiled by il2csharp | %s | TypeDefIndex: %d' % (img.name, td.index)]
+        hdr = ['// Decompiled by il2csharp | %s | TypeDefIndex: %d' % (_comment_text(img.name), td.index)]
         _gate = self._gate_header()
         if _gate:
             hdr.insert(0, _gate)
@@ -1639,7 +1570,7 @@ class Emitter:
         if uses:
             hdr.append('')
             hdr.extend(uses)
-        if self._stub_collect('\n'.join(buf)):
+        if subs:
             hdr.append('')
             hdr.append('using static __SharedBodyStubs;')
         if raw:
@@ -1670,16 +1601,18 @@ class Emitter:
                 _lj += 1
             if _lj >= len(_fl) or _fl[_lj].lstrip().startswith('}'):
                 _fl[_li] = _fl[_li] + ' ;'
+        # Mangle IL identifiers in code only. Carry multi-line comment state
+        # even across lines that don't themselves contain a generated name.
+        in_comment = False
+        for i, line in enumerate(_fl):
+            if not in_comment and '<' not in line and '/*' not in line:
+                continue
+            masked, in_comment = mask_literals(line, in_comment)
+            if '<' in masked:
+                _fl[i] = sub_code(MANGLED_IDENT_RX, lambda m: re.sub(r'[<>.|]', '_', m[0]), line, masked)
         content = '\n'.join(_fl)
-        # generated identifiers carry IL-only characters (`<>c`,
-        # `<Foo>d__13`, `<>9__0_0`) that no C# grammar accepts; mangle
-        # them deterministically at the file boundary so declarations
-        # and every reference move together
-        content = MANGLED_IDENT_RX.sub(
-            lambda m: m.group(0).replace('<', '_').replace('>', '_')
-            .replace('.', '_').replace('|', '_'), content)
         os.makedirs(dirp, exist_ok=True)
-        with open(os.path.join(dirp, base + '.cs'), 'w', encoding='utf-8') as fh:
+        with open(os.path.join(dirp, base + '.cs'), 'x', encoding='utf-8') as fh:
             fh.write(content)
         return subs, raw
 
@@ -1690,16 +1623,15 @@ class Emitter:
         asm_name, asm_dir = self._asm_paths(img)
         os.makedirs(asm_dir, exist_ok=True)
         written = 0
-        all_sub = set(v for v in all_sub if v not in self._real_sub_names(self.meta))
         if all_sub:
-            with open(os.path.join(asm_dir, '__SharedBodyStubs.cs'), 'w', encoding='utf-8') as fh:
+            with open(os.path.join(asm_dir, '__SharedBodyStubs.cs'), 'x', encoding='utf-8') as fh:
                 fh.write(self._stub_file_text(all_sub))
             written += 1
         if any_raw:
-            with open(os.path.join(asm_dir, rawaddr.CLASS + '.cs'), 'w', encoding='utf-8') as fh:
+            with open(os.path.join(asm_dir, rawaddr.CLASS + '.cs'), 'x', encoding='utf-8') as fh:
                 fh.write(rawaddr.helper_file_text())
             written += 1
-        with open(os.path.join(asm_dir, asm_name + '.csproj'), 'w', encoding='utf-8') as fh:
+        with open(os.path.join(asm_dir, asm_name + '.csproj'), 'x', encoding='utf-8') as fh:
             fh.write('<Project Sdk="Microsoft.NET.Sdk">\n'
                      '  <PropertyGroup>\n'
                      '    <TargetFramework>netstandard2.1</TargetFramework>\n'
@@ -1726,18 +1658,14 @@ class Emitter:
         return written + self.write_assembly_tail(img, all_sub, any_raw)
 
     def _short_ns_index(self):
-        """short typedef name (sans arity) -> namespaces. Built once per
+        """Emitted short typedef name -> namespaces. Built once per
         emitter; metadata does not change during a build."""
         idx = getattr(self, "_short_ns_idx", None)
         if idx is None:
             idx = {}
             for td in self.meta.typedefs:
-                try:
-                    nm = (td.name or "").split("`")[0]
-                except Exception:
-                    continue
-                if nm:
-                    idx.setdefault(nm, set()).add(getattr(td, "namespace", ""))
+                if td.name:
+                    idx.setdefault(safe_ident(td.name), set()).add(source_path(td.namespace))
             self._short_ns_idx = idx
         return idx
 
@@ -1749,7 +1677,7 @@ class Emitter:
             idx = {}
             for td in self.meta.typedefs:
                 if td.is_enum and td.declaring < 0:
-                    idx.setdefault(td.namespace, []).append(td)
+                    idx.setdefault(source_path(td.namespace), []).append(td)
             self._enum_ns_idx = idx
         short_count = {}
         for ns in ns_set:
@@ -1761,7 +1689,7 @@ class Emitter:
                 if short_count[td.name] > 1:
                     continue
                 for fi in self.meta.type_fields(td)[1:]:
-                    name = sanitize(self.meta.fields[fi].name)
+                    name = source_field_name(self.il, fi)
                     if name not in members:
                         members[name] = td.name
         return members
@@ -1775,31 +1703,38 @@ class Emitter:
             td = self.meta.typedefs[m.declaring] if 0 <= m.declaring < len(self.meta.typedefs) else None
             if td is None:
                 continue
-            ns = (td.namespace + '.') if td.namespace else ''
             params = ', '.join(
                 self.il.type_name(self.il.types[p.type]) if 0 <= p.type < len(self.il.types) else 'object'
                 for p in self.meta.method_params(m))
-            methods.append({'Name': '%s%s.%s(%s)' % (ns, td.name, m.name, params),
+            methods.append({'Name': '%s.%s(%s)' % (self.il.typedef_full(m.declaring), m.name, params),
                             'Address': m.addr})
         strings = [{'Address': sva, 'Value': lit} for sva, lit in self.il.string_slots()]
-        with open(path, 'w', encoding='utf-8') as fh:
+        with open(path, 'x', encoding='utf-8') as fh:
             json.dump({'ScriptMethod': methods, 'ScriptString': strings}, fh, indent=1)
 
     def write_string_literals(self, path):
         import json
         lits = [{'index': i, 'value': self.meta.string_literal(i)}
                 for i in range(len(self.meta.string_literals))]
-        with open(path, 'w', encoding='utf-8') as fh:
+        with open(path, 'x', encoding='utf-8') as fh:
             json.dump(lits, fh, indent=1, ensure_ascii=False)
 
     def _record_body(self, m, body):
-        if not getattr(m, 'addr', 0) or not body:
+        if getattr(self, 'bodies', None) is None or not m.addr or body is None:
             return
-        self.bodies[m.addr] = '\n'.join(l.rstrip() for l in body)
+        if m.addr in getattr(self, 'body_conflicts', ()):
+            return
+        text = '\n'.join(l.rstrip() for l in body)
+        if self.bodies.setdefault(m.addr, text) != text:
+            del self.bodies[m.addr]
+            self.body_conflicts.add(m.addr)
 
     def write_bodies(self, path):
         import json
+        if getattr(self, 'body_conflicts', None):
+            print('warning: --bodies omitted %d conflicting shared addresses (first: %#x)' %
+                  (len(self.body_conflicts), min(self.body_conflicts)), file=sys.stderr)
         payload = {'0x%x' % addr: text for addr, text in sorted(self.bodies.items())}
-        with open(path, 'w', encoding='utf-8') as fh:
+        with open(path, 'x', encoding='utf-8') as fh:
             json.dump(payload, fh, indent=1, ensure_ascii=False)
 

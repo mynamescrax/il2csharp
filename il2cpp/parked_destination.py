@@ -11,7 +11,6 @@ from il2cpp.metadata import source_params
 from il2cpp.names import safe_ident
 from il2cpp.packed_call import _float_fields
 from il2cpp.prelude import HAVE_ICED
-from il2cpp.text import sdisp
 
 if HAVE_ICED:
     from iced_x86 import Mnemonic as M,OpKind as K,Register as R

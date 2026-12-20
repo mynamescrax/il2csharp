@@ -2,6 +2,7 @@
 from bisect import bisect_right
 from dataclasses import dataclass
 
+from il2cpp.initguard import class_flag
 from il2cpp.async_start import _addr, _builder_copy, _call, _covers, _ordinary_task_members, _rr, _slot_load, _start_binding, _task_captures, _zero_tiles, async_task_start
 from il2cpp.binary import PE
 from il2cpp.awaiter import _spec_entry
@@ -15,7 +16,7 @@ from il2cpp.static_getter import guarded_alias
 from il2cpp.task_reuse import formatting_uses
 from il2cpp.text import reg_name, sdisp
 from il2cpp.this_home import _fixed_frame
-from il2cpp.x64 import KLASS_INITIALIZED, VOLATILE
+from il2cpp.x64 import VOLATILE
 
 if HAVE_ICED:
     from iced_x86 import Decoder, FlowControl as F, InstructionInfoFactory, MemorySizeExt, Mnemonic as M, OpAccess, OpKind as K, Register as R, RegisterExt
@@ -247,7 +248,7 @@ def _region(lift,m,td,blocks,b,seq,eh,pred):
     child_owner=il._nested_owner(args[0][0]);external=child_owner!=outer
     if child_owner is None or external and (scalar or not eh):return None
     outer=child_owner
-    owner=il.meta.typedefs[outer]; binding=_start_binding(il,m,owner,slot,ins[start])
+    owner=il.meta.typedefs[outer]; binding=_start_binding(il,owner,slot,ins[start])
     if not binding:return None
     sm,ty,bt,ci=binding;rt=il.types[bt.byval];bk=il._closed_type_key(rt)
     ids=il.addr_candidates.get(ins[get].near_branch_target,())
@@ -279,7 +280,7 @@ def _region(lift,m,td,blocks,b,seq,eh,pred):
             cmp.memory_size!=1 or cmp.op1_kind!=K.IMMEDIATE8 or cmp.immediate8 or branch.mnemonic!=M.JNE or branch.near_branch_target!=g[0].ip or
             ready.mnemonic!=M.MOV or ready.memory_base!=R.RIP or ready.ip_rel_memory_address!=cmp.ip_rel_memory_address or ready.op1_kind!=K.IMMEDIATE8 or ready.immediate8!=1 or
             {x.ip_rel_memory_address for x in init[:-1:2]}!={slot,kslot} or any(x.mnemonic!=M.LEA or x.op0_register!=R.RCX or x.memory_base!=R.RIP for x in init[:-1:2]) or
-            not all(_call(x,lift.rt_init_meta) for x in init[1:-1:2]) or guard.mnemonic!=M.CMP or guard.memory_base!=R.RCX or guard.memory_displacement!=KLASS_INITIALIZED or
+            not all(_call(x,lift.rt_init_meta) for x in init[1:-1:2]) or not class_flag(il, guard) or
             not (guard.op1_kind==K.IMMEDIATE8TO32 and guard.immediate8to32==0 or guard.op1_kind==K.REGISTER and
                  RegisterExt.is_gpr32(guard.op1_register) and guard.op1_register!=R.ECX and RegisterExt.full_register(guard.op1_register) in tiles[1]) or
             hot.mnemonic!=M.JNE or hot.near_branch_target!=ins[0].ip or

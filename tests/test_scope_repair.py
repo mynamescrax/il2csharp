@@ -63,6 +63,28 @@ def test_parameters_and_pattern_vars_untouched():
     assert n == 0
 
 
+def test_phi_declaration_search_uses_code_and_preserves_address_taken_locals():
+    from il2cpp import Decompiler
+    dec = Decompiler.__new__(Decompiler)
+    arms = ['if (flag1)', '{', 'Check();', 'int num1 = 1;', '}', 'else', '{', 'int num1 = 2;', '}']
+    assert dec._phi_decl_hoist(arms + ['Log("num1");']) == arms + ['Log("num1");']
+    before = ['Log("ref num1");', '/* int num1 = 7; */']
+    result = dec._phi_decl_hoist(before + arms + ['return num1;'])
+    assert result[:3] == before + ['int num1;']
+    for use in ['Update(ref num1);', 'var p = &num1;', 'Set(out num1);']:
+        body = arms + [use]
+        assert dec._phi_decl_hoist(body) == body
+
+
+def test_multiline_comments_are_not_scopes_or_escaping_references():
+    body = ['if (x)', '{', '    int a1 = 1;', '    Use(a1);', '}',
+            '/* notes', 'Use(a1);', '*/', 'Log(@"a1 ""a1""");']
+    assert hoist_escaping_locals(body) == (body, 0)
+    escaped = ['if (x)', '{', '    int a1 = 1;', '    /*', '}', '*/', '}', 'Use(a1);']
+    lines, count = hoist_escaping_locals(escaped)
+    assert count == 1 and lines[0] == 'int a1;'
+
+
 def test_empty_init_guard_dropped_only_when_empty():
     lines = [
         'if (typeof(UnityEngine.Object).initialized == 0)',
@@ -84,3 +106,29 @@ def test_empty_init_guard_dropped_only_when_empty():
     assert out[0] == 'Foo();'
     assert 'if (typeof(Bar).initialized == 0)' in out
     assert 'if (typeof(Q).initialized == 0)' in out
+
+
+def test_runtime_initializer_already_guards_the_same_type_once(tmp_path):
+    from test_computed_values import execute
+    call = 'System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(Runs).TypeHandle);'
+    guard = ['    if (typeof(Runs).initialized == 0)', '    {', '        ' + call, '    }']
+    assert drop_empty_init_guards(guard) == ['    ' + call]
+    for bad in [
+        [guard[0].replace('==', '!='), *guard[1:]],
+        [guard[0].replace('0', 'value'), *guard[1:]],
+        [guard[0].replace('Runs', 'Other'), *guard[1:]],
+        [*guard[:-1], '        Other();', '    }'],
+        [*guard, '', '// comment', 'else', '{', 'FallBack();', '}'],
+        ['/*', *guard, '*/'],
+    ]:
+        assert drop_empty_init_guards(bad) == bad
+    execute(tmp_path, '''class Test {
+        public static int count;
+        class Runs { static Runs(){ count++; } }
+        static void Run(){''' + '\n'.join(drop_empty_init_guards(guard)) + '''}
+        static void Main(){
+            if(count!=0)throw new Exception("early");
+            Run(); Run();
+            if(count!=1)throw new Exception("duplicate or missing");
+        }
+    }''')

@@ -1,4 +1,5 @@
 from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.names import repr_f32, repr_f64
 
 @dataclass
 class CodeGenModule:
@@ -10,25 +11,29 @@ class CodeGenModule:
     invoker_indices: int
     rgctx_ranges: int
     rgctxs: int
+    rgctx_ranges_count: int = 0
+    rgctx_count: int = 0
 
 
 
 def meta_lit_repr(s: str) -> str:
     r = s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
-    r = re.sub(r'[\x00-\x1f\x7f]', lambda m: '\\u%04x' % ord(m.group(0)), r)
-    if len(r) > 96:
-        cut = 93
-        while cut > 0 and r[cut - 1] == '\\':
-            cut -= 1
-        r = r[:cut] + '...'
-    return '"%s"' % r
+    r = re.sub(r'[\x00-\x1f\x7f\x85\u2028\u2029\ud800-\udfff]', lambda m: '\\u%04x' % ord(m[0]), r)
     return '"%s"' % r
 
 
-# ----------------------------------------------------------------------------
-# native -> pseudo-C# lifter
-# ----------------------------------------------------------------------------
-
+def scalar_literal(te, value):
+    if te == 2:
+        return 'true' if value else 'false'
+    if te == 3:
+        return "'\\u%04x'" % value
+    if te == 12:
+        return repr_f32(value)
+    if te == 13:
+        return repr_f64(value)
+    if te == 14:
+        return 'null' if value is None else meta_lit_repr(value)
+    return str(value)
 
 
 if HAVE_ICED:

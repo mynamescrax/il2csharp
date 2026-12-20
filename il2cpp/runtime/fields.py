@@ -1,7 +1,10 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.common import csharp_type_name, u64
-from il2cpp.csharp import FA_LITERAL, FA_STATIC, field_attrs, source_field_name
+from bisect import bisect_right
+from il2cpp.common import csharp_type_name
+from il2cpp.x64 import direct_entry
+from il2cpp.csharp import FA_HASRVA, FA_LITERAL, FA_STATIC, declared_member_names, field_attrs, source_field_name
 from il2cpp.names import safe_ident
+from il2cpp.runtime.meta import meta_lit_repr
 
 
 def _storage_name(il, fi):
@@ -17,19 +20,64 @@ def _storage_name(il, fi):
             return name
         return '<' + name + '>k__BackingField'
     return name
-from il2cpp.runtime.meta import meta_lit_repr
+
 
 class _FieldsMixin:
+    USG_KINDS = {1: 'TypeInfo', 2: 'Il2CppType', 3: 'MethodDef', 4: 'FieldInfo',
+                 5: 'StringLiteral', 6: 'MethodRef', 7: 'FieldRva'}
+
+    def field_rva_data(self, fi):
+        """A HasFieldRVA payload is fixed-width storage, even in compressed metadata."""
+        if not 0 <= fi < len(self.meta.fields):
+            return None
+        field = self.meta.fields[fi]
+        default = self.meta.field_default_values.get(fi)
+        attrs = field_attrs(self, field)
+        if not default or attrs & (FA_STATIC | FA_HASRVA | FA_LITERAL) != FA_STATIC | FA_HASRVA:
+            return None
+        data_type, offset = default
+        ty = self._sf_ty_of(field.type)
+        key = self._closed_type_key(ty)
+        if not key or key[-1] or self._closed_type_key(self._sf_ty_of(data_type)) != key:
+            return None
+        size = self._sf_field_size(ty, 0)
+        if not size or size < 0 or not 0 <= offset <= self.meta.tsize('fieldAndParameterDefaultValueData') - size:
+            return None
+        start = self.meta.dv_off + offset
+        if start < 0 or start + size > len(self.meta.d):
+            return None
+        return memoryview(self.meta.d)[start:start + size]
+
+    def _field_usage(self, idx, rva):
+        refs = getattr(self.meta, 'field_refs', ())
+        if not 0 <= idx < len(refs):
+            return None
+        ti, local = refs[idx]
+        ty = self._sf_ty_of(ti)
+        owner = self.td_of_ty(ty)
+        if owner is None or ty[1] & (1 << 29):
+            return None
+        td = self.meta.typedefs[owner]
+        fi = td.field_start + local
+        if not (0 <= local < td.field_count and 0 <= fi < len(self.meta.fields)):
+            return None
+        field = self.meta.fields[fi]
+        if rva and self.field_rva_data(fi) is None:
+            return None
+        text = '%s.%s' % (self.type_name(ty), _storage_name(self, fi))
+        return {'field': fi, 'ftype': field.type, 'text': '&' + text if rva else text}
+
     def decode_slot(self, slot_va) -> Optional[dict]:
         """Decode a lazy metadata usage slot; returns annotation dict."""
         cache = self.__dict__.setdefault('_slot_cache', {})
         if slot_va in cache:
             return cache[slot_va]
-        q = self.bin.qword(slot_va)
+        legacy = getattr(getattr(self, 'meta', None), 'version', 31) < 27
+        q = getattr(self, '_legacy_slots', {}).get(slot_va) if legacy else self.bin.qword(slot_va)
         r = None
-        if q and (q & 1) and (q >> 32) == 0:
+        if q and (legacy or q & 1) and (q >> 32) == 0:
             kind = (q >> 29) & 7
-            idx = (q & 0x1FFFFFFE) >> 1
+            idx = (q & 0x1fffffff) if legacy else (q & 0x1ffffffe) >> 1
             if kind in self.USG_KINDS:
                 r = {'kind': kind, 'idx': idx, 'raw': q}
                 if kind == 1 or kind == 2:  # TypeInfo / Il2CppType
@@ -37,203 +85,164 @@ class _FieldsMixin:
                     if t:
                         r['type'] = t
                         r['td'] = self.td_of_ty(t)
-                        r['text'] = 'typeof(%s)' % self.type_name(t)
+                        name = self.type_name(t)
+                        # A primitive has no CLASS tag. Its canonical byval row
+                        # can still prove the owner of e.g. System.String.Empty.
+                        if (kind == 1 and 2 <= self._type_enum(t) <= 14 and not t[1] & (1 << 29)
+                                and 0 <= t[0] < len(self.meta.typedefs)):
+                            owner = self.meta.typedefs[t[0]]
+                            if (owner.byval == idx and owner.namespace == 'System' and owner.declaring == -1
+                                    and csharp_type_name('System.' + owner.name) == name):
+                                r['td'] = t[0]
+                        r['text'] = 'typeof(%s)' % name
                 elif kind == 3:  # MethodDef
                     if idx < len(self.meta.methods):
                         r['method'] = idx
                         r['text'] = self.method_simple_name(idx)
-                elif kind == 4:  # FieldInfo
-                    if idx < len(self.meta.fields):
-                        f = self.meta.fields[idx]
-                        owner = self._field_owner(idx)
-                        r['field'] = idx
-                        r['text'] = ('%s.%s' % (owner, _storage_name(self, idx))) if owner else _storage_name(self, idx)
-                        r['ftype'] = f.type
+                elif kind in (4, 7):
+                    r.update(self._field_usage(idx, kind == 7) or {})
                 elif kind == 5:  # StringLiteral
                     if idx < len(self.meta.string_literals):
                         r['text'] = meta_lit_repr(self.meta.string_literal(idx))
-                elif kind == 6:  # MethodRef
-                    r['text'] = self.generic_method_name(idx)
-        elif q is None and slot_va not in getattr(self,'_icall_conflicts',()):
-            # BSS cell filled at runtime by the il2cpp startup (see
-            # scan_runtime_class_cache): the cell caches a well-known
-            # Il2CppClass looked up by name
-            m = getattr(self, 'bss_usage_map', None)
-            r = m.get(slot_va) if m else None
-            if r is None or r.get('icall'):
-                ic = getattr(self, 'icall_cells', None)
-                sig = ic.get(slot_va) if ic else None
-                if sig:
-                    ann = self._icall_annotation(sig)
-                    if isinstance(ann, dict):
-                        # keep the whole annotation: fix 66 needs its
-                        # `method` index, not only the rendered text
-                        r = dict(ann)
-                        r['icall'] = True
+                elif kind == 6 and idx < len(self.method_specs):  # MethodRef
+                    if 0 <= self.method_specs[idx][0] < len(self.meta.methods):
+                        r['text'] = self.generic_method_name(idx)
+                if 'text' not in r or legacy and kind in (3, 6) and idx == 0:
+                    r = None
+        elif q is None:
+            r = getattr(self, 'bss_usage_map', {}).get(slot_va)
+            sig = getattr(self, 'icall_cells', {}).get(slot_va)
+            if sig:
+                r = self._icall_annotation(sig)
         cache[slot_va] = r
         return r
 
-    def scan_icall_cache(self):
-        """icall thunk caches: BSS cells caching native function pointers
-        resolved from signature strings. The fill site is the fixed shape
-        `lea rcx,[rel SIG]; call resolve_icall; mov [rel CELL],rax`, so a
-        byte-scan over the code sections maps every CELL to its signature
-        and the cell reads render the managed method instead of data_NNN.
-        (The usage-slot swallow then hides the lazy-fill guard.)"""
+    # Direct RIP-relative MOV stores. A partial store anywhere in the same
+    # aligned cell also disqualifies it as a constant class or function pointer.
+    _CELL_STORE = re.compile(rb'[\x88\x89\xc6\xc7][\x05\x0d\x15\x1d\x25\x2d\x35\x3d]')
+
+    def _cache_stores(self):
         b = self.bin
-        pat = b'\x48\x8d\x0d'      # lea rcx,[rip+disp32]
-        from collections import Counter
-        cnt = Counter()
-        raw_hits = []
+        ranges = [(s.addr + s.rawsize, s.addr + s.size) for s in b.sections
+                  if s.size > s.rawsize and not s.is_exec and s.chars & 0x80000000]
+        if not ranges:
+            return
         for sec in b.sections:
-            if not sec.is_exec or sec.is_bss or sec.rawsize < 32:
+            if not sec.is_exec or not sec.rawsize:
                 continue
             data = b.read(sec.addr, sec.rawsize)
             if not data:
                 continue
-            pos = 0
-            while True:
-                p = data.find(pat, pos)
-                if p < 0:
-                    break
-                pos = p + 1
-                # lea rcx,[rel SIG]  (7 bytes)
-                # call rel32        (5 bytes, at p+7)
-                # mov [rel CELL],rax (7 bytes, at p+12)
-                if p + 19 > len(data) or data[p + 7] != 0xE8 \
-                        or data[p + 12:p + 15] != b'\x48\x89\x05':
+            for hit in self._CELL_STORE.finditer(data):
+                pos = hit.start()
+                opcode = data[pos]
+                rex = data[pos-1] if pos and 0x40 <= data[pos-1] < 0x50 else 0
+                prefix = pos - 1 - bool(rex)
+                word = prefix >= 0 and data[prefix] == 0x66
+                width = 1 if opcode in (0x88, 0xc6) else 8 if rex & 8 else 2 if word else 4
+                # C7 takes imm16 under the operand-size override, imm32 for
+                # dword and qword writes. RIP is relative to the entire store.
+                end = pos + 6 + (min(width, 4) if opcode in (0xc6, 0xc7) else 0)
+                if end > len(data):
                     continue
-                sig_va = sec.addr + p + 7 + int.from_bytes(
-                    data[p + 3:p + 7], 'little', signed=True)
-                call_tgt = sec.addr + p + 12 + int.from_bytes(
-                    data[p + 8:p + 12], 'little', signed=True)
-                cell = sec.addr + p + 19 + int.from_bytes(
-                    data[p + 15:p + 19], 'little', signed=True)
-                raw_hits.append((sig_va, call_tgt, cell))
-                cnt[call_tgt] += 1
-        best = cnt.most_common(2)
-        helper = best[0][0] if best and (len(best)==1 or best[0][1]>best[1][1]) else None
-        cells = {}; conflicts = set(); other_writers = set()
-        for sig_va, tgt, cell in raw_hits:
-            if tgt != helper:
-                other_writers.add(cell)
-                continue
-            s = b.cstr(sig_va, 512)
-            if (not s or '::' not in s or len(s) < 5 or
-                    cell in cells and cells[cell]!=s):
-                conflicts.add(cell)
-                continue
-            cells[cell] = s
-        conflicts |= (cells.keys() & other_writers) if helper is not None else other_writers
-        for cell in conflicts:cells.pop(cell,None)
-        # decode_slot also caches misses, and the independent class-cache
-        # scan can have inferred the first signature at a disputed cell.
-        old=set(getattr(self,'icall_cells',{})) | set(getattr(self,'_icall_conflicts',()))
-        cache=self.__dict__.get('_slot_cache',{});bss=getattr(self,'bss_usage_map',{})
-        for cell in old|cells.keys()|conflicts:
-            cache.pop(cell,None)
-            if cell not in cells and bss.get(cell,{}).get('icall'):bss.pop(cell)
-        self.rt_icall_resolve = helper
-        self._icall_conflicts = conflicts
-        self.icall_cells = cells
+                dst = sec.addr + end + struct.unpack_from('<i', data, pos + 2)[0]
+                for cell in range(dst & ~7, dst + width, 8):
+                    if not any(lo <= cell and cell + 8 <= hi for lo, hi in ranges):
+                        continue
+                    # A straddling store invalidates both affected cells.
+                    p = pos - 1
+                    if dst == cell and p >= 5 and data[p:p + 3] == b'\x48\x89\x05' and data[p - 5] == 0xe8:
+                        yield cell, sec.addr, data, p
+                    else:
+                        yield cell, sec.addr, data, None
+
+    def _cache_window(self, start, end, decoded):
+        """The whole fill must be a straight-line instruction sequence."""
+        idx = bisect_right(getattr(self, '_starts', ()), start) - 1
+        if idx >= 0 and start < self.func_ranges[idx][1]:
+            lo, hi = self.func_ranges[idx]
+        else:
+            starts = getattr(self, 'method_starts', ())
+            idx = bisect_right(starts, start) - 1
+            if idx < 0 or idx + 1 >= len(starts):
+                return False
+            lo, hi = starts[idx:idx + 2]
+        if end > hi or hi - lo > 0x10000:
+            return False
+        if lo not in decoded:
+            code = self.bin.read(lo, hi - lo) or b''
+            ips, targets = set(), set()
+            if len(code) == hi - lo:
+                for ins in Decoder(64, code, ip=lo):
+                    if ins.is_invalid:
+                        break
+                    ips.add(ins.ip)
+                    if ins.flow_control in (FlowControl.UNCONDITIONAL_BRANCH, FlowControl.CONDITIONAL_BRANCH):
+                        targets.add(ins.near_branch_target)
+            decoded[lo] = ips, targets
+        ips, targets = decoded[lo]
+        return start in ips and end - 7 in ips and not any(start < t < end for t in targets)
 
     def scan_runtime_class_cache(self):
-        """The il2cpp runtime caches well-known Il2CppClass pointers
-        (MonoType, Type, Thread, Object, ...) in BSS cells filled once by
-        name during startup:
-
-            lea r8,[rel NAME] ; lea rdx,[rel names-table] ; mov rcx,[rel base]
-            call helper ; mov [rel CELL], rax
-
-        The file image has no bytes at CELL (it lives in the virtual tail of
-        .data), so map each cell to the name whose lookup fills it; decode_slot
-        then serves reads of [rip+CELL] as typeof(Name) -- and the class-init
-        guard swallower recognises them, since the klass arrives with kind 2.
-        Store sites are found by byte-pattern (REX.W 89 /r with mod=00 rm=101);
-        the feeding name is the nearest preceding lea whose target reads as a
-        C string that resolves to a typedef -- the shared names-table lea
-        (``"System\0Void\0..."``) fails resolution and is skipped."""
-        self.bss_usage_map: Dict[int, dict] = {}
+        """Discover class and icall caches together so both see all competing stores."""
         b = self.bin
-        by_name: Dict[str, List[int]] = {}
-        for i, td in enumerate(self.meta.typedefs):
-            by_name.setdefault(td.name, []).append(i)
-        ty_of_td: Dict[int, tuple] = {}
-        for t in self.types:
-            if t:
-                te = (t[1] >> 16) & 0xFF
-                if te in (0x11, 0x12) and 0 <= t[0] < len(self.meta.typedefs):
-                    ty_of_td.setdefault(t[0], t)
-        for sec in b.sections:
-            if not sec.is_exec or not sec.rawsize:
+        lookup = b.unique_export('il2cpp_class_from_name')
+        core = direct_entry(b, lookup)
+        classes, signatures, helpers, conflicts, decoded = {}, {}, set(), set(), {}
+        names = {}
+        if core:
+            for i, td in enumerate(self.meta.typedefs):
+                if td.declaring == -1:
+                    key = td.namespace, td.name
+                    names[key] = None if key in names else i
+        for cell, base, data, p in self._cache_stores():
+            if p is None or cell in classes:
+                conflicts.add(cell)
                 continue
-            data = b.d[sec.offset:sec.offset + sec.rawsize]
-            for rex in (0x48, 0x4C):
-                for reg in range(8):
-                    pat = bytes((rex, 0x89, 0x05 | (reg << 3)))
-                    pos = data.find(pat)
-                    while pos >= 0:
-                        disp = int.from_bytes(data[pos + 3:pos + 7], 'little',
-                                              signed=True)
-                        X = sec.addr + pos + 7 + disp
-                        if X not in self.bss_usage_map and b.valid_va(X) \
-                                and b.va2off(X) is None:
-                            usg = self._runtime_cell_usage(data, pos, sec.addr,
-                                                           by_name, ty_of_td)
-                            if usg is not None:
-                                self.bss_usage_map[X] = usg
-                        pos = data.find(pat, pos + 1)
+            site = base + p
+            target = site + struct.unpack_from('<i', data, p - 4)[0]
+            if (not b.is_exec_va(target) or target in getattr(self, 'addr_to_method', {})
+                    or getattr(self, 'addr_candidates', {}).get(target)):
+                conflicts.add(cell)
+                continue
+            if (p >= 12 and data[p-12:p-9] == b'\x48\x8d\x0d' and
+                    b.exports.get(target) in (None, 'il2cpp_resolve_icall')):
+                # lea rcx, signature; call resolve_icall; mov [cell], rax
+                sig = b.cstr(site - 5 + struct.unpack_from('<i', data, p - 9)[0], 4096)
+                if (self._icall_sig_params(sig) is not None and
+                        self._cache_window(site - 12, site + 7, decoded)):
+                    helpers.add(target)
+                    if signatures.setdefault(cell, sig) != sig:
+                        conflicts.add(cell)
+                    continue
+            elif (core and p >= 26 and data[p-26:p-23] == b'\x4c\x8d\x05' and
+                  data[p-19:p-16] == b'\x48\x8d\x15' and data[p-12:p-9] == b'\x48\x8b\x0d' and
+                  direct_entry(b, target) == core and self._cache_window(site - 26, site + 7, decoded)):
+                # lea r8, name; lea rdx, namespace; mov rcx, [image]; call class_from_name
+                name = b.cstr(site - 19 + struct.unpack_from('<i', data, p - 23)[0])
+                ns = b.cstr(site - 12 + struct.unpack_from('<i', data, p - 16)[0])
+                image = site - 5 + struct.unpack_from('<i', data, p - 9)[0]
+                td = names.get((ns, name))
+                if td is not None and cell not in signatures and b.valid_va(image) and b.valid_va(image + 7):
+                    ti = self.meta.typedefs[td].byval
+                    ty = self.types[ti] if 0 <= ti < len(self.types) else None
+                    classes[cell] = {'kind': 1, 'text': 'typeof(%s)' % csharp_type_name(self.typedef_full(td)),
+                                     'type': ty, 'td': td}
+                    continue
+            conflicts.add(cell)
+        for cell in conflicts:
+            classes.pop(cell, None)
+            signatures.pop(cell, None)
+        self.rt_icall_resolve = next(iter(helpers)) if len(helpers) == 1 else None
+        if self.rt_icall_resolve is None:
+            signatures.clear()
+        cache = self.__dict__.get('_slot_cache', {})
+        for cells in (getattr(self, 'bss_usage_map', {}), getattr(self, 'icall_cells', {}), classes, signatures):
+            for cell in cells:
+                cache.pop(cell, None)
+        self.bss_usage_map, self.icall_cells = classes, signatures
 
-    def _runtime_cell_usage(self, data, pos, sec_addr, by_name, ty_of_td):
-        """Name-lookup annotation for one BSS store at data[pos], or None."""
-        lo = max(0, pos - 56)
-        # a helper call must sit between the name lea and the store
-        if data.rfind(b'\xe8', lo, pos) < 0:
-            return None
-        cands = []
-        for rex in (0x48, 0x4C):
-            for reg in range(8):
-                pat = bytes((rex, 0x8D, 0x05 | (reg << 3)))
-                p = data.rfind(pat, lo, pos)
-                if p >= 0:
-                    disp = int.from_bytes(data[p + 3:p + 7], 'little', signed=True)
-                    cands.append((p, sec_addr + p + 7 + disp))
-        cands.sort(reverse=True)          # nearest lea first
-        for _, tva in cands:
-            s = self.bin.cstr(tva, 97)    # the NUL must fall inside the window
-            if not s or not (2 <= len(s) <= 96):
-                continue
-            tds = by_name.get(s)
-            if not tds:
-                # icall thunk cache: the cell holds a native function pointer
-                # resolved from a signature string
-                # ("UnityEngine.AndroidJNI::DeleteLocalRef(System.IntPtr)")
-                if '::' in s:
-                    return self._icall_annotation(s)
-                continue
-            td_idx = None
-            for cand in tds:
-                if self.meta.typedefs[cand].namespace == 'System':
-                    td_idx = cand
-                    break
-            if td_idx is None:
-                if len(tds) != 1:
-                    # Several same-named typedefs and no System candidate:
-                    # the stored name string alone does not prove which row
-                    # the runtime lookup used, so first-row luck is a
-                    # plausible-wrong annotation. Decline it.
-                    return None
-                td_idx = tds[0]
-            td = self.meta.typedefs[td_idx]
-            full = ('%s.%s' % (td.namespace, td.name)) if td.namespace else td.name
-            # 71c: ty_of_td can miss this type entirely (System.String
-            # has no CLASS/VALUETYPE row -- its rows are STRING/
-            # SZARRAY forms), which is how typeof(string) arrived with
-            # ty=None and every static read off it fell to __static_N.
-            # td_idx is known HERE; carry it for the Expr stamp.
-            return {'kind': 2, 'text': 'typeof(%s)' % csharp_type_name(full),
-                    'type': ty_of_td.get(td_idx), 'td': td_idx}
-        return None
+    scan_icall_cache = scan_runtime_class_cache
 
     def _declaring_full(self, ti: int) -> Optional[str]:
         """Full name of the type that DECLARES typedef `ti`, or None.
@@ -331,27 +340,36 @@ class _FieldsMixin:
         plain comma split must respect the nesting of generic arguments,
         arrays and pointer groups.
         """
-        if not sig:
+        if not sig or not sig.endswith(')'):
             return None
-        i = sig.find('(')
-        if i < 0 or not sig.endswith(')'):
+        head, sep, rest = sig.partition('(')
+        if not sep or not re.fullmatch(r'[\w.`/+]+::[\w.]+', head):
             return None
-        inner = sig[i + 1:-1].strip()
+        inner = rest[:-1].strip()
         if not inner:
             return []
-        out, depth, cur = [], 0, ''
-        for ch in inner:
-            if ch in '<[(':
-                depth += 1
+        pairs = {'<': '>', '[': ']', '(': ')'}
+        out, stack, start = [], [], 0
+        previous = ''
+        for i, ch in enumerate(inner):
+            if ch.isspace():
+                continue
+            if ch in pairs:
+                stack.append(pairs[ch])
             elif ch in '>])':
-                depth -= 1
-            if ch == ',' and depth == 0:
-                out.append(cur.strip())
-                cur = ''
-            else:
-                cur += ch
-        out.append(cur.strip())
-        return out
+                if not stack or stack.pop() != ch or ch == '>' and previous in ('<', ','):
+                    return None
+            elif ch == ',':
+                if not stack:
+                    out.append(inner[start:i].strip())
+                    start = i + 1
+                elif stack[-1] != ']' and previous in ('<', '(', ','):
+                    return None
+            elif not (ch.isalnum() or ch in '_.`/+*&'):
+                return None
+            previous = ch
+        out.append(inner[start:].strip())
+        return out if not stack and all(out) else None
 
     def _icall_type_key(self, text, byref=False):
         """Normalize one parameter type for signature comparison.
@@ -410,46 +428,6 @@ class _FieldsMixin:
             if got == want_keys:
                 typed.append(mi)
         return typed[0] if len(typed) == 1 else None
-
-    def _field_owner(self, field_index) -> str:
-        cache = self.__dict__.setdefault('_fo_cache', {})
-        if field_index in cache:
-            return cache[field_index]
-        owner = '?'
-        lo, hi = 0, len(self.meta.typedefs) - 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            t = self.meta.typedefs[mid]
-            if field_index < t.field_start:
-                hi = mid - 1
-            elif field_index >= t.field_start + t.field_count:
-                lo = mid + 1
-            else:
-                owner = self.typedef_full(mid)
-                break
-        cache[field_index] = owner
-        return owner
-
-    def field_offset_map(self, td_index) -> Optional[Dict[int, str]]:
-        """instance-field offset -> name for a typedef (own fields only).
-        Static fields are skipped: they live in the __static_fields
-        blob and their blob offsets collide with instance offsets
-        (Vector3.z@0x18 vs static upVector@0x18 -- last-wins here
-        silently kept the static)."""
-        fo = self.field_offsets[td_index] if td_index < len(self.field_offsets) else None
-        td = self.meta.typedefs[td_index]
-        if fo is None:
-            return None
-        m = {}
-        for k, off in enumerate(fo):
-            fi = td.field_start + k
-            if fi < len(self.meta.fields) \
-                    and not (field_attrs(self, self.meta.fields[fi])
-                             & (FA_STATIC | FA_LITERAL)):
-                m[off] = _storage_name(self, fi)
-        return m
-
-    _chain_cache: Dict[int, Optional[Dict[int, tuple]]] = {}
 
     def value_type_size(self, td_index) -> Optional[int]:
         """sizeof() a value type, object header excluded, straight from
@@ -538,6 +516,8 @@ class _FieldsMixin:
         if (bits >> 29) & 1:
             return False               # byref: a pointer, comes back in RAX
         te = (bits >> 16) & 0xFF
+        if te == 0x16:
+            return self.td_of_ty(rty) is not None
         if te == 0x15:
             sz = self._sf_field_size(rty, 0)
             if sz is None:
@@ -553,12 +533,13 @@ class _FieldsMixin:
 
     def instance_field_chain(self, td_index) -> Optional[Dict[int, tuple]]:
         """offset -> (name, field type idx) merged over the whole base chain."""
-        if td_index in self._chain_cache:
-            return self._chain_cache[td_index]
+        cache = self.__dict__.setdefault('_chain_cache', {})
+        if td_index in cache:
+            return cache[td_index]
         merged: Dict[int, tuple] = {}
-        cur = td_index
-        hops = 0
-        while cur is not None and 0 <= cur < len(self.meta.typedefs) and hops < 16:
+        path = self.base_chain_tds(td_index)
+        names = set()
+        for level, cur in enumerate(path):
             td = self.meta.typedefs[cur]
             fo = self.field_offsets[cur] if cur < len(self.field_offsets) else None
             if fo and not td.is_valuetype:
@@ -567,37 +548,16 @@ class _FieldsMixin:
                 # naming the object header after its first field
                 fo = self._class_level_offsets(cur, fo)
             if fo:
-                for k, off in enumerate(fo):
-                    fi = td.field_start + k
-                    # instance fields only: statics' blob offsets
-                    # collide with instance offsets (see
-                    # field_offset_map)
-                    if fi < len(self.meta.fields) and off not in merged \
-                            and not (field_attrs(self, self.meta.fields[fi])
-                                     & (FA_STATIC | FA_LITERAL)):
-                        merged[off] = (_storage_name(self, fi), self.meta.fields[fi].type)
-            nxt = td.parent
-            if nxt >= 0 and nxt < len(self.types) and self.types[nxt]:
-                t = self.types[nxt]
-                te = (t[1] >> 16) & 0xFF
-                if te in (0x11, 0x12):
-                    cur = t[0] if t[0] < len(self.meta.typedefs) else None
-                elif te == 0x15:
-                    o = self.bin.va2off(t[0])
-                    if o is not None:
-                        tt = self.type_from_ptr(u64(self.bin.d, o))
-                        if tt and ((tt[1] >> 16) & 0xFF) in (0x11, 0x12) and tt[0] < len(self.meta.typedefs):
-                            cur = tt[0]
-                        else:
-                            cur = None
-                    else:
-                        cur = None
-                else:
-                    cur = None
-            else:
-                cur = None
-            hops += 1
-        self._chain_cache[td_index] = merged or None
+                for k in self._inst_field_ks(td):
+                    if k < len(fo) and fo[k] not in merged:
+                        fi = td.field_start + k
+                        merged[fo[k]] = (_storage_name(self, fi), self.meta.fields[fi].type)
+                        if level and source_field_name(self, fi) in names:
+                            hidden = self.__dict__.setdefault('_hidden_fields', {})
+                            hidden[td_index, fo[k]] = cur
+            if level + 1 < len(path) and any(self.meta.typedefs[i].field_count for i in path[level + 1:]):
+                names.update(declared_member_names(self, td))
+        cache[td_index] = merged or None
         return merged or None
 
     # element types whose storage never depends on generic arguments:
@@ -612,7 +572,7 @@ class _FieldsMixin:
         out = []
         for k in range(td.field_count):
             fi = td.field_start + k
-            if fi < len(self.meta.fields) and not (
+            if 0 <= fi < len(self.meta.fields) and not (
                     field_attrs(self, self.meta.fields[fi]) & (FA_STATIC | FA_LITERAL)):
                 out.append(k)
         return out
@@ -729,8 +689,6 @@ class _FieldsMixin:
         except Exception:
             return None
 
-    _bases_cache: Dict[int, Tuple[int, ...]] = {}
-
     def _system_object_td(self) -> Optional[int]:
         """The unique System.Object TypeDef, or None on malformed metadata."""
         if hasattr(self, '_system_object_td_index'):
@@ -757,48 +715,18 @@ class _FieldsMixin:
         parent edge that way, so stopping before it hid System.Object from
         constructor and receiver proofs despite this helper's contract.
         """
-        if td_index in self._bases_cache:
-            return self._bases_cache[td_index]
-        chain = []
+        cache = self.__dict__.setdefault('_bases_cache', {})
+        if td_index in cache:
+            return cache[td_index]
+        chain = {}
         cur = td_index
-        hops = 0
-        while cur is not None and 0 <= cur < len(self.meta.typedefs) \
-                and cur not in chain and hops < 16:
-            chain.append(cur)
+        while cur is not None and 0 <= cur < len(self.meta.typedefs) and cur not in chain:
+            chain[cur] = None
             td = self.meta.typedefs[cur]
-            nxt = td.parent
-            cur = None
-            if nxt >= 0 and nxt < len(self.types) and self.types[nxt]:
-                t = self.types[nxt]
-                te = (t[1] >> 16) & 0xFF
-                if te in (0x11, 0x12) and t[0] < len(self.meta.typedefs):
-                    cur = t[0]
-                elif te == 0x1c:
-                    obj = self._system_object_td()
-                    if obj is not None and obj not in chain:
-                        cur = obj
-                elif te == 0x15:
-                    o = self.bin.va2off(t[0])
-                    if o is not None:
-                        tt = self.type_from_ptr(u64(self.bin.d, o))
-                        if tt and ((tt[1] >> 16) & 0xFF) in (0x11, 0x12) and tt[0] < len(self.meta.typedefs):
-                            cur = tt[0]
-            hops += 1
+            cur = self.td_of_ty(self.types[td.parent]) if 0 <= td.parent < len(self.types) else None
         result = tuple(chain)
-        self._bases_cache[td_index] = result
+        cache[td_index] = result
         return result
-
-    def static_offset_map(self, td_index) -> Optional[Dict[int, str]]:
-        fo = self.field_offsets[td_index] if td_index < len(self.field_offsets) else None
-        td = self.meta.typedefs[td_index]
-        if fo is None:
-            return None
-        m = {}
-        for k, fi in enumerate(range(td.field_start, td.field_start + td.field_count)):
-            f = self.meta.fields[fi]
-            if (f.token >> 24) == 0x04 and (self.field_static(fi)):  # FieldDef row & static flag
-                m[fo[k]] = _storage_name(self, fi)
-        return m
 
     def td_of_ty(self, ty) -> Optional[int]:
         """TypeDef for CLASS/VALUETYPE/OBJECT or GENERICINST-of-class.
@@ -814,23 +742,17 @@ class _FieldsMixin:
             return data if 0 <= data < len(self.meta.typedefs) else None
         if te == 0x1c:
             return self._system_object_td()
+        if te == 0x16 and 0 <= data < len(self.meta.typedefs):
+            # Only the registered three-word IL2CPP TypedReference layout
+            # proves a hidden Win64 result buffer for this special type.
+            td = self.meta.typedefs[data]
+            if (td.namespace == 'System' and td.name == 'TypedReference' and
+                    td.is_valuetype and self.value_type_size(data) == 24):
+                return data
         if te == 0x15:
-            synth = self.__dict__.get('_synthetic_insts', {}).get(data)
-            if synth is not None:
-                base_tup = synth[0]
-                if base_tup:
-                    te2 = self._type_enum(base_tup)
-                    if te2 in (0x11, 0x12) and base_tup[0] < len(self.meta.typedefs):
-                        return base_tup[0]
-                return None
-            o = self.bin.va2off(data)
-            if o is None:
-                return None
-            t = self.type_from_ptr(u64(self.bin.d, o))
-            if t:
-                te2 = self._type_enum(t)
-                if te2 in (0x11, 0x12) and t[0] < len(self.meta.typedefs):
-                    return t[0]
+            base, _ = self._generic_parts(data)
+            if self._type_enum(base) in (0x11, 0x12) and 0 <= base[0] < len(self.meta.typedefs):
+                return base[0]
         return None
 
     def static_off_names(self, td_index) -> Optional[Dict[int, tuple]]:
@@ -841,12 +763,15 @@ class _FieldsMixin:
         so `typeof(X).Instance` losing its own `X` type meant every
         further deref off the result -- `Instance.someField` -- could
         never resolve to a real member name either)."""
-        if td_index in self._static_names_cache:
-            return self._static_names_cache[td_index]
-        td = self.meta.typedefs[td_index]
-        fo = self.field_offsets[td_index] if td_index < len(self.field_offsets) else None
-        if fo is None:
-            self._static_names_cache[td_index] = None
+        if not 0 <= td_index < min(len(self.meta.typedefs), len(self.field_offsets)):
+            return None
+        cache = self.__dict__.setdefault('_static_names_cache', {})
+        if td_index in cache:
+            return cache[td_index]
+        td, fo = self.meta.typedefs[td_index], self.field_offsets[td_index]
+        if (fo is None or len(fo) != td.field_count or td.field_count and
+                not 0 <= td.field_start <= len(self.meta.fields) - td.field_count):
+            cache[td_index] = None
             return None
         m = {}
         for k in range(td.field_count):
@@ -856,13 +781,12 @@ class _FieldsMixin:
             # the first real static under setdefault (DateTime's 37
             # literals named s_daysToMonth365's own offset
             # TicksPerMillisecond); instance fields' header-relative
-            # offsets collide with blob offsets (same collision
-            # field_offset_map filters, from the instance side).
+            # offsets collide with blob offsets.
             a = field_attrs(self, self.meta.fields[fi])
             if not (a & FA_STATIC) or (a & FA_LITERAL):
                 continue
             m.setdefault(fo[k], (_storage_name(self, fi), self.meta.fields[fi].type))
-        self._static_names_cache[td_index] = m
+        cache[td_index] = m
         return m
 
     def static_off_path(self, td_index, disp, ty=None):
@@ -1001,29 +925,6 @@ class _FieldsMixin:
             return self.types[ent_ty] if 0 <= ent_ty < len(self.types) else None
         return ent_ty
 
-    def _generic_inst_args(self, ty):
-        """concrete Il2CppType tuples of a GENERICINST's class_inst
-        arguments (the Lifter._generic_class_args twin, up on Il2Cpp
-        so the static-blob walk can substitute open-generic fields)."""
-        if ty is None or self._type_enum(ty) != 0x15:
-            return None
-        synth = self.__dict__.get('_synthetic_insts', {}).get(ty[0])
-        if synth is not None:
-            return tuple(synth[1])
-        o = self.bin.va2off(ty[0])
-        if o is None:
-            return None
-        io = self.bin.va2off(u64(self.bin.d, o + 8))
-        if io is None:
-            return None
-        argc = u64(self.bin.d, io)
-        argv = u64(self.bin.d, io + 8)
-        out = []
-        for k in range(min(argc, 16)):
-            tp = self.bin.qword(argv + k * 8) if argv else None
-            out.append(self.type_from_ptr(tp) if tp else None)
-        return tuple(out)
-
     def _sf_subst(self, ty, args):
         """substitute a VAR (0x13) through the enclosing
         instantiation's class args. MVAR (0x1e) cannot appear in a
@@ -1057,12 +958,11 @@ class _FieldsMixin:
         return tuple(out)
 
     # size == natural alignment for every primitive/ref on x64. Enum
-    # space is Il2CppTypeEnum: 0x18 IntPtr / 0x19 UIntPtr / 0x1a fnptr /
-    # 0x1c object are all 8-byte refs here. TypedReference (0x16) is
-    # deliberately unmapped -> honest None (no corpus site).
+    # space is Il2CppTypeEnum: 0x18 IntPtr / 0x19 UIntPtr / 0x1b fnptr /
+    # 0x1c object are all 8-byte refs here. TypedReference needs a layout row.
     _SF_PRIM = {0x01: 1, 0x02: 1, 0x03: 2, 0x04: 1, 0x05: 1, 0x06: 2,
                 0x07: 2, 0x08: 4, 0x09: 4, 0x0a: 8, 0x0b: 8, 0x0c: 4,
-                0x0d: 8, 0x18: 8, 0x19: 8, 0x1a: 8, 0x1c: 8}
+                0x0d: 8, 0x18: 8, 0x19: 8, 0x1b: 8, 0x1c: 8}
 
     def _sf_ty_size_align(self, ty, args, depth):
         """(header-excluded size, alignment) of a concrete type tuple,
@@ -1077,6 +977,8 @@ class _FieldsMixin:
         te = self._type_enum(ty)
         if (ty[1] >> 29) & 1:
             return (8, 8)
+        if te == 0x16:
+            return (24, 8) if self.td_of_ty(ty) is not None else None
         if te in self._SF_PRIM:
             n = self._SF_PRIM[te]
             return (n, n)
@@ -1200,6 +1102,72 @@ class _FieldsMixin:
         cache[key] = res
         return res
 
+    def span_element(self, ty):
+        """Verify the two-word CLR Span<T> layout before naming either member."""
+        if not ty or self._type_enum(ty) != 0x15 or ty[1] & (1 << 29):
+            return None
+        cache = self.__dict__.setdefault('_span_elements', {})
+        if ty in cache:
+            return cache[ty]
+        cache[ty] = None
+        base, args = self._generic_parts(ty[0])
+        if (self._type_enum(base) != 0x11 or not 0 <= base[0] < len(self.meta.typedefs) or
+                not args or len(args) != 1):
+            return None
+        td = self.meta.typedefs[base[0]]
+        if (td.namespace != 'System' or td.name not in ('ReadOnlySpan`1', 'Span`1') or
+                not td.is_valuetype or td.flags & 0x18 != 8 or td.generic_container < 0 or
+                td.field_count != 2 or args[0][1] & (1 << 29) or not self._closed_type_key(args[0])):
+            return None
+        image = next((img for img in self.meta.images if img.type_start <= td.index < img.type_start + img.type_count), None)
+        if not image or image.name not in ('mscorlib.dll', 'System.Private.CoreLib.dll'):
+            return None
+        layout = self._sf_infl_chain(td.index, args, 0)
+        if (not layout or layout[1:] != (16, 8) or set(layout[0]) != {16, 24} or
+                layout[0][24][0] != '_length' or self._closed_type_key(layout[0][24][1]) != (8, 0)):
+            return None
+        name, ptr = layout[0][16]
+        if name != '_pointer' or self._type_enum(ptr) != 0x15 or ptr[1] & (1 << 29):
+            return None
+        ref, values = self._generic_parts(ptr[0])
+        if (self._type_enum(ref) != 0x11 or not image.type_start <= ref[0] < image.type_start + image.type_count or
+                not values or len(values) != 1 or self._closed_type_key(values[0]) != self._closed_type_key(args[0])):
+            return None
+        byref = self.meta.typedefs[ref[0]]
+        if (byref.namespace != 'System' or byref.name != 'ByReference`1' or not byref.is_valuetype or
+                byref.field_count != 1 or byref.flags & 0x18 != 8 or byref.generic_container < 0):
+            return None
+        # Generic definitions often have zero offset tables. Any concrete
+        # layout supplied by this binary has to agree with the inference.
+        for owner, size, offsets in ((td, 16, (16, 24)), (byref, 8, (16,))):
+            recorded = self.field_offsets[owner.index] if owner.index < len(self.field_offsets) else None
+            known = self.type_sizes[owner.index] if owner.index < len(self.type_sizes) else None
+            if known not in (None, size) or recorded and any(recorded) and tuple(recorded) != offsets:
+                return None
+        pointer = self._sf_infl_chain(byref.index, values, 0)
+        if (not pointer or pointer[1:] != (8, 8) or 16 not in pointer[0] or pointer[0][16][0] != '_value' or
+                self._closed_type_key(pointer[0][16][1]) != (0x18, 0)):
+            return None
+        owner, count, is_method, first = self.meta.generic_containers[td.generic_container]
+        if (owner, count, is_method) != (td.index, 1, 0):
+            return None
+        accessors = set()
+        for mi in self.meta.type_methods(td):
+            method = self.meta.methods[mi]
+            if (method.name not in ('get_Item', 'get_Length') or method.is_static or
+                    method.flags & 0x807 != 0x806 or method.declaring != td.index):
+                continue
+            result = self.types[method.return_type]
+            if method.name == 'get_Length' and not method.param_count and self._closed_type_key(result) == (8, 0):
+                accessors.add('length')
+            elif (method.name == 'get_Item' and method.param_count == 1 and self._type_enum(result) == 0x13
+                  and result[0] == first and result[1] & (1 << 29)
+                  and self._closed_type_key(self.types[self.meta.method_params(method)[0].type]) == (8, 0)):
+                accessors.add('item')
+        if len(accessors) == 2:
+            cache[ty] = args[0]
+        return cache[ty]
+
     def _sf_field_size(self, fty, depth):
         """header-excluded size of a chain field's type, or None --
         the SPAN CHECK's authority. No alignment here (see
@@ -1210,6 +1178,8 @@ class _FieldsMixin:
         te = self._type_enum(fty)
         if (fty[1] >> 29) & 1:
             return 8
+        if te == 0x16:
+            return 24 if self.td_of_ty(fty) is not None else None
         if te in self._SF_PRIM:
             return self._SF_PRIM[te]
         if te in (0x0e, 0x0f, 0x12, 0x14, 0x1d):
@@ -1296,34 +1266,20 @@ class _FieldsMixin:
         struct size). Exact hit wins; otherwise the largest entry < key
         whose own type SPANS the key descends -- the span test keeps
         padding and past-the-field reads honest."""
-        if depth > 4 or not chain:
+        if depth > 4 or not chain or not size or not 0x10 <= key < 0x10 + size:
             return None
-        ent = chain.get(key)
-        if ent is not None:
-            return (ent[0], self._sf_ty_of(ent[1]))
-        best = None
-        for off, (nm, ft) in chain.items():
-            if off < key and (best is None or off > best[0]):
-                best = (off, nm, ft)
-        if best is None:
+        off = key if key in chain else max((k for k in chain if 0x10 <= k < key), default=None)
+        if off is None:
             return None
-        off, nm, ft = best
+        nm, ft = chain[off]
         fty = self._sf_ty_of(ft)
         fsz = self._sf_field_size(fty, depth + 1)
-        if fsz is None:
+        if not fsz or not key < off + fsz <= 0x10 + size:
             return None
-        if off + fsz <= key:
-            return None
+        if key == off:
+            return nm, fty
         sub = self._sf_field_path(fty, key - off + 0x10, depth + 1,
                                   seen)
         if sub is None:
             return None
         return ('%s.%s' % (nm, sub[0]), sub[1])
-
-    def field_static(self, field_row_index) -> bool:
-        """fields[] rows don't carry flags; approximate via attribute default presence is
-        impossible - so use metadata field flags via Il2CppFieldDefaultValues? We mark all
-        low-offset entries (<0x10) as static candidates at call sites instead."""
-        return False
-
-    # function bounds from PE .pdata / fallback

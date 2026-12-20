@@ -2,7 +2,7 @@
 call RCX holds a return buffer, and *RDX* still holds that original object.
 Snapshot the reference at its real load; do not check it prematurely."""
 from il2cpp.accessor_chain import _property
-from il2cpp.array_origin import _graph,_definitions,_reachable,_SAVED
+from il2cpp.array_origin import _graph, _definitions, _SAVED
 from il2cpp.closed_lookup import _receiver
 from il2cpp.equivalent_binary import _amd64
 from il2cpp.metadata import source_params

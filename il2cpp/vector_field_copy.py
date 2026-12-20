@@ -13,7 +13,7 @@ from il2cpp.prelude import HAVE_ICED
 from il2cpp.sret_copy import _own_field
 
 if HAVE_ICED:
-    from iced_x86 import Mnemonic as M, OpKind as K, Register as R
+    from iced_x86 import Mnemonic as M, Register as R
 
 
 _LEAF = re.compile(rb'\x8b\x82(.{4})\xf2\x0f\x10\x82(.{4})\xf2\x0f\x11\x01\x89\x41\x08\x48\x8b\xc1\xc3',re.S)

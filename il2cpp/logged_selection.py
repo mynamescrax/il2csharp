@@ -5,6 +5,7 @@ Prove its original arguments and the post-log mode sample, including the
 failure edges, before replacing this small Win64 wrapper.
 """
 import json
+from il2cpp.initguard import class_flag
 from il2cpp.array_origin import _graph,_SAVED
 from il2cpp.boxed_quotient import _home
 from il2cpp.closed_factory import _frame,_usage_guards,_class_init
@@ -16,7 +17,6 @@ from il2cpp.plain_property import plain_alias
 from il2cpp.prelude import HAVE_ICED
 from il2cpp.sret_copy import _own_field
 from il2cpp.text import sdisp
-from il2cpp.x64 import KLASS_INITIALIZED
 if HAVE_ICED:
     from iced_x86 import Mnemonic as M,Register as R,RegisterExt as RX,OpKind as K,MemorySizeExt as MS
 
@@ -99,8 +99,8 @@ def logged_selection(l,m,td,s,eh):
             sink.flags&7!=6 or not sink.name.isidentifier() or safe_ident(sink.name)!=sink.name or not u or u.get('kind')!=5 or not 0<=u['idx']<len(il.meta.string_literals) or
             not klass or klass.get('kind')!=1 or klass.get('td')!=sink.declaring or il.meta.typedefs[sink.declaring].generic_container!=-1 or
             set(next(iter(ready.values())))!={a,lc,kp.ip_rel_memory_address,ke.ip_rel_memory_address} or next(iter(ready))!=guard.ip or
-            not _rr(msg,M.MOV,save,R.RAX) or ci.mnemonic!=M.CMP or ci.memory_base!=R.RCX or ci.memory_displacement!=KLASS_INITIALIZED or
-            MS.size(ci.memory_size)!=4 or ci.op1_kind!=K.IMMEDIATE8TO32 or ci.immediate8to32 or not _branch(hot,M.JNE,zero.ip) or
+            not _rr(msg,M.MOV,save,R.RAX) or not class_flag(il, ci) or
+            ci.op1_kind!=K.IMMEDIATE8TO32 or ci.immediate8to32 or not _branch(hot,M.JNE,zero.ip) or
             not init.is_call_near or not _class_init(il,init.near_branch_target) or not _rr(zero,M.XOR,R.EDX,R.EDX) or not _rr(arg,M.MOV,R.RCX,save)):return None
     action=_signature(il,act,[key(target),key(payload)],{(1,0),(2,0)},static=False)
     if (not action or action.declaring!=td.index or not action.name.isidentifier() or safe_ident(action.name)!=action.name or

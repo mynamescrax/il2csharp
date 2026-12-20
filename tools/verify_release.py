@@ -25,26 +25,37 @@ def verify(root, manifest=None):
     manifest = Path(manifest) if manifest else find_manifest(root)
     failures = []
     checked = 0
+    seen = set()
     for line in manifest.read_text(encoding='utf-8').splitlines():
         if not line.strip():
             continue
-        digest, relative = line.split('  ', 1)
-        target = (root / relative).resolve()
-        if not target.is_relative_to(root):
+        digest, sep, relative = line.partition('  ')
+        if not sep or not relative or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+            failures.append('invalid checksum manifest entry')
+            continue
+        path = Path(relative)
+        if path.anchor or '..' in path.parts:
             failures.append(relative + ': invalid manifest path')
             continue
         try:
+            target = (root / path).resolve()
+            if target in seen or not target.is_relative_to(root) or not target.is_file():
+                failures.append(relative + ': invalid, missing or duplicate file')
+                continue
+            seen.add(target)
             with target.open('rb') as f:
                 h = hashlib.sha256()
                 for chunk in iter(lambda: f.read(1024 * 1024), b''):
                     h.update(chunk)
                 actual = h.hexdigest()
-        except OSError as error:
+        except (OSError, ValueError, RuntimeError) as error:
             failures.append(relative + ': ' + str(error))
             continue
         checked += 1
         if actual != digest:
             failures.append(relative + ': checksum mismatch')
+    if not checked and not failures:
+        failures.append('empty checksum manifest')
     return checked, failures
 
 

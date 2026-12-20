@@ -56,6 +56,16 @@ def test_top_level_unchanged_and_unknown_safe():
     assert m.typedef_full(-1) == "?"
 
 
+def test_deep_nesting_preserves_the_outer_namespace_and_generic_owner():
+    types = [_td(i, f'Level{i}', nested_start=i, nested_count=1) for i in range(12)]
+    types[0].name, types[0].namespace = 'Root`1', 'Deep'
+    types[-1].nested_count = 0
+    m = _mix(_meta(types, list(range(1, 12))))
+    suffix = ''.join(f'.Level{i}' for i in range(1, 12))
+    assert m.typedef_full(11) == 'Deep.Root`1' + suffix
+    assert m._distribute_nested_args(11, 'Deep.Root_1' + suffix, ['int']) == 'Deep.Root_1<int>' + suffix
+
+
 def test_blob_rewrite_survives_owner_prefix():
     from il2cpp.runtime.types import _TypesMixin
     owner = _td(0, "<PrivateImplementationDetails>", ns="",

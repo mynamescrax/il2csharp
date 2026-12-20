@@ -65,6 +65,22 @@ def test_decline_bytes_vs_none():
         KEY) is None
 
 
+def test_identical_low_text_cannot_hide_different_bytes_or_origins():
+    from il2cpp.expr import same_value
+    a, b = frag('v', VT, 0, 8), frag('v', VT, 0, 8)
+    assert same_value(a, b)
+    a._slice[0]._bytes = b'12345678'
+    b._slice[0]._bytes = b'12345670'
+    assert not same_value(a, b)
+    assert _tile_proof_for([a,b], KEY) is None
+    a, b = Expr('same', INT, 'int'), Expr('same', INT, 'int')
+    a._stack_offset, b._stack_offset = 16, 24
+    assert not same_value(a, b)
+    a, b = Expr('low', INT, 'int'), Expr('low', INT, 'int')
+    b._parts = [(4, Expr('hi', INT, 'int'), 0, 4)]
+    assert not same_value(a, b)
+
+
 def test_decline_uncomparable_key():
     assert _tile_proof_for(
         [frag("v", VT, 0, 8), frag("v", VT, 0, 8)],
@@ -75,3 +91,17 @@ def test_decline_unhashable_bytes():
     assert _tile_proof_for(
         [frag("v", VT, 0, 8, bytearray(b"12345678")),
          frag("v", VT, 0, 8, bytearray(b"12345678"))], KEY) is None
+
+
+def test_typeof_is_constant_across_branches_but_hidden_identities_must_match():
+    from il2cpp.expr import Expr, same_value
+    ty = 3, 0x12 << 16
+    a, b = [Expr('typeof(Example.Foo)', ty, 'klass') for _ in range(2)]
+    a._defpos, b._defpos = (object(), 1), (object(), 1)
+    assert same_value(a, b)
+    a._defpos = b._defpos = None
+    for name in ('_td', '_field', '_usage_slot', '_mask_step', '_sign_of', '_zero_width',
+                 '_index_terms', '_array_delta', '_byval_addr', 'recv'):
+        setattr(a, name, object())
+        assert not same_value(a, b), name
+        setattr(a, name, None)

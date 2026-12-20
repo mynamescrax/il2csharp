@@ -12,7 +12,7 @@ from il2cpp.prelude import HAVE_ICED
 from il2cpp.scalar_snapshot import _property
 
 if HAVE_ICED:
-    from iced_x86 import Mnemonic as M, Register as R, OpKind as K
+    from iced_x86 import Mnemonic as M, Register as R
 
 
 def _setter(lift, i):

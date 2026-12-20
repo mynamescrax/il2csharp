@@ -1,8 +1,67 @@
 from il2cpp.prelude import *  # noqa: F401,F403
 from il2cpp.binary import Binary, ELF
-from il2cpp.common import i64, u32, u64
-from il2cpp.metadata import Metadata, MethodDef
+from bisect import bisect_right
+from il2cpp.metadata import Metadata, MethodDef, check_acyclic
+from il2cpp.names import source_path
 from il2cpp.runtime.meta import CodeGenModule
+
+
+def spec_indices(il, method=None):
+    """Index explicit MethodSpec -> genericMethodPointers rows once per binary."""
+    cache = il.__dict__.get('_awaiter_spec_indices')
+    if cache is None:
+        cache = {}
+        for spec, index, _, _ in il.generic_method_table_list:
+            if 0 <= spec < len(il.method_specs):
+                group = cache.setdefault(il.method_specs[spec][0], {})
+                if group.setdefault(spec, index) != index:
+                    group[spec] = -1  # conflicting registrations cannot prove a target
+        il._awaiter_spec_indices = cache
+    return cache if method is None else cache.setdefault(method, {})
+
+
+def spec_entry(il, si, mi):
+    index = spec_indices(il, mi).get(si, -1)
+    if 0 <= index < il.generic_method_pointers_count:
+        return il.bin.qword(il.generic_method_pointers + 8 * index)
+    return None
+
+
+def shared_spec_entry(il, si):
+    """Check the actual MethodRef or its one canonical reference instantiation."""
+    if not 0 <= si < len(il.method_specs):
+        return None
+    mi, ci, gi = il.method_specs[si]
+    indices = spec_indices(il, mi)
+    if si in indices:
+        # An explicit but invalid or conflicting row forbids falling back.
+        return spec_entry(il, si, mi)
+
+    def keys(inst, canonical=False):
+        if inst == -1:
+            return ()
+        args = il._method_spec_type_args(inst)
+        if not args:
+            return None
+        result = []
+        for arg in args:
+            key = il._closed_type_key(arg)
+            if not key or key[-1]:
+                return None
+            if canonical and (key[0] in (0x0e, 0x12, 0x14, 0x1c, 0x1d)
+                              or key[0] == 0x15 and key[1][0] == 0x12):
+                key = (0x1c, 0)
+            result.append(key)
+        return tuple(result)
+
+    # Only reference arguments share Object's ABI. Value arguments must
+    # agree in their original position, including on generic owners.
+    expected = keys(ci, True), keys(gi, True)
+    if None in expected or expected == ((), ()):
+        return None
+    matches = [s for s in indices if tuple(keys(i) for i in il.method_specs[s][1:]) == expected]
+    return spec_entry(il, matches[0], mi) if len(matches) == 1 else None
+
 
 class _RegistrationMixin:
     def __init__(self, meta: Metadata, bin_: Binary):
@@ -10,6 +69,7 @@ class _RegistrationMixin:
         self.bin = bin_
         self.code_reg_va = 0
         self.meta_reg_va = 0
+        self._type_by_ptr = {}
         self.verbose = False
         # fix 72: per-typedef cache for static_off_names (it rebuilt
         # the dict on every sfblob read; the inner walk reads it again)
@@ -32,498 +92,446 @@ class _RegistrationMixin:
             ns = set()
             for td in self.meta.typedefs:
                 if td.namespace:
-                    ns.add(td.namespace)
-                    parts = td.namespace.split('.')
+                    path = source_path(td.namespace)
+                    ns.add(path)
+                    parts = path.split('.')
                     for k in range(1, len(parts)):
                         ns.add('.'.join(parts[:k]))
             self._ns_set = ns
         return self._ns_set
 
     # ------------------------------------------------------------------
-    def find_registrations(self):
-        b = self.bin
-        _uv = self._unity_version()
-        if isinstance(b, ELF) and _uv and not _uv.startswith('6000.'):
-            self.find_registrations_android()
-            return
-        # 1. locate image-name strings in the binary -> candidate name VAs
-        name_vas = set()
-        for img in self.meta.images:
-            nm = (img.name + '\x00').encode()
-            pos = 0
-            while True:
-                i = b.d.find(nm, pos)
-                if i < 0: break
-                pos = i + 1
-                va = self._off2va(i)
-                if va is not None:
-                    name_vas.add(va)
-        if not name_vas:
-            raise RuntimeError('no image name strings found in binary')
-        # single pass over data qwords: find pointers to those strings that
-        # look like Il2CppCodeGenModule { name, count, ptr... }
-        module_vas = set()
-        for s in b.sections:
-            if not s.is_data or not s.rawsize: continue
-            qs = b.read_qword_array(s.addr, s.rawsize // 8)
-            for j, q in enumerate(qs):
-                if q not in name_vas: continue
-                mva = s.addr + j * 8
-                mp_count = b.qword(mva + 8)
-                mp = b.qword(mva + 16)
-                if 0 <= mp_count < 5_000_000 and (mp == 0 or b.valid_va(mp)):
-                    module_vas.add(mva)
-        if not module_vas:
-            raise RuntimeError('could not find any Il2CppCodeGenModule')
-        self.log('module structs found:', len(module_vas))
+    def _data_sections(self):
+        for s in self.bin.sections:
+            if not s.is_exec and (s.is_data or isinstance(self.bin, ELF)) and s.rawsize:
+                yield s
 
-        # 2. find the pointer array: contiguous run of module pointers
-        slots = {}
-        for s in b.sections:
-            if not s.is_data or not s.rawsize: continue
-            qs = b.read_qword_array(s.addr, s.rawsize // 8)
-            for j, q in enumerate(qs):
-                if q in module_vas:
-                    slots[s.addr + j * 8] = q
-        vas = sorted(slots)
-        # longest contiguous run with step 8
-        runs = []
-        start = prev = vas[0]
-        for v in vas[1:]:
-            if v - prev == 8:
-                prev = v
+    def _data_hits(self, count):
+        """Aligned uint32_t counts. The four bytes before a pointer are padding."""
+        needle = struct.pack('<I', count)
+        data = self.bin.d
+        for s in self._data_sections():
+            end = s.offset + min(s.size or s.rawsize, s.rawsize)
+            pos = data.find(needle, s.offset, end)
+            while pos >= 0:
+                va = s.addr + pos - s.offset
+                if not va & 7:
+                    yield va
+                pos = data.find(needle, pos + 1, end)
+
+    def _record(self, va, length, counts):
+        words = self.bin.read_qword_array(va, length)
+        if words:
+            for i in counts:
+                words[i] &= 0xffffffff
+        return words
+
+    def _module_list(self, table, count, names, adjustors):
+        b = self.bin
+        if not table or b.va2off(table, count * 8) is None:
+            return None
+        modules = {}
+        for mv in b.read_qword_array(table, count):
+            if not mv:
+                return None
+            if adjustors:
+                words = self._record(mv, 12, (1, 3, 6, 8, 10))
             else:
-                runs.append((start, prev)); start = prev = v
-        runs.append((start, prev))
-        runs.sort(key=lambda r: r[1] - r[0])
-        lo, hi = runs[-1]
-        count = (hi - lo) // 8 + 1
-        self.log('module array: %#x..%#x (%d entries)' % (lo, hi, count))
-        module_list = [slots[lo + k * 8] for k in range(count)]
+                words = self._record(mv, 10, (1, 4, 6, 8))
+                if words:
+                    words[3:3] = [0, 0]
+            if not words:
+                return None
+            name = b.cstr(words[0]) if words[0] else None
+            if not name or name not in names or name in modules:
+                return None
+            tables = ((1, 8), (3, 16))
+            if self.meta.version == 31:
+                tables += ((8, 12), (10, 16))  # token ranges and RGCTX entries
+            for i, stride in tables:
+                n, ptr = words[i:i + 2]
+                if n and (not ptr or b.va2off(ptr, n * stride) is None):
+                    return None
+            # The reverse P/Invoke pair precedes both RGCTX pairs.
+            modules[name] = CodeGenModule(name, *words[1:6], words[9], words[11], words[8], words[10])
+        return modules
 
-        # 3. find pointer to array + count before it
-        self.code_gen_modules_field = 0
-        img_count = len(self.meta.images)
-        for s in b.sections:
-            if not s.is_data or not s.rawsize: continue
-            qs = b.read_qword_array(s.addr, s.rawsize // 8)
-            for j in range(len(qs) - 1):
-                if qs[j + 1] == lo and qs[j] == count:
-                    self.code_gen_modules_field = s.addr + (j + 1) * 8
-                    break
-            if self.code_gen_modules_field:
-                break
-        if not self.code_gen_modules_field:
-            raise RuntimeError('codeGenModules pointer not found')
-        self.log('codeGenModules field @ %#x count=%d' % (self.code_gen_modules_field, count))
-
-        # 4. CodeRegistration: walk back pairs. Determine v31 (2 extra leading
-        #    fields: methodPointersCount+methodPointers = 0) vs v29 layout.
-        self.modules: Dict[str, CodeGenModule] = {}
-        for mv in module_list:
-            name = b.cstr(b.qword(mv) or 0)
-            if not name: continue
-            self.modules[name] = CodeGenModule(
-                name, b.qword(mv + 8) or 0, b.qword(mv + 16) or 0,
-                b.qword(mv + 24) or 0, b.qword(mv + 32) or 0,
-                b.qword(mv + 40) or 0, b.qword(mv + 56) or 0, b.qword(mv + 72) or 0)
-
-        X = self.code_gen_modules_field
-        def q(at): return b.qword(X + at * 8)
-        # shared tail: [-3/-2]=wrFactory, [-1/+0]=codeGenModules
-        self.unresolved_static_call_ptrs = q(-6)
-        self.unresolved_instance_call_ptrs = q(-7)
-        self.unresolved_virtual_call_count = q(-9)
-        self.unresolved_virtual_call_ptrs = q(-8)
-        self.invoker_pointers_count = q(-11)
-        self.invoker_pointers = q(-10)
-        self.generic_adjustor_thunks = q(-12)
-        self.generic_method_pointers_count = q(-14)
-        self.generic_method_pointers = q(-13)
-        # count precedes its wrapper array in the struct (the order the
-        # Android loader reads): -16 is the count, -15 the wrappers.
-        self.reverse_p_invoke_count = q(-16)
-        self.reverse_p_invoke_wrappers = q(-15)
-        self.code_reg_va = X - 18 * 8
-        self.log('CodeRegistration @ %#x' % self.code_reg_va)
-
-        # 5. MetadataRegistration: [TD, ptr, TD, ptr] anchor
-        self._find_metadata_registration()
-        self._load_metadata_registration()
-        self._build_method_address_map()
-        try:
-            self.scan_runtime_class_cache()
-        except Exception:
-            self.bss_usage_map = {}
-        try:
-            self.scan_icall_cache()
-        except Exception:
-            self.icall_cells = {}
-
-    # ---------------------------------------------------------------
-    # Android / pre-Unity-6 ARM64 registration support (Chiki's Chase
-    # batch: libil2cpp.so + metadata v31 built by Unity 2022.3.41f1).
-    # Deltas vs the classic (Unity 6 / x64 PE) path: (1) absolute data
-    # pointers are valid only after .rela.dyn application
-    # (ELF.apply_relocations, same as Cpp2IL); (2) every non-executable
-    # section is scanned, not just writable data; (3) the search is
-    # mscorlib-anchored with a module-list backtrack (Cpp2IL
-    # FindCodeRegistrationPost2019, v27+ variant); (4)
-    # Il2CppCodeRegistration is 17 qwords (X-128); (5) the metareg
-    # keeps the classic pair order (only q2/q3 goes unconsumed -- open
-    # shape). Registration addresses verified pair-by-pair against
-    # Cpp2IL's own successful run on this exact dump (codereg
-    # 0x2A98DE0, metareg 0x2B79C08, 73/73 modules).
-    # ---------------------------------------------------------------
-    def _unity_version(self):
-        """Unity release embedded in the binary ('2022.3.41f1'), else ''."""
-        import re as _re
-        try:
-            m = _re.search(
-                rb'\b(?:20\d\d\.\d+\.[a-z0-9]+|6000\.\d+\.[a-z0-9]+)',
-                self.bin.d)
-            if m:
-                return m.group(0).decode('ascii', 'replace')
-        except Exception:
-            pass
-        return ''
-
-    def _ptrs_to(self, va):
-        """All VAs (in non-executable sections) whose qword equals va."""
-        b = self.bin
-        needle = struct.pack('<Q', va & 0xFFFFFFFFFFFFFFFF)
-        out = []
-        for s in b.sections:
-            if s.is_exec or not s.rawsize:
-                continue
-            seg = b.d[s.offset:s.offset + s.rawsize]
-            pos = 0
-            while True:
-                j = seg.find(needle, pos)
-                if j < 0:
-                    break
-                pos = j + 1
-                out.append(s.addr + j)
-        return out
-
-    @staticmethod
-    def _sane_count(v, limit=0x70000):
-        return v is not None and 0 <= v <= limit
-
-    def _valid_module_at(self, mv):
-        """(name, count, table) if mv looks like an Il2CppCodeGenModule."""
-        b = self.bin
-        p = b.qword(mv)
-        nm = b.cstr(p) if p else None
-        if not nm or len(nm) > 80:
+    def class_context(self, image, token):
+        """Unity v31 RGCTX class entries for one module-local metadata token."""
+        if self.meta.version != 31 or not 0 <= image < len(self.meta.images):
             return None
-        cnt = b.qword(mv + 8)
-        mp = b.qword(mv + 16)
-        if not self._sane_count(cnt):
+        module = self.modules.get(self.meta.images[image].name)
+        if not module or not module.rgctx_ranges_count or not module.rgctx_count:
             return None
-        if mp and not b.valid_va(mp):
-            return None
-        return (nm, cnt, mp or 0)
-
-    def _strict_codereg(self, cb, cnt, base):
-        """True if cb looks like a 17-qword Il2CppCodeRegistration
-        whose trailing [count, array] pair is (cnt, base)."""
+        cache = self.__dict__.setdefault('_context_ranges', {})
         b = self.bin
-        w = [b.qword(cb + i * 8) for i in range(17)]
-        if any(v is None for v in w):
-            return False
-        for ci in (0, 2, 5, 7, 11, 13):
-            if not self._sane_count(w[ci]):
-                return False
-        for pi in (1, 3, 4, 6, 8, 9, 10, 12, 14):
-            if w[pi] and not b.valid_va(w[pi]):
-                return False
-        return w[15] == cnt and w[16] == base
+        if image not in cache:
+            ranges = cache[image] = {}
+            if (b.va2off(module.rgctx_ranges, 12 * module.rgctx_ranges_count) is not None and
+                    b.va2off(module.rgctxs, 16 * module.rgctx_count) is not None):
+                for key, first, count in self._registration_rows('rgctx ranges', module.rgctx_ranges,
+                                                                 module.rgctx_ranges_count, '<III'):
+                    ranges[key] = (first, count) if key not in ranges and first + count <= module.rgctx_count else None
+        span = cache[image].get(token)
+        if not span:
+            return None
+        first, count = span
+        types = []
+        for kind, ptr in self._registration_rows('rgctx', module.rgctxs + first * 16, count, '<I4xQ'):
+            index = b.dword(ptr) if kind == 2 and ptr else None
+            if index is None or index >= len(self.types) or not self.types[index]:
+                return None
+            types.append(self.types[index])
+        return tuple(types)
+
+    def find_registrations(self):
+        if isinstance(self.bin, ELF):
+            return self.find_registrations_android()
+        self._find_registrations(android=False)
 
     def find_registrations_android(self):
-        b, meta = self.bin, self.meta
-        nimg = len(meta.images)
-        # -- 1. mscorlib-anchored module discovery --
-        name_vas = set()
-        pos = 0
-        while True:
-            i = b.d.find(b'mscorlib.dll\x00', pos)
-            if i < 0:
-                break
-            pos = i + 1
-            va = self._off2va(i)
-            if va is not None:
-                name_vas.add(va)
-        if not name_vas:
-            raise RuntimeError('android: mscorlib name string not found')
-        mods = {}
-        for nv in sorted(name_vas):
-            for mv in self._ptrs_to(nv):
-                vm = self._valid_module_at(mv)
-                if vm and vm[0] == 'mscorlib.dll':
-                    mods[mv] = vm
-        if not mods:
-            raise RuntimeError('android: no mscorlib codegen module')
-        self.log('android module structs found:', len(mods))
-        # -- 2. module-list backtrack -> X (codeGenModules field) --
-        entries = []
-        for mv in sorted(mods):
-            entries.extend(self._ptrs_to(mv))
-        entries = sorted(set(entries))
-        if not entries:
-            raise RuntimeError('android: module not referenced by any list')
-        best = None
-        for back in range(max(0, nimg - 10), 400):
-            for e in sorted(entries):
-                base = e - back * 8
-                for xref in sorted(self._ptrs_to(base)):
-                    cnt = b.dword(xref - 8)
-                    if cnt is None or not (0 < cnt <= 400):
-                        continue
-                    if b.qword(xref) != base:
-                        continue
-                    if not self._strict_codereg(xref - 16 * 8, cnt, base):
-                        continue
-                    # implied-index check: the array must parse to valid
-                    # modules with mscorlib.dll exactly at this entry's slot
-                    try:
-                        slot = (e - base) // 8
-                        names = []
-                        for k in range(cnt):
-                            mv = b.qword(base + k * 8)
-                            p = b.qword(mv) if mv else 0
-                            nm = b.cstr(p) if p else None
-                            names.append(nm or '')
-                        if not (0 <= slot < cnt):
-                            continue
-                        if names[slot] != 'mscorlib.dll':
-                            continue
-                        if sum(1 for n in names if n) * 2 < cnt:
-                            continue
-                    except Exception:
-                        continue
-                    best = (xref, base, cnt)
-                    break
-                if best:
-                    break
+        """ELF relocations are applied before discovery. Module order is immaterial."""
+        if not isinstance(self.bin, ELF):
+            raise ValueError('Android registration requires ELF')
+        self._find_registrations(android=True)
+
+    def _code_widths(self):
+        """Unity changed CodeRegistration within v24, v27 and v29."""
+        version = self.meta.version
+        if version >= 31:
+            return (17,)
+        if version >= 29:
+            return (15, 17)
+        if version >= 27:
+            return (14, 15)
+        # The assembly name hash index disappeared before adjustor thunks.
+        size = self.meta.tsize('assemblies')
+        if size == len(self.meta.images) * 64:
+            return (16, 17)
+        if size == len(self.meta.images) * 68:
+            return (14, 16)
+        return (14, 16, 17)
+
+    def _code_options(self, field, count, names, widths):
+        """Normalize optional fields only after choosing the matching module layout."""
+        b = self.bin
+        table = b.qword(field)
+        if not table or b.va2off(table, count * 8) is None:
+            return
+        legacy = self.meta.version < 27
+        parsed = {}
+        for n in widths:
+            start = field - (n-1)*8
+            words = b.read_qword_array(start, n)
+            if not words:
+                continue
+            adjustors = n == 17 if legacy else n != 14
+            if not adjustors:
+                words.insert(4, 0)
+            if legacy:
+                del words[7:9]  # custom-attribute generators
+                if n == 14:
+                    words[-2:-2] = [0, 0]  # Windows Runtime factories
+            if legacy or n < 17:
+                words[9:9] = [0, 0]  # no separate instance/static unresolved arrays
+            for j in (0, 2, 5, 7, 11, 13, 15):
+                words[j] &= 0xffffffff
+            if words[-2] != count:
+                continue
+            if adjustors not in parsed:
+                parsed[adjustors] = self._module_list(table, count, names, adjustors)
+            modules = parsed[adjustors]
+            if not modules:
+                continue
+            # A known ABI width alone does not establish that the tables
+            # are present or that a module can index the invoker table.
+            if any(words[j] and (not words[j+1] or b.va2off(words[j+1], words[j]*8) is None)
+                   for j in (0, 2, 5, 7, 11, 13)):
+                continue
+            if not self._invokers_fit(modules, words[5]):
+                continue
+            yield field, modules, start, words, adjustors
+
+    def _invokers_fit(self, modules, count):
+        for mod in modules.values():
+            size = mod.method_pointer_count * 4
+            if not mod.invoker_indices or not size:
+                continue
+            off = self.bin.va2off(mod.invoker_indices, size)
+            if off is None:
+                return False
+            data = memoryview(self.bin.d)[off:off + size]
+            if any(i < -1 or i >= count for i, in struct.iter_unpack('<i', data)):
+                return False
+        return True
+
+    def _generic_indices_fit(self, words, adjustors):
+        """A shifted header can mistake custom attributes for the invoker
+        table. Check generic invokers too when module indices cannot decide.
+        """
+        b = self.bin
+        count = b.dword(self.meta_reg_va + 32)
+        ptr = b.qword(self.meta_reg_va + 40)
+        specs = b.dword(self.meta_reg_va + 64)
+        if not count:
+            return True
+        stride = 16 if adjustors else 12
+        if not ptr or not specs or b.va2off(ptr, count * stride) is None:
+            return False
+        rows = self._registration_rows('generic methods', ptr, count, '<3i4x' if adjustors else '<3i')
+        return all(0 <= spec < specs and -1 <= entry < words[2] and -1 <= invoker < words[5]
+                   for spec, entry, invoker in rows)
+
+    def _find_registrations(self, android):
+        names = {image.name for image in self.meta.images}
+        if not names or len(names) != len(self.meta.images):
+            raise RuntimeError('empty or duplicate metadata image names')
+        b = self.bin
+        self.meta_reg_va = 0
+        widths = self._code_widths()
+        minimum = min(widths)
+
+        def partial_tables():
+            for s in self._data_sections():
+                start = -s.addr & 7
+                size = min(s.size or s.rawsize, s.rawsize) - start
+                if size < minimum * 8:
+                    continue
+                off = s.offset + start
+                view = memoryview(b.d)[off:off + size // 8 * 8]
+                for i, (n,) in enumerate(struct.iter_unpack('<I4x', view)):
+                    if i >= minimum - 2 and 0 < n < len(names):
+                        yield s.addr + start + (i + 1) * 8, n
+
+        # Prefer the full table. If some images are absent, require a unique
+        # largest match; never pick a competing binary layout by scan order.
+        full = ((addr + 8, len(names)) for addr in self._data_hits(len(names)))
+        for entries in (full, partial_tables()):
+            best, tie = None, False
+            for field, count in entries:
+                if best and count < len(best[1]):
+                    continue
+                options = self._code_options(field, count, names, widths)
+                if len(widths) > 1:
+                    options = list(options)
+                    if len(options) > 1:
+                        if not self.meta_reg_va:
+                            self._find_metadata_registration()
+                        options = [option for option in options if self._generic_indices_fit(*option[3:])]
+                for option in options:
+                    if best and count == len(best[1]):
+                        tie = True
+                    else:
+                        best, tie = option, False
+            if tie:
+                raise RuntimeError('ambiguous codeGenModules registrations')
             if best:
-                break
-        if not best:
-            raise RuntimeError('android: codegen module list not found')
-        X, array_base, cg_count = best
-        self.code_gen_modules_field = X
-        self.log('android codeGenModules field @ %#x count=%d' % (X, cg_count))
-        # -- 3. CodeRegistration: 17 qwords, X-128 (v31.1 layout). The
-        # relative offsets match the classic path exactly; only the base
-        # differs (X-16*8, not X-18*8). --
-        def q(at):
-            return b.qword(X + at * 8)
-        if q(-1) != cg_count or q(0) != array_base:
-            raise RuntimeError('android: codereg tail incoherent')
-        for ci in (-16, -14, -11, -9):
-            if not self._sane_count(q(ci)):
-                raise RuntimeError('android: bad codereg count field')
-        for pi in (-15, -13, -12, -10, -8, -7, -6):
-            pv = q(pi)
-            if pv and not b.valid_va(pv):
-                raise RuntimeError('android: bad codereg pointer field')
-        self.unresolved_static_call_ptrs = q(-6)
-        self.unresolved_instance_call_ptrs = q(-7)
-        self.unresolved_virtual_call_count = q(-9)
-        self.unresolved_virtual_call_ptrs = q(-8)
-        self.invoker_pointers_count = q(-11)
-        self.invoker_pointers = q(-10)
-        self.generic_adjustor_thunks = q(-12)
-        self.generic_method_pointers_count = q(-14)
-        self.generic_method_pointers = q(-13)
-        self.reverse_p_invoke_count = q(-16)
-        self.reverse_p_invoke_wrappers = q(-15)
-        self.code_reg_va = X - 16 * 8
-        self.log('android CodeRegistration @ %#x' % self.code_reg_va)
-        # -- 4. full module table (same struct as the classic path) --
-        self.modules = {}
-        for k in range(cg_count):
-            mv = b.qword(array_base + k * 8)
-            if not mv:
-                continue
-            name = b.cstr(b.qword(mv) or 0)
-            if not name:
-                continue
-            self.modules[name] = CodeGenModule(
-                name, b.qword(mv + 8) or 0, b.qword(mv + 16) or 0,
-                b.qword(mv + 24) or 0, b.qword(mv + 32) or 0,
-                b.qword(mv + 40) or 0, b.qword(mv + 56) or 0, b.qword(mv + 72) or 0)
-        self.log('android modules parsed:', len(self.modules))
-        # -- 5. MetadataRegistration (existing anchor + 2022 map) --
-        self._find_metadata_registration()
-        m = self.meta_reg_va
-        td = len(meta.typedefs)
-        # sizes anchor holds in both eras; the codereg strict-check
-        # above is the real version gate.
-        if (b.qword(m + 10 * 8) or 0) != td:
-            raise RuntimeError('android: metareg sizes anchor missing')
-        self._metareg2022 = True
-        try:
-            self._load_metadata_registration()
-        finally:
-            self._metareg2022 = False
+                return self._load_registrations(*best, android=android)
+        raise RuntimeError('codeGenModules pointer not found')
+
+    def _load_registrations(self, field, modules, start, words, adjustors, android=False):
+        self.code_gen_modules_field = field
+        self.modules = modules
+        self.code_reg_va = start
+        self._has_adjustors = adjustors
+        (self.reverse_p_invoke_count, self.reverse_p_invoke_wrappers,
+         self.generic_method_pointers_count, self.generic_method_pointers,
+         self.generic_adjustor_thunks, self.invoker_pointers_count, self.invoker_pointers,
+         self.unresolved_virtual_call_count, self.unresolved_virtual_call_ptrs,
+         self.unresolved_instance_call_ptrs, self.unresolved_static_call_ptrs) = words[:11]
+        self.log('CodeRegistration @ %#x modules=%d' % (self.code_reg_va, len(modules)))
+        if not self.meta_reg_va:
+            self._find_metadata_registration()
+        self._load_metadata_registration(android)
+        self._check_type_references()
         self._build_method_address_map()
-        try:
-            self.scan_runtime_class_cache()
-        except Exception:
-            self.bss_usage_map = {}
-        try:
-            self.scan_icall_cache()
-        except Exception:
-            self.icall_cells = {}
-
-    def _apply_metareg2022_map(self, q):
-        """Unity 2022.3 (v31.1) metareg map: same pair order as the
-        classic map -- every pair shape-verified on metareg 0x2B79C08
-        (gentable quads, type {data,bits}, spec triples, per-typedef
-        offset ints, sizes) -- except q2/q3 is NOT consumed as
-        generic-insts (4893 pointers into the shared pool, not
-        {argc,argv} structs; open shape, punted to the bodies phase.
-        generic_method_name() degrades gracefully without it)."""
-        self.generic_classes_count = q(0)
-        self.generic_classes = q(1)
-        self.generic_insts_count = 0
-        self.generic_insts = 0
-        self.generic_method_table_count = q(4)
-        self.generic_method_table = q(5)
-        self.types_count = q(6)
-        self.types_ptr = q(7)
-        self.method_specs_count = q(8)
-        self.method_specs_ptr = q(9)
-        self.field_offsets_count = q(10)
-        self.field_offsets_ptr = q(11)
-        self.type_sizes_count = q(12)
-        self.type_sizes_ptr = q(13)
-        self.log('MetadataRegistration2022 @ %#x types=%d' % (self.meta_reg_va, self.types_count))
-
-    def _off2va(self, off):
-        for s in self.bin.sections:
-            if s.offset <= off < s.offset + s.rawsize:
-                return s.addr + (off - s.offset)
-        return None
+        self.load_function_bounds()
+        self.bss_usage_map, self.icall_cells, self.rt_icall_resolve = {}, {}, None
+        if not android and getattr(self.bin, 'machine', 0x8664) == 0x8664:
+            from il2cpp.initguard import discover_class_init
+            discover_class_init(self)
+            if HAVE_ICED:
+                self.scan_runtime_class_cache()
 
     def _find_metadata_registration(self):
         b = self.bin
         td = len(self.meta.typedefs)
-        self.meta_reg_va = 0
-        for s in b.sections:
-            if not s.is_data or not s.rawsize: continue
-            qs = b.read_qword_array(s.addr, s.rawsize // 8)
-            for j in range(len(qs) - 3):
-                if qs[j] == td and qs[j + 2] == td:
-                    fo_ptr, sz_ptr = qs[j + 1], qs[j + 3]
-                    # validate fieldOffsets[1..3] point to int arrays starting ~0x10
-                    ok = 0
-                    for k in (1, 2, 3):
-                        e = b.qword(fo_ptr + k * 8) if fo_ptr else None
-                        if e:
-                            v = b.dword(e)
-                            if v is not None and 0 <= v < 0x10000:
-                                ok += 1
-                    if ok >= 2:
-                        self.meta_reg_anchor = s.addr + j * 8
-                        self.meta_reg_va = self.meta_reg_anchor - 10 * 8
-                        return
-        if not self.meta_reg_va:
+        if not td:
+            raise RuntimeError('no type definitions for MetadataRegistration')
+        match = None
+        for anchor in self._data_hits(td):
+            if b.dword(anchor + 16) != td:
+                continue
+            words = self._record(anchor - 80, 14, range(0, 14, 2))
+            if (not words or not words[6] or not words[7] or
+                    b.va2off(words[7], words[6] * 8) is None or
+                    any(not p or b.va2off(p, td * 8) is None for p in (words[11], words[13]))):
+                continue
+            # Every required byval row must point back to its own TypeDef.
+            # An accidental zero in the first row alone proves nothing.
+            table = b.va2off(words[7], words[6] * 8)
+            for i, row in enumerate(self.meta.typedefs):
+                if not 0 <= row.byval < words[6]:
+                    break
+                ptr = struct.unpack_from('<Q', b.d, table + row.byval * 8)[0]
+                off = b.va2off(ptr, 12) if ptr else None
+                if off is None or struct.unpack_from('<I', b.d, off)[0] != i:
+                    break
+            else:
+                if match is not None:
+                    raise RuntimeError('ambiguous MetadataRegistration')
+                match = anchor
+        if match is None:
             raise RuntimeError('MetadataRegistration not found')
+        self.meta_reg_anchor = match
+        self.meta_reg_va = match - 80
 
-    def _load_metadata_registration(self):
-        b, m = self.bin, self.meta_reg_va
-        def q(i): return b.qword(m + i * 8)
-        self.generic_classes_count = q(0)
-        self.generic_classes = q(1)
-        self.generic_insts_count = q(2)
-        self.generic_insts = q(3)
-        self.generic_method_table_count = q(4)
-        self.generic_method_table = q(5)
-        self.types_count = q(6)
-        self.types_ptr = q(7)
-        self.method_specs_count = q(8)
-        self.method_specs_ptr = q(9)
-        self.field_offsets_count = q(10)
-        self.field_offsets_ptr = q(11)
-        self.type_sizes_count = q(12)
-        self.type_sizes_ptr = q(13)
-        if getattr(self, '_metareg2022', False):
-            self._apply_metareg2022_map(q)
-        else:
-            self.log('MetadataRegistration @ %#x types=%d' % (m, self.types_count))
+    def _registration_rows(self, label, ptr, count, fmt):
+        if not count:
+            return ()
+        size = count * struct.calcsize(fmt)
+        off = self.bin.va2off(ptr, size) if ptr else None
+        if off is None:
+            raise ValueError('unmapped or truncated registration table: ' + label)
+        return struct.iter_unpack(fmt, memoryview(self.bin.d)[off:off + size])
 
-        # types table: array of pointers to Il2CppType {u64 data; u32 bits}
-        self.type_ptrs = b.read_qword_array(self.types_ptr, self.types_count)
-        self.types = []
-        for p in self.type_ptrs:
-            o = b.va2off(p)
-            if o is None:
-                self.types.append(None); continue
-            data = u64(b.d, o)
-            bits = u32(b.d, o + 8)
-            self.types.append((data, bits))
-        self._type_by_ptr = {p: t for p, t in zip(self.type_ptrs, self.types)}
+    def _load_metadata_registration(self, android=False):
+        b = self.bin
+        words = self._record(self.meta_reg_va, 14, range(0, 14, 2))
+        if len(words) != 14:
+            raise ValueError('truncated MetadataRegistration')
+        (self.generic_classes_count, self.generic_classes,
+         self.generic_insts_count, self.generic_insts,
+         self.generic_method_table_count, self.generic_method_table,
+         self.types_count, self.types_ptr,
+         self.method_specs_count, self.method_specs_ptr,
+         self.field_offsets_count, self.field_offsets_ptr,
+         self.type_sizes_count, self.type_sizes_ptr) = words
+        if (android and self.generic_insts_count and
+                (not self.generic_insts or b.va2off(self.generic_insts, self.generic_insts_count * 8) is None)):
+            # Some Android builds do not expose a mapped GenericInst table.
+            self.generic_insts_count = self.generic_insts = 0
+        self.log('MetadataRegistration @ %#x types=%d' % (self.meta_reg_va, self.types_count))
+        if any(n not in (0, len(self.meta.typedefs)) for n in (self.field_offsets_count, self.type_sizes_count)):
+            raise ValueError('MetadataRegistration type counts disagree with metadata')
+        rows = self._registration_rows
+        rows('generic classes', self.generic_classes, self.generic_classes_count, '<Q')
+        self.type_ptrs = [p for p, in rows('types', self.types_ptr, self.types_count, '<Q')]
+        version = getattr(self.meta, 'version', 31)
+        self._legacy_type_bits = version < 27
+        if version == 27:
+            # Unity 2020.3 and 2021.1 have the same registration widths.
+            # Only the newer v27 layout marks value types in bit 31.
+            layouts = set()
+            for td in self.meta.typedefs:
+                if not 0 <= td.byval < len(self.type_ptrs):
+                    continue
+                ptr = self.type_ptrs[td.byval]
+                flags = b.dword(ptr + 8) if ptr else None
+                if flags is None:
+                    continue
+                if flags & (1 << 30) or not td.is_valuetype and flags & (1 << 31):
+                    raise ValueError('invalid v27 by-value type flags')
+                if td.is_valuetype:
+                    layouts.add(not flags & (1 << 31))
+            # Pinned is valid only in locals. Check parameter witnesses
+            # against definitions, even when both are present. Bit 29 on
+            # its own could be a legacy modifier count or a modern byref.
+            uncertain = False
+            for i in {p.type for p in self.meta.params}:
+                if not 0 <= i < len(self.type_ptrs) or not self.type_ptrs[i]:
+                    continue
+                flags = b.dword(self.type_ptrs[i] + 8) or 0
+                if flags & (1 << 31):
+                    layouts.add(False)
+                if flags & (1 << 30):
+                    layouts.add(True)
+                uncertain |= bool(flags & (1 << 29))
+            if len(layouts) > 1 or not layouts and uncertain:
+                raise ValueError('ambiguous or conflicting v27 type flags')
+            self._legacy_type_bits = next(iter(layouts), True)
+            if self._type_by_ptr:
+                self._type_by_ptr.clear()
+                for cache in ('_argv_type_tuple_cache', '_generic_parts_cache', '_closed_type_key_cache',
+                              '_tn_cache', '_gmn_cache', '_candidate_return_type_cache', '_shared_return_type_cache'):
+                    self.__dict__.pop(cache, None)
+        self.types = [self.type_from_ptr(p) for p in self.type_ptrs]
+        self.generic_insts_list = [self._inst_record(p) for p, in rows(
+            'generic instantiations', self.generic_insts, self.generic_insts_count, '<Q')]
+        adjustors = getattr(self, '_has_adjustors', version >= 27)
+        methods = rows('generic methods', self.generic_method_table, self.generic_method_table_count,
+                       '<4i' if adjustors else '<3i')
+        self.generic_method_table_list = list(methods) if adjustors else [(*row, -1) for row in methods]
+        if version < 27 and getattr(self.meta, 'legacy_usages', None):
+            self._load_usage_slots()
+        self.method_specs = list(rows('method specs', self.method_specs_ptr, self.method_specs_count, '<3i'))
 
-        # generic insts: {i64 type_argc; ptr type_argv}
-        self.generic_insts_list = []
-        for i in range(self.generic_insts_count):
-            p = b.qword(self.generic_insts + i * 8)
-            o = b.va2off(p)
-            if o is None:
-                self.generic_insts_list.append(None); continue
-            argc = i64(b.d, o)
-            argv = u64(b.d, o + 8)
-            self.generic_insts_list.append((argc, argv))
+        self.field_offsets = []
+        offsets = rows('field offsets', self.field_offsets_ptr, self.field_offsets_count, '<Q')
+        for td, (ptr,) in zip(self.meta.typedefs, offsets):
+            n = td.field_count
+            off = b.va2off(ptr, n * 4) if ptr and n else None
+            self.field_offsets.append(list(struct.unpack_from('<%di' % n, b.d, off)) if off is not None else None)
 
-        # generic method table: {int genericMethodIndex; int methodIndex; int invokerIndex; int adjustorThunk}
-        self.generic_method_table_list = []
-        o = b.va2off(self.generic_method_table)
-        if o is not None:
-            n = self.generic_method_table_count
-            raw = struct.unpack_from('<%di' % (n * 4), b.d, o)
-            for i in range(n):
-                self.generic_method_table_list.append(
-                    (raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]))
-
-        # method specs: {int methodDefinitionIndex; int classIndexIndex; int methodIndexIndex}
-        self.method_specs = []
-        o = b.va2off(self.method_specs_ptr)
-        if o is not None:
-            raw = struct.unpack_from('<%di' % (self.method_specs_count * 3), b.d, o)
-            for i in range(self.method_specs_count):
-                self.method_specs.append((raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]))
-
-        # field offsets per typedef
-        self.field_offsets: List[Optional[List[int]]] = []
-        for i in range(self.field_offsets_count):
-            p = b.qword(self.field_offsets_ptr + i * 8)
-            if not p:
-                self.field_offsets.append(None); continue
-            o = b.va2off(p)
-            nfields = self.meta.typedefs[i].field_count if i < len(self.meta.typedefs) else 0
-            self.field_offsets.append(
-                list(struct.unpack_from('<%di' % nfields, b.d, o)) if o is not None and nfields else None)
-
-        # fix 59: type definition sizes -- an array of pointers to
-        # Il2CppTypeDefinitionSizes {u32 instance_size; i32 native_size;
-        # u32 static_fields_size; u32 thread_static_fields_size}. Read
-        # into type_sizes_count/type_sizes_ptr since this loader was
-        # written and never consumed; it is the binary's only EXACT
-        # struct size, which the Win64 return-buffer rule needs.
-        # instance_size counts the 0x10 object header, so a valuetype's
-        # sizeof is instance_size - 0x10; an open generic DEFINITION
-        # carries 0 (its size lives in the instantiation) and is kept
-        # as None rather than a negative number.
-        self.type_sizes: List[Optional[int]] = []
-        for i in range(self.type_sizes_count):
-            p = b.qword(self.type_sizes_ptr + i * 8)
-            o = b.va2off(p) if p else None
-            v = u32(b.d, o) if o is not None else 0
-            self.type_sizes.append(v - 0x10 if v >= 0x10 else None)
+        # instance_size includes the object header. A zero/open or unreadable
+        # size stays unknown; dropping its row would shift every following type.
+        self.type_sizes = []
+        for ptr, in rows('type sizes', self.type_sizes_ptr, self.type_sizes_count, '<Q'):
+            size = b.dword(ptr) if ptr else None
+            self.type_sizes.append(size - 16 if size and size >= 16 else None)
 
     # ------------------------------------------------------------------
+    def _load_usage_slots(self):
+        """Map pre-v27 metadata destinations to their actual writable cells."""
+        b = self.bin
+        count, ptr = b.qword(self.meta_reg_va + 112), b.qword(self.meta_reg_va + 120)
+        if not count or not ptr or b.va2off(ptr, 8*count) is None:
+            raise ValueError('missing or truncated metadata usage pointers')
+        slots = {}
+        for index, source in self.meta.legacy_usages.items():
+            if index >= count:
+                raise ValueError('metadata usage destination exceeds registration')
+            cell = b.qword(ptr + index*8)
+            if (not cell or cell & 7 or not any(s.chars & 0x80000000 and not s.is_exec and
+                    s.addr <= cell and cell + 8 <= s.addr + (s.size or s.rawsize) for s in b.sections)):
+                continue
+            if slots.setdefault(cell, source) != source:
+                slots[cell] = 0  # conflicting destinations cannot prove an identity
+        self._legacy_slots = slots
+
+    def _check_type_references(self):
+        """Only the paired native registration gives the bounds of TypeIndex columns."""
+        meta, types = self.meta, self.types
+        for label, indices in (
+                ('return', (m.return_type for m in meta.methods)), ('parameter', (p.type for p in meta.params)),
+                ('field', (f.type for f in meta.fields)), ('event', (e[1] for e in meta.events)),
+                ('interface', meta.interfaces)):
+            for row, index in enumerate(indices):
+                if not 0 <= index < len(types) or types[index] is None:
+                    raise ValueError('invalid %s type index %d at row %d' % (label, index, row))
+        for method in meta.methods:
+            if method.token >> 24 != 6 or not method.rid:
+                raise ValueError('invalid metadata token for MethodDef %d' % method.index)
+        parents = {}
+        for td in meta.typedefs:
+            if td.token >> 24 != 2 or not td.token & 0xffffff:
+                raise ValueError('invalid metadata token for TypeDef %d' % td.index)
+            if (not 0 <= td.byval < len(types) or types[td.byval] is None or
+                    any(i != -1 and (not 0 <= i < len(types) or types[i] is None)
+                        for i in (td.parent, td.element))):
+                raise ValueError('invalid type index for TypeDef %d' % td.index)
+            if td.declaring != -1:
+                owner = meta.nested_owners[td.index]
+                if (not 0 <= td.declaring < len(types) or types[td.declaring] is None or
+                        types[td.declaring][1] & (1 << 29) or
+                        td.declaring != meta.typedefs[owner].byval and self.td_of_ty(types[td.declaring]) != owner):
+                    raise ValueError('conflicting declaring type for nested TypeDef %d' % td.index)
+            if td.parent >= 0:
+                parent = self.td_of_ty(types[td.parent])
+                if parent is not None:
+                    parents[td.index] = parent
+        check_acyclic(parents, 'base types')
+
     def _build_method_address_map(self):
         """addr -> (kind, payload): kind 'method' -> GLOBAL method index; 'generic' -> spec index.
         MSVC folds identical bodies and IL2CPP shares one body across generic
@@ -535,7 +543,7 @@ class _RegistrationMixin:
         b = self.bin
         self.addr_to_method: Dict[int, Tuple[str, int]] = {}
         self.addr_candidates: Dict[int, List[Tuple[str, int]]] = defaultdict(list)
-        for img_i, img in enumerate(self.meta.images):
+        for img in self.meta.images:
             mod = self.modules.get(img.name)
             if not mod or not mod.method_pointers:
                 continue
@@ -543,9 +551,12 @@ class _RegistrationMixin:
             for ti in range(img.type_start, min(img.type_start + img.type_count, len(self.meta.typedefs))):
                 t = self.meta.typedefs[ti]
                 for mi in range(t.method_start, t.method_start + t.method_count):
-                    if mi < len(self.meta.methods):
-                        rid_map[self.meta.methods[mi].rid] = mi
-            ptrs = b.read_qword_array(mod.method_pointers, mod.method_pointer_count)
+                    if 0 <= mi < len(self.meta.methods):
+                        rid = self.meta.methods[mi].rid
+                        if rid in rid_map:
+                            raise ValueError('duplicate MethodDef RID %d in %s' % (rid, img.name))
+                        rid_map[rid] = mi
+            ptrs = self.read_module_ptrs(mod)
             for i, p in enumerate(ptrs):
                 if p and b.is_exec_va(p):
                     gmi = rid_map.get(i + 1)
@@ -554,23 +565,26 @@ class _RegistrationMixin:
                         self.addr_candidates[p].append(('method', gmi))
         # adjustor thunks: {u32 token; u32 pad; u64 thunk}
         for mod in self.modules.values():
-            if not mod.adjustor_thunks or not mod.adjustor_thunk_count:
-                continue
-            o = b.va2off(mod.adjustor_thunks)
-            if o is None: continue
-            for i in range(mod.adjustor_thunk_count):
-                to, tp = o + i * 16, o + i * 16
-                token = u32(b.d, to)
-                thunk = u64(b.d, to + 8)
+            for token, thunk in self._registration_rows('adjustor thunks', mod.adjustor_thunks,
+                                                        mod.adjustor_thunk_count, '<I4xQ'):
                 if thunk and b.is_exec_va(thunk):
                     self.addr_to_method.setdefault(thunk, ('thunk', (mod.name, token)))
         # generic method pointers
-        gmp = b.read_qword_array(self.generic_method_pointers, self.generic_method_pointers_count)
-        for i, p in enumerate(gmp):
-            if p and b.is_exec_va(p) and i < len(self.generic_method_table_list):
-                spec_idx = self.generic_method_table_list[i][0]
-                self.addr_to_method.setdefault(p, ('generic', spec_idx))
-                self.addr_candidates[p].append(('generic', spec_idx))
+        gmp = [p for p, in self._registration_rows('generic method pointers', self.generic_method_pointers,
+                                                    self.generic_method_pointers_count, '<Q')]
+        for mi, indices in spec_indices(self).items():
+            if not 0 <= mi < len(self.meta.methods):
+                continue
+            for spec_idx, pointer_idx in indices.items():
+                if not 0 <= pointer_idx < len(gmp):
+                    continue
+                p = gmp[pointer_idx]
+                if p and b.is_exec_va(p):
+                    owner = ('generic', spec_idx)
+                    self.addr_to_method.setdefault(p, owner)
+                    self.addr_candidates[p].append(owner)
+
+        self.method_starts = sorted(self.addr_to_method)
 
     def method_pointer(self, image_name: str, m: MethodDef) -> int:
         mod = self.modules.get(image_name)
@@ -580,22 +594,19 @@ class _RegistrationMixin:
         if 0 <= idx < mod.method_pointer_count:
             ptrs = self.read_module_ptrs(mod)
             if idx < len(ptrs):
-                return ptrs[idx]
+                ptr = ptrs[idx]
+                if ptr and (not self.bin.is_exec_va(ptr) or self.bin.va2off(ptr) is None):
+                    raise ValueError('non-executable method pointer %#x for MethodDef %d' % (ptr, m.index))
+                return ptr
+            raise ValueError('unmapped method pointer table: ' + image_name)
         return 0
 
     def read_module_ptrs(self, mod: CodeGenModule) -> List[int]:
-        key = mod.method_pointers
+        key = mod.method_pointers, mod.method_pointer_count
         cache = self.__dict__.setdefault('_mod_ptr_cache', {})
         if key not in cache:
-            cache[key] = self.bin.read_qword_array(
-                mod.method_pointers, mod.method_pointer_count)
+            cache[key] = self.bin.read_qword_array(*key)
         return cache[key]
-
-    def method_image(self, method_index: int) -> int:
-        m = self.meta.methods[method_index]
-        if m.image >= 0:
-            return m.image
-        return -1
 
     def assign_images(self):
         for img_i, img in enumerate(self.meta.images):
@@ -607,17 +618,13 @@ class _RegistrationMixin:
                         self.meta.methods[mi].image = img_i
 
     def resolve_method_addrs(self):
-        for i, m in enumerate(self.meta.methods):
+        for m in self.meta.methods:
             if m.image < 0: continue
             img = self.meta.images[m.image]
             m.addr = self.method_pointer(img.name, m)
-        starts = sorted({m.addr for m in self.meta.methods if m.addr})
-        self.method_starts = starts
-        import bisect as _b
-        self._ms_bisect = _b
 
     def next_method_start(self, va):
-        i = self._ms_bisect.bisect_right(self.method_starts, va)
+        i = bisect_right(self.method_starts, va)
         return self.method_starts[i] if i < len(self.method_starts) else None
 
     # ==================================================================

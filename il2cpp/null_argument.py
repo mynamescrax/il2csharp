@@ -27,22 +27,37 @@ def _zero(seq,k,reg):
     return False
 
 
-def _null_slot(seq,j,off):
-    for n in range(j-1,max(-1,j-21),-1):
-        i=seq[n]
-        if i.flow_control!=F.NEXT or i.has_segment_prefix or i.has_lock_prefix:return False
-        if any(u.access in _WRITES and RX.full_register(u.register)==R.RSP for u in _INFO.info(i).used_registers()):return False
-        for mem in _INFO.info(i).used_memory():
-            if mem.access not in _WRITES:continue
-            if (mem.base!=R.RSP or mem.index!=R.NONE or i.memory_base!=R.RSP or i.memory_index!=R.NONE or i.op0_kind!=K.MEMORY or
-                    i.mnemonic in (M.BT,M.BTC,M.BTR,M.BTS)):return False
-            o=sdisp(i.memory_displacement);width=MS.size(i.memory_size)
-            if not width:return False
-            if o>=off+8 or o+width<=off:continue
-            if i.mnemonic!=M.MOV or o!=off or width!=8:return False
-            if i.op1_kind==K.IMMEDIATE32TO64:return i.immediate32to64==0
-            return i.op1_kind==K.REGISTER and RX.is_gpr64(i.op1_register) and _zero(seq,n,i.op1_register)
-    return False
+def stack_argument_store(seq, j, off):
+    """Last complete qword store at the call's RSP, with no possible alias."""
+    for n in range(j-1, max(-1, j-21), -1):
+        i = seq[n]
+        if i.flow_control != F.NEXT or i.has_segment_prefix or i.has_lock_prefix:
+            return None
+        info = _INFO.info(i)
+        if any(u.access in _WRITES and RX.full_register(u.register) == R.RSP for u in info.used_registers()):
+            return None
+        for mem in info.used_memory():
+            if mem.access not in _WRITES:
+                continue
+            if (mem.base != R.RSP or mem.index or i.memory_base != R.RSP or i.memory_index or
+                    i.op0_kind != K.MEMORY or i.mnemonic in (M.BT, M.BTC, M.BTR, M.BTS)):
+                return None
+            o, width = sdisp(i.memory_displacement), MS.size(i.memory_size)
+            if not width:
+                return None
+            if o < off+8 and off < o+width:
+                return n if i.mnemonic == M.MOV and o == off and width == 8 else None
+    return None
+
+
+def _null_slot(seq, j, off):
+    n = stack_argument_store(seq, j, off)
+    if n is None:
+        return False
+    i = seq[n]
+    if i.op1_kind == K.IMMEDIATE32TO64:
+        return i.immediate32to64 == 0
+    return i.op1_kind == K.REGISTER and RX.is_gpr64(i.op1_register) and _zero(seq, n, i.op1_register)
 
 
 def _reference(il,t):
@@ -50,6 +65,46 @@ def _reference(il,t):
     if not k or k[-1]:return False
     if k in ((0xe,0),(0x1c,0)):return True
     return k[0]==0x12 and 0<=k[1]<len(il.meta.typedefs) and il.meta.typedefs[k[1]].generic_container==-1 and not il.meta.typedefs[k[1]].is_valuetype
+
+
+def _register_struct(il, ty):
+    if (not ty or il._type_enum(ty) != 0x11 or ty[1] & (1 << 29) or
+            not 0 <= ty[0] < len(il.meta.typedefs)):
+        return False
+    td = il.meta.typedefs[ty[0]]
+    return (td.is_valuetype and not td.is_enum and td.generic_container == -1 and
+            il._sf_field_size(ty, 0) in (1, 2, 4, 8))
+
+
+def default_return(lift, ty):
+    """The whole value is in RAX; writing AL or AX alone cannot zero it."""
+    block = getattr(getattr(lift, 'out', None), 'block', None)
+    return (block and block.insns and block.insns[-1].mnemonic == M.RET and
+            _register_struct(lift.il, ty) and _zero(block.insns, len(block.insns)-1, R.RAX))
+
+
+def constructor_zero(lift, method, slot, ty):
+    """Keep the exact overload for a proved null or all-zero value argument."""
+    block = getattr(getattr(lift, 'out', None), 'block', None)
+    if (not block or method.is_static or method.generic_container != -1 or not method.addr or
+            lift.il.addr_candidates.get(method.addr) != [('method', method.index)] or
+            not 0 <= method.declaring < len(lift.meta.typedefs) or
+            lift.meta.typedefs[method.declaring].generic_container != -1):
+        return None
+    reference = _reference(lift.il, ty)
+    if not reference and not _register_struct(lift.il, ty):
+        return None
+    seq = block.insns
+    n = next((j for j, i in enumerate(seq) if i.ip == lift._cur_ip), None)
+    if n is None or not seq[n].is_call_near or seq[n].near_branch_target != method.addr:
+        return None
+    if slot < 4:
+        if not _zero(seq, n, (R.RCX, R.RDX, R.R8, R.R9)[slot]):
+            return None
+    elif (lift._dynamic_rsp or lift.rsp_delta + (slot+1)*8 > 0 or not _null_slot(seq, n, slot*8)):
+        return None
+    name = lift.il.type_name(ty)
+    return '(%s)null' % name if reference else 'default(%s)' % name
 
 
 def null_sites(lift,caller,blocks,pads):

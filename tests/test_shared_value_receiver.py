@@ -82,3 +82,8 @@ def test_integer_argument_to_closed_enum_keeps_explicit_cast():
     args = ['obj.value']
     lift._hint_arg_types(args, [Expr('obj.value', INT, 'int')], 0, INT)
     assert args == ['(Mode)(obj.value)']
+    lift.il.enum_members = lambda td: {4: 'Ordinal'}
+    lift.il.type_name = lambda ty: 'System.StringComparison'
+    args = ['4']
+    lift._hint_arg_types(args, [Expr('4', INT, 'int')], 0, INT)
+    assert args == ['System.StringComparison.Ordinal']

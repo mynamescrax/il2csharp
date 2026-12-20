@@ -144,8 +144,5 @@ def terminal_statement(lift,plan,mi,call,receiver):
             else:
                 ty,member=arg
                 if text not in (ty+'.'+member,ty.rsplit('.',1)[-1]+'.'+member):return False
-    # _flush_pending_calls checks statement text for a previous materialized
-    # use. Do not let this separate invocation conceal an older pending one.
-    if any(e is not None and e.text and e.text in call for e,_,_ in getattr(lift,'_pending_calls',())):return False
     lift.emit(lift._cur_ip,call+';',None)
     return True

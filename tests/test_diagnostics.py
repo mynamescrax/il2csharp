@@ -115,7 +115,6 @@ def test_cli_failure_exit_policy(tmp_path, monkeypatch, strict, failed, fallback
     monkeypatch.setattr(app, "load_binary", lambda p: image)
     monkeypatch.setattr(app, "Il2Cpp", lambda m, b: il)
     monkeypatch.setattr(app, "Emitter", lambda *a, **kw: em)
-    monkeypatch.setattr(app, "is_arm64_binary", lambda b: False)
     argv = ["il2csharp", str(tmp_path), "-o", str(tmp_path / "out")]
     if strict:
         argv.append("--strict")

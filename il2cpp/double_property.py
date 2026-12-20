@@ -1,4 +1,5 @@
 """Two separate calls to the same reference getter around a field update."""
+from il2cpp.initguard import class_flag
 from il2cpp.array_origin import _graph
 from il2cpp.closed_factory import _frame,_usage_guards,_class_init
 from il2cpp.dictionary_ctor import _rr,_slot,_method
@@ -10,9 +11,8 @@ from il2cpp.plain_property import plain_alias
 from il2cpp.prelude import HAVE_ICED
 from il2cpp.sret_copy import _own_field
 from il2cpp.text import sdisp
-from il2cpp.x64 import KLASS_INITIALIZED
 if HAVE_ICED:
-    from iced_x86 import Mnemonic as M,OpKind as K,Register as R,RegisterExt as RX,MemorySizeExt as MS
+    from iced_x86 import Mnemonic as M, OpKind as K, Register as R, MemorySizeExt as MS
 
 
 def reacquired_after_store(l,m,td,s,eh):
@@ -35,7 +35,7 @@ def reacquired_after_store(l,m,td,s,eh):
     get=l._accessor_prop(first.index);rt=il.types[first.return_type];classslot=_slot(klass,R.RCX,M.MOV);us=il.decode_slot(classslot) if classslot else None
     if (not get or get[0]!='get' or get[2] or safe_ident(get[1])!=get[1] or not get[1].isidentifier() or key(rt)!=(0x12,first.declaring,0) or
             not us or us.get('kind')!=1 or us.get('td')!=first.declaring or list(ready)!=[klass.ip] or ready[klass.ip]!={classslot} or
-            ci.mnemonic!=M.CMP or ci.memory_base!=R.RCX or ci.memory_displacement!=KLASS_INITIALIZED or ci.op1_kind!=K.IMMEDIATE8TO32 or ci.immediate8to32 or
+            not class_flag(il, ci) or ci.op1_kind!=K.IMMEDIATE8TO32 or ci.immediate8to32 or
             hot.mnemonic!=M.JNE or hot.near_branch_target!=z1.ip or not init.is_call_near or not _class_init(il,init.near_branch_target)):return None
     if (not _rr(z1,M.XOR,R.ECX,R.ECX) or not _rr(z2,M.XOR,R.ECX,R.ECX) or not _rr(t1,M.TEST,R.RAX,R.RAX) or not _rr(t2,M.TEST,R.RAX,R.RAX) or
             null1.mnemonic!=M.JE or null2.mnemonic!=M.JE or null1.near_branch_target!=null2.near_branch_target or null1.near_branch_target!=s[ret+1].ip or

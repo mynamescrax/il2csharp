@@ -33,3 +33,18 @@ def test_tail_private_struct_slot_and_array_phi_keep_their_types():
     copied,= [m for m in uses if m[1]!='t1']
     assert dec._var_types[copied[1]]==vec and dec._var_types[copied[2]]==arr
     assert copied[3] not in dec._var_types  # byref hint conflicts; external v3 was never renamed
+
+
+def test_copied_dead_merge_cycle_stays_removable():
+    dec = Decompiler.__new__(Decompiler)
+    dec._var_types = {}
+    dec.L = NS(_var_types={}, _type_hints={})
+    dec.phi_names = {'v1', 'v2'}
+    lines = ['if (jump)', '{', 'goto L_100;', '}', 'else', '{', 'if (skip)', '{',
+             'Other();', '}', 'else', '{', 'L_100:', 'v1 = v2;', 'v2 = v1;', 'Use();',
+             '}', '}', 'End();']
+    copied = dec._hoist_shared_tails(lines)
+    assert copied.count('Use();') == 2
+    cleaned = dec._drop_dead_copies(copied)
+    assert not any(line.startswith('v') for line in cleaned)
+    assert cleaned.count('Use();') == 2

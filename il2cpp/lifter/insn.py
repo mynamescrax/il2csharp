@@ -1,13 +1,14 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.common import csharp_type_name
-from il2cpp.boolmask import enum_mask, mask_step
+from il2cpp.boolmask import enum_mask, enum_storage, mask_seed, mask_step
+from il2cpp.initguard import _is_barrier
 from il2cpp.expr import Expr, acc_get, _ARR_BIAS_RX, _BARE_TOKEN_RX, _BOOL_TY, _INT_TY, _R4_TY, _R8_TY, _USE_BIND_MIN, _recv_fold, _recv_shaped
+from il2cpp.lifter.integer import (_INT_SIZE, _LONG_TY, address_value, bit_test, enum_lane, extend, int_lane, integer_part, read_part, repeat_store, write_part,
+                                   result_flags, return_lane, logical_lane, numeric_lane,
+                                   prior_flag, rotate, sign_high, signed_value, update_with_flags, wide_math, with_carry, write_lane)
 from il2cpp.names import repr_f32, repr_f64
 from il2cpp.runtime.meta import IMM_OPS, meta_lit_repr
-from il2cpp.shared_coroutine import shared_coroutine
-from il2cpp.shared_action import shared_action_tail
-from il2cpp.text import _ATOM_PREC, _BIN_PREC, _bin_txt, _fold_bin, _int_lit, _term_up, disp_add, imm_of, reg_name, sdisp, strip_outer
-from il2cpp.x64 import ARG_REGS, RMW_OPS, STORE_MNEMONICS, VOLATILE, _CMOV_AS_J, _SFPF, _reg_size, flag_cond
+from il2cpp.text import bit_condition, _ATOM_PREC, _BIN_PREC, _bin_txt, _fold_bin, _int_lit, _outer_parens, _term_up, disp_add, imm_of, reg_name, sdisp, strip_outer
+from il2cpp.x64 import ARG_REGS, KLASS_VTABLE, RMW_OPS, STORE_MNEMONICS, _CMOV_AS_J, _SET_AS_J, _reg_size, compare_text, flags_dead
 try:
     _MN_NAME = {getattr(Mnemonic, n): n for n in ('MOV', 'MOVZX', 'MOVSX', 'MOVSXD', 'CMP', 'TEST')}
 except Exception:                       # no iced (portable fakes)
@@ -16,6 +17,9 @@ except Exception:                       # no iced (portable fakes)
 _W134_BASE_RX = re.compile(r'^[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*$')
 
 if HAVE_ICED:
+    from iced_x86 import InstructionInfoFactory, MemorySize, OpAccess, RflagsBits
+    _INFO = InstructionInfoFactory()
+    _WRITES = (OpAccess.WRITE, OpAccess.COND_WRITE, OpAccess.READ_WRITE, OpAccess.READ_COND_WRITE)
     _WIDE_FLOAT_MN = frozenset((Mnemonic.ADDSS, Mnemonic.ADDSD, Mnemonic.SUBSS,
                                 Mnemonic.SUBSD, Mnemonic.MULSS, Mnemonic.MULSD,
                                 Mnemonic.DIVSS, Mnemonic.DIVSD))
@@ -35,7 +39,6 @@ def _unary_txt(op, text, prec):
     """
     t = (text or '?').strip()
     try:
-        from il2cpp.text import _outer_parens
         if _outer_parens(t):
             return op + t
         wrap = (prec is not None and prec < _ATOM_PREC) or t[:1] in '-+~!'
@@ -78,24 +81,194 @@ class _InsnMixin:
             return None
         return v
 
+    def _bit_cast(self, source, width, to_float):
+        if width == 4:
+            method, ty, target = (('Int32BitsToSingle', _R4_TY, 'float') if to_float else
+                                  ('SingleToInt32Bits', _INT_TY, 'int'))
+        else:
+            method, ty, target = (('Int64BitsToDouble', _R8_TY, 'double') if to_float else
+                                  ('DoubleToInt64Bits', _LONG_TY, 'long'))
+        owner = getattr(self, '_current_td', None)
+        if (getattr(owner, 'namespace', None) == 'System' and owner.name == 'BitConverter' and
+                self._current_method.name == method):
+            # Do not recursively call the intrinsic inside its own implementation.
+            if source.text not in self._param_names:
+                raise IncompleteLift('unproved intrinsic bit cast at %#x' % self._cur_ip)
+            text = '((%s*)&%s)[0]' % (target, source.text)
+        else:
+            text = 'System.BitConverter.%s(%s)' % (method, source.text)
+        return Expr(text, ty, 'float' if to_float else 'int')
+
+    def _move_scalar_bits(self, value, width, to_xmm):
+        """MOVD/MOVQ copy raw bits; an XMM destination zeroes all higher bytes."""
+        if not value or value._unk:
+            return value
+        data = getattr(value, '_bytes', None)
+        if data and len(data) >= width:
+            if not to_xmm:
+                return Expr(str(int.from_bytes(data[:width], 'little', signed=True)),
+                            _INT_TY if width == 4 else _LONG_TY, 'int')
+            out = Expr(value.text, value.ty, value.kind)
+            out._bytes = data[:width] + bytes(16-width)
+            return out
+        te = self.il._type_enum(value.ty)
+        if not to_xmm:
+            if value.kind == 'float' and te in (12, 13):
+                bits = 4 if te == 12 else 8
+                raw = (self._piece_value(value, 0, bits, _INT_TY if bits == 4 else _LONG_TY)
+                       if getattr(value, '_parts', None) else None)
+                low = raw or self._bit_cast(value, bits, False)
+                if width <= bits:
+                    return int_lane(low, width)
+                # MOVQ consumes both low dwords, including the zero written by MOVD.
+                high = self._piece_value(value, 4, 4, _INT_TY)
+                if not high:
+                    lane = self._piece_value(value, 4, 4, _R4_TY)
+                    high = self._bit_cast(lane, 4, False) if lane and not lane._unk else None
+                if not high or high._unk:
+                    return self._unknown_register()
+                text = '(long)(uint)(%s)' % low.text
+                if _int_lit(high.text) != 0:
+                    text += ' | ((long)(%s) << 32)' % high.text
+                return self._mk('unchecked(%s)' % text, _LONG_TY, 'int')
+            return value
+        if value.kind == 'int' and not address_value(self, value):
+            raw = numeric_lane(value, width)
+            low = self._bit_cast(raw, width, True)
+            # A later CVTDQ2PS consumes the original signed dword.
+            low._slice = (raw, 0, width)
+            parts = [(0, low, 0, width)]
+        elif getattr(value, '_parts', None) or value._slice:
+            low = value
+            parts = self._scalar_parts(value, 0, width)
+        elif value.kind == 'float' and (te, width) in ((12, 4), (13, 8)):
+            low, parts = value, [(0, value, 0, width)]
+        else:
+            return value
+        out = Expr(low.text, low.ty, low.kind)
+        out._prec = low._prec
+        zero = Expr('0', None, 'bits')
+        zero._bytes = bytes(16-width)
+        out._parts = [*parts, (width, zero, 0, 16-width)]
+        return out
+
+    def _return_text(self):
+        """Only the declared Win64 result lane is live at RET or a forwarded tail."""
+        if getattr(self, '_dynamic_rsp', False):
+            raise IncompleteLift('unrestored stack depth at return')
+        m = getattr(self, '_current_method', None)
+        rt = self.il.types[m.return_type] if m and 0 <= m.return_type < len(self.il.types) else None
+        if rt is not None and self.il._type_enum(rt) == 1:
+            return ''
+        reg = getattr(self, '_return_reg', None)
+        if reg is None:
+            reg = self._return_value_register(rt) if rt else ('RAX' if 'RAX' in self.regs else 'XMM0')
+        rv = self.reg(reg)
+        if rv is None or rv._unk:
+            return 'unknown' if rt is not None else ''
+        if rt and self._is_ref_elem(rt):
+            if rv.kind == 'null' or (rv.kind == 'int' and rv.text in ('0', '0L')):
+                return 'null'
+            narrowed = getattr(self, '_cast_narrow', {}).get(rv)
+            if narrowed and self.il._closed_type_key(narrowed) == self.il._closed_type_key(rt):
+                return '(%s)%s' % (self.il.type_name(rt), rv.text)
+        if rt and rv.kind == 'int' and rv.text in ('0', '0L') and self.il._type_enum(rt) == 17:
+            from il2cpp.null_argument import default_return
+            if default_return(self, rt):
+                return 'default'
+        assembled = self._assembled_value(rv, rt)
+        if assembled:
+            return assembled
+        if rt and not rt[1] & (1 << 29) and self.il._type_enum(rt) in range(2, 12):
+            rv = enum_lane(self, rv)
+        rv = return_lane(rv, rt)
+        if rv.text == '&__ret':
+            return '__ret'
+        if rt is not None and _BARE_TOKEN_RX.fullmatch(rv.text):
+            self._type_hints.setdefault(rv.text, rt)
+        text = self._materialize(rv, 160)
+        return enum_mask(self, rv, rt, text) if rt is not None else text
+
+    def _adjust_stack(self, ins, insns, idx):
+        """Update RSP only from a fixed offset, a saved home or a probed allocation."""
+        op, src = ins.mnemonic, ins.op1_register
+        value = dict.get(self.regs, reg_name(src)) if src else None
+        offset = None
+        if ins.op0_register == IReg.RSP:
+            if op == Mnemonic.MOV and src:
+                if src == IReg.RSP:
+                    return
+                offset = self._rbp_delta if src == IReg.RBP else getattr(value, '_stack_offset', None)
+            elif op == Mnemonic.LEA and ins.memory_base and _reg_size(ins.memory_base) == 8:
+                offset = self._stack_address(ins)
+            elif op in (Mnemonic.ADD, Mnemonic.SUB) and not getattr(self, '_dynamic_rsp', False):
+                n = (imm_of(ins, 1) if ins.op1_kind in IMM_OPS else
+                     _int_lit(value.text) if value and not value._unk and value.kind == 'int' else None)
+                if n is not None:
+                    offset = self.rsp_delta + (n if op == Mnemonic.ADD else -n)
+                elif (op == Mnemonic.SUB and src == IReg.RAX and value and not value._unk and
+                      0 < idx < len(insns) - 1 and self._rbp_delta is not None):
+                    probe, addr = insns[idx - 1], insns[idx + 1]
+                    # The buffer begins just above the outgoing argument area.
+                    # Keep fixed RBP homes; no later RSP home aliases them.
+                    if (probe.is_call_near and probe.next_ip == ins.ip and self._is_stack_probe(probe.near_branch_target)
+                            and addr.ip == ins.next_ip and addr.mnemonic == Mnemonic.LEA and
+                            addr.memory_base == IReg.RSP and not addr.memory_index and
+                            addr.op0_register not in (IReg.RSP, IReg.RBP) and _reg_size(addr.op0_register) == 8 and
+                            addr.memory_displacement == self._rbp_delta - self.rsp_delta >= 32):
+                        self._buffer_lea = addr.ip
+                        self._dynamic_rsp = True
+                        return
+        if offset is None:
+            raise IncompleteLift('unproved stack adjustment at %#x' % ins.ip)
+        self.rsp_delta = offset
+        self._dynamic_rsp = False
+
     def _insn(self, ins, insns, idx, fmt, end):
         mn = ins.mnemonic
         asm = fmt.format(ins) if fmt else None
         ip = ins.ip
         self._cur_ip = ip
         self._cur_mn = mn            # fix 60: stamped onto self.flags
-        # fix 60b: an instruction that writes (or undefines) SF/PF on
-        # the real machine invalidates fix 60's derivation whether or
-        # not a handler below models it. Clearing only the recorded
-        # SETTER -- never the pair -- means a modelled write re-stamps
-        # it one line later, an unmodelled one degrades to the honest
-        # `unknown`, and every ordinary mapped-operator branch reads
-        # exactly what it read before this fix existed.
-        if _SFPF and (ins.rflags_written | ins.rflags_undefined) & _SFPF:
-            self._flags_mn = None
+        # Only the flags actually written by an instruction are replaced.
+        carry = 'unknown'
+        saved_flags = ()
+        if mn in (Mnemonic.ADC, Mnemonic.SBB, Mnemonic.INC, Mnemonic.DEC):
+            carry = prior_flag(self, Mnemonic.JB)
+        if mn in (Mnemonic.SHL, Mnemonic.SHR, Mnemonic.SAR, Mnemonic.ROL, Mnemonic.ROR):
+            if ins.op1_kind in IMM_OPS:
+                width = _reg_size(ins.op0_register) if ins.op0_register else MemorySizeExt.size(ins.memory_size)
+                if not imm_of(ins) & (63 if width == 8 else 31):
+                    if width == 4 and ins.op0_register:
+                        reg = reg_name(ins.op0_register)
+                        self.set_reg(reg, int_lane(self.reg(reg), 4))
+                    return
+            if ins.op1_kind == OpKind.REGISTER or mn in (Mnemonic.ROL, Mnemonic.ROR):
+                saved_flags = tuple(prior_flag(self, j) for j in (Mnemonic.JE, Mnemonic.JS, Mnemonic.JP, Mnemonic.JB))
+            if mn in (Mnemonic.ROL, Mnemonic.ROR) and ins.op0_kind == OpKind.REGISTER:
+                if (idx + 1 < len(insns) and insns[idx + 1].mnemonic == Mnemonic.MOVZX and
+                        self._word_bswap_leaf(insns[idx + 1], insns)):
+                    self._word_swap_ip = insns[idx + 1].ip
+                    return
+                rotate(self, ins, saved_flags)
+                return
+        # A missed writer must never leave a previous comparison live.
+        if ins.rflags_modified or mn == Mnemonic.CALL:
+            self.flags = None
 
         def A(i):  # operand helpers
             return ins.op_kind(i)
+
+        if mn in (Mnemonic.NOP, Mnemonic.INT3, Mnemonic.ENDBR64, Mnemonic.VZEROUPPER):
+            return
+        # A 32-bit effective address truncates the base and index. FS/GS
+        # add a thread-specific base that a flat field access cannot express.
+        if (ins.memory_base or ins.memory_index or ins.has_segment_prefix) and (
+                A(0) == OpKind.MEMORY or A(1) == OpKind.MEMORY):
+            narrow = _reg_size(ins.memory_base or ins.memory_index) == 4
+            if (mn != Mnemonic.LEA and ins.segment_prefix in (IReg.FS, IReg.GS) or
+                    narrow and (mn != Mnemonic.LEA or _reg_size(ins.op0_register) == 8)):
+                raise IncompleteLift('unsupported address mode at %#x' % ip)
 
         # --- branches ---------------------------------------------------
         if ins.flow_control in (FlowControl.CONDITIONAL_BRANCH,) and A(0) == OpKind.NEAR_BRANCH64:
@@ -104,355 +277,194 @@ class _InsnMixin:
             lhs, rhs = (self.flags or (Expr('?', None, '?'), Expr('?', None, '?')))
             self._note_use(lhs)
             self._note_use(rhs)
-            if op is None:
-                # the rare flag-specific jumps (JS/JNS/JO/JNO/JP/JNP --
-                # CMP_OPS has never mapped them) can't splice a bare '?'
-                # in as if it were a comparison operator: it collides with
-                # C#'s own ternary token once `lhs`/`rhs` is itself
-                # ternary-shaped (a CMOV-derived value, batch 27) --
-                # `if (X ? 0) goto` isn't even a complete ternary, let
-                # alone a valid condition. `unknown` is honest and always
-                # parses. fix 60 recovers the derivable ones first.
-                _c = flag_cond(getattr(self, '_flags_mn', None), mn,
-                               strip_outer(lhs.text) if lhs else '?',
-                               strip_outer(rhs.text) if rhs else '?')
-                self.emit(ip, 'if (%s) goto L_%x;' % (_c or 'unknown', t), asm)
-            else:
-                lt = strip_outer(lhs.text) if lhs else '?'
-                rt = strip_outer(rhs.text) if rhs else '?'
-                if rt == 'null':
-                    self.emit(ip, 'if (%s %s null) goto L_%x;' % (lt, op, t), asm)
-                else:
-                    self.emit(ip, 'if (%s %s %s) goto L_%x;' % (lt, op, rt, t), asm)
+            lt = strip_outer(lhs.text) if lhs else '?'
+            rt = strip_outer(rhs.text) if rhs else '?'
+            self.emit(ip, 'if (%s) goto L_%x;' % (compare_text(self, mn, op, lt, rt), t), asm)
             self.flags = None
             return
         if mn == Mnemonic.JMP and A(0) == OpKind.NEAR_BRANCH64:
-            t = ins.near_branch_target
-            fs, fe = self.il.function_extent(t)
-            if t < self.cur_va or t >= end:
-                # jump outside this method: tail call
-                # A direct jump to the proved scalar sqrt wrapper is
-                # its return path, not a GPR-argument helper call.
-                if t == getattr(self, 'rt_sqrt', None):
-                    value = self.reg('XMM0')
-                    self._hint_tok(value, _R8_TY)
-                    text = value.text if value is not None and not value._unk else '?'
-                    self.emit(ip, 'return Math.Sqrt(%s); /* tail */' % text, asm)
-                    for r in VOLATILE:
-                        self.regs.pop(r, None)
-                    return
-                cands = self.il.addr_candidates.get(t)
-                recv0 = self.regs.get('RCX')
-                info = None
-                if cands and len(cands) == 1:
-                    info = cands[0]
-                elif cands:
-                    info = self._shared_parameterless_ctor_target(cands, recv0)
-                    if info is None:
-                        # same receiver-chain disambiguation as _call for
-                        # non-constructor shared methods
-                        recv_td = self._td_of(recv0.ty) if recv0 is not None else None
-                        if recv_td is None and recv0 is not None:
-                            recv_td = self._array_receiver_td(recv0.ty)
-                        chain = self._legacy_shared_receiver_chain(recv_td)
-                        hits = [c for c in cands if c[0] == 'method'
-                                and self.meta.methods[c[1]].declaring in chain]
-                        if len(hits) == 1:
-                            info = hits[0]
-                        if info is None:
-                            info = self._shared_same_render_target(cands)
-                if info is None and not cands:
-                    info = self.il.addr_to_method.get(t)
-                if info or self.bin.is_exec_va(t):
-                    args = []
-                    arg_exprs = []
-                    for r in ARG_REGS:
-                        e = self.regs.get(r)
-                        args.append(e.text if e else '_')
-                        arg_exprs.append(e)
-                    while args and args[-1] == '_':
-                        args.pop()
-                        arg_exprs.pop()
-                    args = [a if a and a.strip() else '_' for a in args]
-                    # fix 94: a shared tail's hidden instantiation
-                    # argument is compiler plumbing (same proof as
-                    # `_call`), and trailing stale unknowns are not
-                    # arguments (fix 58). Both lists stay parallel.
-                    tail_gen = None
-                    tail_nm = None
-                    tail_ret = None
-                    if info is None and cands and len(cands) > 1:
-                        tail_ret = self._shared_tail_return_target(cands)
-                        tail_gen = self._tail_hidden_generic(cands, args, arg_exprs)
-                        if tail_gen is not None:
-                            tail_nm = tail_gen[0]
-                            _tgi = tail_gen[2]
-                            if _tgi < len(args):
-                                args = args[:_tgi] + args[_tgi + 1:]
-                            if _tgi < len(arg_exprs):
-                                arg_exprs = arg_exprs[:_tgi] + arg_exprs[_tgi + 1:]
-                        self._tail_trim_stale(args, arg_exprs)
-                        if info is None and tail_ret is not None and tail_ret[0] == 'method' \
-                                and (tail_gen is None or tail_gen[1] is None):
-                            info = tail_ret
-                    if info is not None and info[0] == 'method':
-                        m2 = self.meta.methods[info[1]]
-                        args = self._tail_method_args(info[1], args, arg_exprs, direct_target=t)
-                        init_kind = self._constructor_initializer_kind(
-                            m2, arg_exprs[0] if arg_exprs else None)
-                        if init_kind is not None:
-                            self.emit(ip, '%s..ctor(%s); return;' %
-                                      (init_kind, ', '.join(args[1:])), asm)
-                            return
-                        if not m2.is_static and args and args[0] != '?' \
-                                and (args[0] == 'this' or '.' in args[0]
-                                     or _BARE_TOKEN_RX.match(args[0])
-                                     or (_recv_shaped(args[0])
-                                         and not m2.name.startswith('.'))):
-                            # m2.name is '.ctor'/'.cctor' from metadata; the
-                            # join adds the dot (base..ctor is the excepted
-                            # literal pair above); the _recv_shaped arm is
-                            # fix 40c, the main-path fix-40 rule
-                            nm2 = m2.name[1:] if m2.name.startswith('.') else m2.name
-                            call = '%s.%s(%s)' % (_recv_fold(args[0]), nm2, ', '.join(args[1:]))
-                        else:
-                            call = '%s(%s)' % (self._info_name(info), ', '.join(args))
-                        _sg137 = self._tail_accessor(info[1], args)  # fix 137
-                        if _sg137 is not None:
-                            call = _sg137
-                        rti = m2.return_type
-                        void = 0 <= rti < len(self.il.types) and \
-                            ((self.il.types[rti][1] >> 16) & 0xFF) == 0x01
-                        self._emit_tail(ip, call, asm, void=void)
-                        for r in VOLATILE:
-                            self.regs.pop(r, None)
-                        return
-                    if tail_gen is not None and tail_gen[1] is not None:
-                        # fix 94: resolved through the hidden
-                        # instantiation argument -- render the true
-                        # generic callee, never the shared marker.
-                        _tg_call, _tg_m = self._tail_generic_call(
-                            tail_gen[0], tail_gen[1], args, arg_exprs)
-                        _tg_rti = _tg_m.return_type
-                        _tg_void = 0 <= _tg_rti < len(self.il.types) and \
-                            ((self.il.types[_tg_rti][1] >> 16) & 0xFF) == 0x01
-                        self._emit_tail(ip, _tg_call, asm, void=_tg_void)
-                        for r in VOLATILE:
-                            self.regs.pop(r, None)
-                        return
-                    if tail_ret is not None and tail_ret[0] == 'generic':
-                        _sv_xmm = list(getattr(self, '_xmm_pending', []) or [])
-                        _sv_cca = getattr(self, '_call_class_args', None)
-                        _sv_slot = dict(getattr(self, 'slot_types', {}) or {})
-                        _sv_hints = dict(getattr(self, '_type_hints', {}) or {})
-                        try:
-                            _tr_call, _tr_m = self._tail_generic_call(tail_ret[1], tail_ret[2], args, arg_exprs)
-                        except Exception:
-                            self._xmm_pending = _sv_xmm
-                            self._call_class_args = _sv_cca
-                            self.slot_types = _sv_slot
-                            self._type_hints = _sv_hints
-                            tail_ret = None
-                        else:
-                            _tr_rti = _tr_m.return_type
-                            _tr_void = 0 <= _tr_rti < len(self.il.types) and ((self.il.types[_tr_rti][1] >> 16) & 0xFF) == 0x01
-                            self._emit_tail(ip, _tr_call, asm, void=_tr_void)
-                            for r in VOLATILE:
-                                self.regs.pop(r, None)
-                            return
-                    nm = self._call_name(t)
-                    raise_exc = self._named_raise_throw(t, nm)
-                    if raise_exc is not None:
-                        self.emit(ip, 'throw new %s();' % raise_exc, asm)
-                        for r in VOLATILE:
-                            self.regs.pop(r, None)
-                        return
-                    if t in self.rt_wbarrier and args:
-                        # a write barrier can be the very last thing a void
-                        # method does (`return
-                        # il2cpp_codegen_write_barrier(&f, v);`, compiled as
-                        # a tail jmp) -- same conversion `_call` does for the
-                        # ordinary (non-tail) case, via the shared helper.
-                        dst, src2 = self._wb_operands(args, arg_exprs)
-                        self._wb_finish(ip, dst, src2, asm, tail=True)
-                        for r in VOLATILE:
-                            self.regs.pop(r, None)
-                        return
-                    if nm == 'il2cpp_array_new' and args and args[0].startswith('typeof('):
-                        m0 = re.search(r'typeof\(([^[]+)(\[(,*)\])\)', args[0])
-                        if m0:
-                            rank = 1 + len(m0.group(3))
-                            dims = [a for a in args[1:1 + rank] if a and a != '_']
-                            self._emit_tail(ip, 'new %s[%s]' % (
-                                m0.group(1), ']['.join(dims) if dims else '0'), asm)
-                            for r in VOLATILE:
-                                self.regs.pop(r, None)
-                            return
-                    _eff_nm = tail_nm or nm
-                    if tail_nm is None and '/*shared body,' in _eff_nm:
-                        # one shared body, one argument list: an
-                        # unresolved tail is bounded exactly like
-                        # `_call`'s by the 21j arity proof, so a
-                        # trailing plumbing zero stops being an
-                        # invented `(this, 0)` (see _shared_tail_keep).
-                        _keep = self._shared_tail_keep(t, args)
-                        if _keep is not None and 0 < _keep < len(args):
-                            args = args[:_keep]
-                            arg_exprs = arg_exprs[:_keep]
-                    if _eff_nm in self.RT_ARITY and len(args) > self.RT_ARITY[_eff_nm]:
-                        args = args[:self.RT_ARITY[_eff_nm]]
-                    elif tail_nm is None and re.fullmatch(r'sub_[0-9a-f]+', nm) and len(args) > 4:
-                        args = args[:4]
-                    alias = ((shared_coroutine(self, t, args, arg_exprs) or shared_action_tail(self, ins, insns, args, arg_exprs)) if
-                             tail_nm is None and '/*shared body,' in _eff_nm else None)
-                    self._emit_tail(ip, alias or '%s(%s)' % (_eff_nm, ', '.join(args)), asm)
-                    for r in VOLATILE:
-                        self.regs.pop(r, None)
-                    return
-            self.emit(ip, 'goto L_%x;' % t, asm)
+            target = ins.near_branch_target
+            if self.cur_va <= target < end:
+                self.emit(ip, 'goto L_%x;' % target, asm)
+            else:
+                self._direct_tail(ins, insns, asm)
+                self._clobber_call()
             return
-        if ins.flow_control == FlowControl.RETURN:
-            rax = self.reg('RAX')
-            xmm0 = self.reg('XMM0')
-            selected = getattr(self, '_return_reg', None)
-            if selected == 'XMM0':
-                rv = xmm0 if xmm0 is not None else rax
-            elif selected == 'RAX':
-                rv = rax if rax is not None else xmm0
-            else:
-                # Standalone instruction tests may not carry MethodDef
-                # context; retain the old conservative fallback for them.
-                rv = xmm0 if (xmm0 is not None and rax is None) else rax
-            if rv is not None and rv.kind not in ('int',) or (rv is not None and rax is not None):
-                self.emit(ip, 'return %s;' % strip_outer(self._materialize(rv, 160)), asm)
-            else:
-                self.emit(ip, 'return;', asm) if rv is None else self.emit(ip, 'return %s;' % strip_outer(rv.text), asm)
+        if mn == Mnemonic.JMP and A(0) in (OpKind.REGISTER, OpKind.MEMORY):
+            if ins.memory_index != IReg.NONE:
+                raise IncompleteLift('unresolved indexed dispatch at %#x' % ip)
+            self._call(ins, asm)
+        if ins.flow_control == FlowControl.RETURN or mn == Mnemonic.JMP:
+            text = self._return_text()
+            self.emit(ip, 'return %s;' % strip_outer(text) if text else 'return;', asm)
             return
         if mn == Mnemonic.CALL:
             if ins.op0_kind == OpKind.NEAR_BRANCH64 \
                     and self._is_stack_probe(ins.near_branch_target):
-                # MSVC __chkstk preserves every register except RAX,
-                # which it returns UNCHANGED -- the generic CALL path's
-                # volatile pop kills the receiver in RCX before the
-                # `mov rdi,rcx` save after a big-frame prologue, and
-                # renders the probe as a managed call with an argument
-                # spray. Frame setup is not source code: no statement.
+                # __chkstk touches pages but preserves the argument registers.
                 if self.asm_comments and asm:
                     self.emit(ip, '', asm)
                 return
             self._call(ins, asm)
             return
-        if mn in (Mnemonic.NOP, Mnemonic.INT3, Mnemonic.ENDBR64):
-            return
         if mn in (Mnemonic.NEG, Mnemonic.SBB, Mnemonic.AND, Mnemonic.CMOVE) and mask_step(self, insns, idx):
             return
-        if mn == Mnemonic.PUSH:
-            self.rsp_delta -= 8
+        if mn in (Mnemonic.ADC, Mnemonic.SBB) and A(0) == OpKind.REGISTER:
+            with_carry(self, ins, asm, carry)
             return
-        if mn == Mnemonic.POP:
-            self.rsp_delta += 8
+        if getattr(self, '_dynamic_rsp', False):
+            if ip == self._buffer_lea:
+                self._buffer_lea = None
+                name = self.new_var()
+                self.emit(ip, 'byte* %s = stackalloc byte[checked((int)(%s))];' % (name, self.reg('RAX').text), asm)
+                self.set_reg(reg_name(ins.op0_register), Expr(name, self._byte_ptr_ty(), 'ptr'))
+                return
+            if (ins.memory_base in (IReg.RSP, IReg.ESP) or mn in (Mnemonic.PUSH, Mnemonic.POP)
+                    or ins.op1_register == IReg.RSP or ins.op0_register == IReg.RBP and
+                    _INFO.info(ins).op0_access in _WRITES):
+                raise IncompleteLift('inconsistent stack depth at %#x' % ip)
+        if (ins.op0_register in (IReg.RSP, IReg.ESP, IReg.SP, IReg.SPL)
+                and _INFO.info(ins).op0_access in _WRITES):
+            self._adjust_stack(ins, insns, idx)
+            return
+        if mn == Mnemonic.XCHG and ins.op1_register in (IReg.RSP, IReg.ESP, IReg.SP, IReg.SPL):
+            raise IncompleteLift('unproved stack exchange at %#x' % ip)
+        if mn == Mnemonic.PUSH:
+            width = -ins.stack_pointer_increment
+            if A(0) == OpKind.REGISTER:
+                value = self.reg(reg_name(ins.op0_register))
+            elif A(0) in IMM_OPS:
+                value = Expr(str(imm_of(ins, 0)), _LONG_TY if width == 8 else _INT_TY, 'int')
+            else:
+                value = self._read_mem(ins, asm)
+            self.rsp_delta -= width
+            self._stack_store(self.rsp_delta, width, value if value and not value._unk else None)
+            return
+        if mn in (Mnemonic.POP, Mnemonic.LEAVE):
+            if mn == Mnemonic.LEAVE:
+                if self._rbp_delta is None or ins.len != 1:
+                    raise IncompleteLift('unproved frame restore at %#x' % ip)
+                self.rsp_delta, self._dynamic_rsp = self._rbp_delta, False
+                dest, width = IReg.RBP, 8
+            else:
+                if A(0) != OpKind.REGISTER:
+                    raise IncompleteLift('unsupported pop destination at %#x' % ip)
+                dest, width = ins.op0_register, ins.stack_pointer_increment
+            value = dict.get(self.regs, f'!mem:{self.rsp_delta}:{width}')
+            piece = getattr(value, '_slice', None)
+            if piece and piece[1:] == (0, width):
+                value = piece[0]
+            self._stack_store(self.rsp_delta, width, None)
+            self.rsp_delta += width
+            if dest == IReg.RBP:
+                self._rbp_frame, self._rbp_delta = False, None
+            write_lane(self, dest, value)
             return
 
         # --- memory destinations ------------------------------------------
         # Must precede the register-move handlers: those key off op0_register,
         # which is NONE for a memory destination, so they would swallow the
         # store and write a bogus register instead.
+        if mn == Mnemonic.STD:
+            raise IncompleteLift('backward string direction at %#x' % ip)
+        if mn in (Mnemonic.STOSB, Mnemonic.STOSW, Mnemonic.STOSD, Mnemonic.STOSQ):
+            repeat_store(self, ins, asm)
+            return
+        if mn == Mnemonic.MOVSD and A(0) not in (OpKind.REGISTER, OpKind.MEMORY):
+            raise IncompleteLift('unsupported string copy at %#x' % ip)
         if A(0) == OpKind.MEMORY:
+            if ins.has_lock_prefix and _is_barrier(ins):
+                self.emit(ip, 'System.Threading.Thread.MemoryBarrier();', asm)
+                return
+            rmw = RMW_OPS.get(mn)
+            flags = None
+            if rmw and mn != Mnemonic.NOT:
+                # INC/DEC preserve CF. An ADC/SBB consumes it even when no
+                # later instruction uses the new flags. Read it before writing.
+                uses_cf = mn in (Mnemonic.ADC, Mnemonic.SBB)
+                if uses_cf or not flags_dead(insns, ins.rflags_modified | RflagsBits.CF, start=idx+1, lift=self):
+                    if uses_cf or mn in (Mnemonic.INC, Mnemonic.DEC):
+                        if carry == 'unknown':
+                            if uses_cf and not self.dry:
+                                raise IncompleteLift('unknown carry in memory update at %#x' % ip)
+                        else:
+                            carry = self._materialize(Expr(carry, _BOOL_TY, 'int'), 0)
+                        flags = (carry,)
+                    else:
+                        flags = saved_flags
+            if mn == Mnemonic.MOV or rmw:
+                part = integer_part(self, ins)
+                if part:
+                    write_part(self, ins, asm, part, flags=flags)
+                    return
             if mn in STORE_MNEMONICS:
                 self._write_mem(ins, asm)
                 return
-            rmw = RMW_OPS.get(mn)
-            if rmw is not None:
-                self._rmw_mem(ins, asm, rmw)
+            if rmw:
+                self._rmw_mem(ins, asm, rmw, flags)
                 return
 
         # --- gpr moves ----------------------------------------------------
         if mn in (Mnemonic.MOV, Mnemonic.MOVZX, Mnemonic.MOVSX, Mnemonic.MOVSXD):
-            if mn == Mnemonic.MOVZX and self._word_bswap_leaf(ins, insns):
+            if mn == Mnemonic.MOVZX and getattr(self, '_word_swap_ip', None) == ip:
+                self._word_swap_ip = None
                 return
             dst = reg_name(ins.op0_register)
             if A(0) == OpKind.REGISTER and A(1) in (OpKind.REGISTER,):
                 src = reg_name(ins.op1_register)
-                if mn == Mnemonic.MOV and src == 'RSP' and dst != 'RBP' \
-                        and _reg_size(ins.op0_register) == 8 \
-                        and _reg_size(ins.op1_register) == 8:
-                    # `mov r11,rsp` parks the frame base in a GPR so later
-                    # [copy+N] traffic names one home across `sub rsp`
-                    # shifts (NetBitBuffer mi 117615: mem[8]/mem_8/obj2
-                    # twins). Track the copy's stack offset instead of
-                    # dropping it to None; arithmetic/index uses decline
-                    # back to the unknown-base shapes below. Text stays
-                    # '?' so any unforeseen consumer renders what a None
-                    # register renders today.
-                    e = Expr('?', None, 'ptr')
-                    e._stack_offset = self.rsp_delta
-                    self.set_reg(dst, e)
+                if (mn == Mnemonic.MOV and _reg_size(ins.op0_register) == 8 and
+                        (src == 'RSP' or src == 'RBP' and getattr(self, '_rbp_delta', None) is not None)):
+                    address = self.rsp_delta if src == 'RSP' else self._rbp_delta
+                    if dst == 'RBP':
+                        self.set_reg(dst, None)
+                        self._rbp_frame, self._rbp_delta = True, address
+                    else:
+                        e = Expr('?', None, 'ptr')
+                        e._stack_offset = address
+                        self.set_reg(dst, e)
                     return
                 self._copying = True
                 try:
                     e = self.reg(src)
                 finally:
                     self._copying = False
-                if dst == 'RBP' and e is not None \
-                        and getattr(e, '_stack_offset', None) is not None:
-                    # a frame-copy artifact landing in RBP: today the
-                    # source was untracked, so RBP stayed unreadable and
-                    # _rbp_is_frame() held. Keep None, not a '?'-text
-                    # copy that would flip the frame predicate.
-                    e = None
-                if dst == 'RBP' and src == 'RSP':
-                    # `mov rbp,rsp`: the value stays unreadable (RSP is
-                    # never tracked) so the None arm of _rbp_is_frame()
-                    # keeps holding -- but record the FACT, because the
-                    # pass-2 merge replaces that None with Expr('?') and
-                    # every [rbp+N] in a merged block would then fabricate
-                    # pointer arithmetic on the never-written seed.
-                    self._rbp_frame = True
+                if (mn == Mnemonic.MOV and ins.op0_register == IReg.RBP and
+                        e is not None and e._stack_offset is not None):
+                    self.set_reg(dst, None)
+                    self._rbp_frame, self._rbp_delta = True, e._stack_offset
+                    return
+                field = None
+                if e and e.kind in ('obj', 'local') and _reg_size(ins.op1_register) < 8:
+                    high = ins.op1_register in (IReg.AH, IReg.BH, IReg.CH, IReg.DH)
+                    field = self._register_field(e, _reg_size(ins.op1_register), int(high))
+                    e = field or e
                 if mn != Mnemonic.MOV:
                     # a sign/zero extension moves an integer (chars and
                     # bools included -- both are int-promoted anyway)
                     self._hint_tok(e, _INT_TY)
-                if mn == Mnemonic.MOVZX:
-                    if (ins.op0_register & 0x0F) == (ins.op1_register & 0x0F)\
-                            and e is not None and e.text and e.text != '?':
-                        # movzx r32, r8 of the same architectural register
-                        # is a width no-op for bool/int values: skip the
-                        # self-copy `num4 = (num4 & 0xFF);` entirely.
-                        return
-                    # fix 61c: the mask has to match the SOURCE width.
-                    # `movzx eax,cx` is a 16-bit zero-extension and was
-                    # rendering an 8-bit mask (disasm-proven at
-                    # <GenerateNight>g__ContainsAny|4_0 0x1806c65a0,
-                    # where every movzx in the method is 16-bit).
-                    _w = _reg_size(ins.op1_register)
-                    _msk = '0xFFFF' if _w == 2 else '0xFF'
-                    e = self._mk('(%s & %s/*z*/)' % (e.text, _msk),
-                                 e.ty, e.kind) if e else None
-                    if e is not None:
-                        # fix 61a: without this the Expr keeps _prec
-                        # None, every composition reads it as an atom,
-                        # and _bin_txt STRIPS the parens it was handed --
-                        # `(x & 0xFF) + i*8` collapses to
-                        # `x & 0xFF + i*8`, which C# groups as
-                        # `x & (0xFF + i*8)`: different expression, still
-                        # parses, invisible to the parse gate. It is also
-                        # why _bool_sugar could not strip these -- its
-                        # regex needs the parenthesised group.
-                        e._prec = _BIN_PREC['&']
-                self.set_reg(dst, e)
+                    e = extend(self, ins, e, field=field is not None)
+                elif _reg_size(ins.op0_register) == 4 and e and e.ty and self.il._type_enum(e.ty) in (10, 11):
+                    e = int_lane(e, 4)
+                elif _reg_size(ins.op0_register) in (1, 2):
+                    e = int_lane(e, _reg_size(ins.op1_register), 0 if field else ins.op1_register)
+                write_lane(self, ins.op0_register, e)
                 return
             if A(1) in IMM_OPS:
-                try:
-                    v = ins.immediate(1)
-                except Exception:
-                    v = 0
-                if v > 0x7FFFFFFFFFFFFFFF:
-                    v -= 1 << 64
-                self.set_reg(dst, Expr(str(v), None, 'int'))
+                v = imm_of(ins, 1)
+                if _reg_size(ins.op0_register) == 4 and v >= 1 << 31:
+                    v -= 1 << 32
+                width = _reg_size(ins.op0_register)
+                ty = _LONG_TY if width == 8 else _INT_TY if width == 4 else None
+                write_lane(self, ins.op0_register, Expr(str(v), ty, 'int'))
                 return
             if A(1) == OpKind.MEMORY:
                 e = self._read_mem(ins, asm)
-                self.set_reg(dst, e)
+                if (e and e.ty and not e._unk and not e._slice and
+                        ('.' in e.text or '[' in e.text) and self._sample_managed_load(ins, e, insns, idx)):
+                    e = Expr(self._materialize(e, limit=0), e.ty, e.kind)
+                if mn != Mnemonic.MOV:
+                    e = extend(self, ins, e)
+                write_lane(self, ins.op0_register, e)
                 return
             return
         if mn in (Mnemonic.MOVSS, Mnemonic.MOVSD, Mnemonic.MOVUPS, Mnemonic.MOVAPS, Mnemonic.MOVUPD, Mnemonic.MOVAPD):
@@ -471,50 +483,33 @@ class _InsnMixin:
                     src_e = self.reg(reg_name(ins.op1_register))
                 finally:
                     self._copying = False
-                if mn == Mnemonic.MOVSS:
-                    # Scalar single merge: low lane from src, lanes 1..3
-                    # preserved from dst. Hardware truth; the old full copy
-                    # dropped the dst high lanes. Decline (any lane
-                    # unproven) keeps today's full copy -- a copy is closer
-                    # to truth than unknown, so never pop here.
-                    _dst_e = self.reg(dst)
-                    _parts = []
-                    _ok = src_e is not None and _dst_e is not None
-                    if _ok:
-                        _v0 = self._lane_value(src_e, 0, _R4_TY)
-                        _ok = _v0 is not None
-                        if _ok:
-                            _parts.append((0, _v0, 0, 4))
-                            for _lo, _off in ((4, 4), (8, 8), (12, 12)):
-                                _v = self._lane_value(_dst_e, _off, _R4_TY)
-                                if _v is None:
-                                    _ok = False
-                                    break
-                                _parts.append((_lo, _v, 0, 4))
-                    if _ok:
-                        _me = Expr('?', None, 'bits')
-                        _me._parts = _parts
-                        self.set_reg(dst, _me)
+                if mn in (Mnemonic.MOVSS, Mnemonic.MOVSD) and ins.op0_register != ins.op1_register:
+                    old = dict.get(self.regs, dst)
+                    if any(v and (getattr(v, '_parts', None) or getattr(v, '_bytes', None) or v._slice)
+                           for v in (src_e, old)):
+                        width, ty = (4, _R4_TY) if mn == Mnemonic.MOVSS else (8, _R8_TY)
+                        parts = []
+                        # Register MOVSS/MOVSD preserve the destination's upper
+                        # lanes. A missing lane cannot be taken from the source.
+                        for off in range(0, 16, width):
+                            origin = old if off else src_e
+                            if origin and not origin._unk:
+                                lane = self._piece_value(origin, off, width, ty)
+                                if lane and lane.text not in ('?', '_', ''):
+                                    parts.append((off, lane, 0, width))
+                        if parts and parts[0][0] == 0:
+                            low = parts[0][1]
+                            merged = Expr(low.text, ty, 'float')
+                            merged._prec = low._prec
+                        else:
+                            merged = Expr('?', None, 'bits')
+                        merged._parts = parts
+                        self.set_reg(dst, merged)
                         return
                 self.set_reg(dst, src_e)
                 return
             return
         if mn in (Mnemonic.MOVQ, Mnemonic.MOVD, Mnemonic.MOVDQA, Mnemonic.MOVDQU):
-            # GPR<->XMM/XMM<->XMM data moves (struct-field extraction out of
-            # a value loaded via an earlier movups/movsd, a boxed-pointer
-            # round-trip through an XMM temp, etc). Previously unhandled
-            # entirely for a register destination (STORE_MNEMONICS only
-            # covers the memory-destination case) -- the destination
-            # register's PRIOR binding survived untouched, so a register
-            # reused across a class-init guard and then legitimately
-            # overwritten by a movq kept rendering the guard's stale
-            # `typeof(X)` class-token value at every later read. An opaque
-            # same-text copy (matching the MOVSS/MOVD reg-copy convention a
-            # few lines up) does not model the bit reinterpretation, but it
-            # is a real, current value instead of an arbitrarily-old one --
-            # confirmed live on VolumeManager.CheckStack (VA 0x182878F40)
-            # and structurally, ~10 sites in one method, on
-            # SendMouseEvents's OnMouseUpdate (VA 0x182C7E2B0).
             dst = reg_name(ins.op0_register)
             if A(1) == OpKind.REGISTER:
                 self._copying = True
@@ -522,11 +517,13 @@ class _InsnMixin:
                     src_e = self.reg(reg_name(ins.op1_register))
                 finally:
                     self._copying = False
-                self.set_reg(dst, src_e)
-                return
-            if A(1) == OpKind.MEMORY:
-                self.set_reg(dst, self._read_mem(ins, asm))
-                return
+            elif A(1) == OpKind.MEMORY:
+                src_e = self._read_mem(ins, asm)
+            else:
+                raise IncompleteLift('unsupported packed move at %#x' % ip)
+            if mn in (Mnemonic.MOVD, Mnemonic.MOVQ):
+                src_e = self._move_scalar_bits(src_e, 4 if mn == Mnemonic.MOVD else 8, dst.startswith('XMM'))
+            self.set_reg(dst, src_e)
             return
         if mn == Mnemonic.PSRLDQ:
             # Packed byte-granularity shift of a 128-bit XMM register --
@@ -544,7 +541,14 @@ class _InsnMixin:
             return
         if mn == Mnemonic.LEA:
             dst = reg_name(ins.op0_register)
+            width = _reg_size(ins.op0_register)
             if A(1) == OpKind.MEMORY:
+                if (ins.memory_base == IReg.NONE and ins.memory_index == IReg.NONE
+                        or ins.memory_base == IReg.EIP or ins.memory_base == IReg.RIP and width < 8):
+                    n = ins.ip_rel_memory_address if ins.is_ip_rel_memory_operand else ins.memory_displacement
+                    ty = _LONG_TY if width == 8 else _INT_TY
+                    write_lane(self, ins.op0_register, Expr(str(signed_value(n, width)), ty, 'int'))
+                    return
                 if ins.memory_base == IReg.RIP:
                     slot = ins.ip_rel_memory_address
                     usg = self.il.decode_slot(slot)
@@ -553,57 +557,56 @@ class _InsnMixin:
                                  usg.get('type'), 'usage')
                         if usg.get('td') is not None:
                             e._td = usg['td']
-                            if usg.get('kind') == 1:
-                                e._typeinfo_slot = slot
+                        e._usage_slot = slot
                         self.set_reg(dst, e)
                         return
                     s = self._rip_str(slot)
                     if s is not None:
-                        self.set_reg(dst, Expr('&' + s, None, 'ptr'))
+                        literal = Expr('&' + s, None, 'ptr')
+                        literal._usage_slot = slot
+                        self.set_reg(dst, literal)
                         return
                     self.set_reg(dst, Expr('&data_%x' % slot, None, 'ptr'))
                     return
-                if ins.memory_base == IReg.RSP or (ins.memory_base == IReg.RBP
-                        and self._rbp_is_frame()):
-                    address = self._stack_address(ins)
-                    name = self.stack_map.get(address) if address is not None else None
-                    if name is None:
-                        name = self.slot_var(ins.memory_displacement)
+                address = self._stack_address(ins) if width == 8 and ins.memory_base else None
+                if address is not None:
+                    name = self.slot_var(address - self.rsp_delta)
                     value = Expr('&' + name, None, 'ptr')
                     value._stack_offset = address
                     self.set_reg(dst, value)
+                    if dst == 'RBP':
+                        self._rbp_frame, self._rbp_delta = True, address
                     return
-                _lb = self.reg(reg_name(ins.memory_base)) \
-                    if ins.memory_base not in (IReg.NONE, IReg.RIP) else None
-                if _lb is not None and getattr(_lb, '_stack_offset', None) is not None \
-                        and ins.memory_index == IReg.NONE and dst != 'RBP':
-                    # address of an RSP-copy home: the &slot shape of
-                    # the RSP path above, keyed by absolute address. RBP
-                    # stays legacy: the frame path owns its disp keys.
-                    _caddr = _lb._stack_offset + sdisp(ins.memory_displacement)
-                    _cname = self.stack_map.get(_caddr)
-                    if _cname is None:
-                        _cname = self.slot_var(_caddr - self.rsp_delta)
-                    _cval = Expr('&' + _cname, None, 'ptr')
-                    _cval._stack_offset = _caddr
-                    self.set_reg(dst, _cval)
+                base = self.reg(reg_name(ins.memory_base)) if ins.memory_base else None
+                if width < 8 and (address_value(self, base) or ins.memory_index and
+                                  address_value(self, dict.get(self.regs, reg_name(ins.memory_index)))):
+                    self.set_reg(dst, self._unknown_register())
                     return
-                if dst == 'RBP' and _lb is not None \
-                        and getattr(_lb, '_stack_offset', None) is not None:
-                    # frame pointer from a copy: today's unknown-base
-                    # shape, so _rbp_is_frame() still holds.
-                    self.set_reg(dst, self._indexed_lea(ins, None))
-                    return
-                base = self.reg(reg_name(ins.memory_base))
-                if base is not None and getattr(base, '_stack_offset', None) is not None \
-                        and ins.memory_index != IReg.NONE and ins.memory_base != IReg.RBP:
-                    # index arithmetic on a frame copy: provenance
-                    # unproved, keep the unknown-base shape.
+                if base and base._stack_offset is not None and ins.memory_index and ins.memory_base != IReg.RBP:
                     self.set_reg(dst, self._indexed_lea(ins, None))
                     return
                 disp = sdisp(ins.memory_displacement)
+                if width == 2:
+                    # LEA into AX preserves the rest of RAX. Its address
+                    # calculation uses full registers, not a pair of shorts.
+                    if base and not ins.memory_index:
+                        src = int_lane(base, 4)
+                        text = '(%s %s)' % (_term_up(src.text), disp_add(disp))
+                        result = self._mk(text, _INT_TY, 'int')
+                    else:
+                        result = self._indexed_lea(ins, base)
+                    write_lane(self, ins.op0_register, result)
+                    return
+                if base and base.kind == 'byref' and not disp and width == 8 and ins.memory_index == IReg.NONE:
+                    self.set_reg(dst, base)
+                    return
+                if width == 4 or (base and base.kind == 'int' and ins.memory_index == IReg.NONE):
+                    base = numeric_lane(base, width)
                 if base is not None and ins.memory_index == IReg.NONE:
                     _bte = self.il._type_enum(base.ty) if isinstance(base.ty, tuple) else 0
+                    if (width == 4 and _bte in (0, 8) and base.kind in ('?', 'ptr') and
+                            not base._unk and _BARE_TOKEN_RX.fullmatch(base.text)):
+                        base = Expr(base.text, _INT_TY, 'int')
                     if _bte != 0x0f and base.kind == 'int' and _int_lit(base.text) is None:
                         # `lea r,[ireg+N]` over an integer (the aligned-size
                         # `+3 & -4` idiom) is integer arithmetic: keep the
@@ -612,11 +615,16 @@ class _InsnMixin:
                         # kind on a pointer-typed base (call results predate
                         # ptr kinds) still takes the cursor path below, and
                         # literal bases keep the constant-fold path below.
-                        dtxt = disp_add(disp)
-                        ne = self._mk('(%s %s)' % (base.text, dtxt),
-                                       self._arty(base), 'int')
+                        dtxt = '+ -2147483648' if disp == -0x80000000 else disp_add(disp)
+                        ne = self._mk('(%s %s)' % (_term_up(base.text), dtxt),
+                                       self._arty(base, width), 'int')
                         ne._prec = _BIN_PREC['+']
                         self.set_reg(dst, ne)
+                        return
+                    if (disp == 0x18 and width == 8 and base.kind == 'arr' and not base._unk and
+                            base.ty and not base.ty[1] & (1 << 29) and self.il._type_enum(base.ty) == 0x1d and
+                            base.text.isidentifier() and not ins.has_segment_prefix):
+                        self.set_reg(dst, Expr('&' + base.text + '.Length', _INT_TY, 'lengthptr'))
                         return
                     fe = self._field_expr(base, disp, 8)
                     # a named field taken by address: `lea rcx,[this+0x20]` is the
@@ -636,7 +644,7 @@ class _InsnMixin:
                         # pointer text it had, including the `+ 0x0` form -- fix 88
                         dtxt = disp_add(disp)
                         fold = (_fold_bin(base.text, _ATOM_PREC, dtxt[0],
-                                          dtxt[2:], _ATOM_PREC)
+                                          dtxt[2:], _ATOM_PREC, width)
                                 if _int_lit(base.text) is not None else None)
                         if fold is not None:
                             ce = self._mk(fold[0], fe.ty, 'int')
@@ -661,27 +669,46 @@ class _InsnMixin:
                                     if _bt is not None:
                                         prefix, ty = '(byte*)', _bt
                             if prefix:
-                                self.set_reg(dst, self._mk('(byte*)%s %s' % (base.text, dtxt),
+                                self.set_reg(dst, self._mk('(byte*)%s %s' % (_term_up(base.text, mul=True), dtxt),
                                                            ty, 'ptr'))
                             else:
-                                self.set_reg(dst, self._mk('(%s %s)' % (base.text, dtxt),
+                                self.set_reg(dst, self._mk('(%s %s)' % (_term_up(base.text), dtxt),
                                                            ty, 'ptr'))
                 else:
                     self.set_reg(dst, self._indexed_lea(ins, base))
                 return
             return
 
+        if mn in (Mnemonic.CDQ, Mnemonic.CQO):
+            sign_high(self, 4 if mn == Mnemonic.CDQ else 8)
+            return
+        if mn == Mnemonic.CDQE:
+            a = self.reg('RAX')
+            self.set_reg('RAX', self._mk('unchecked((long)(int)(%s))' % a.text, _LONG_TY, 'int') if a else None)
+            return
+        if mn in (Mnemonic.DIV, Mnemonic.IDIV, Mnemonic.MUL) or (mn == Mnemonic.IMUL and ins.op_count == 1):
+            wide_math(self, ins, asm)
+            return
+        if mn in (Mnemonic.BT, Mnemonic.BTS, Mnemonic.BTR, Mnemonic.BTC) and A(0) == OpKind.REGISTER:
+            bit_test(self, ins)
+            return
+        if mn in (Mnemonic.POPCNT, Mnemonic.BSF, Mnemonic.BSR):
+            a = self.reg(reg_name(ins.op1_register)) if A(1) == OpKind.REGISTER else self._read_mem(ins, asm)
+            width = _reg_size(ins.op0_register)
+            ty = {2: 'ushort', 4: 'uint', 8: 'ulong'}[width]
+            op = {Mnemonic.POPCNT: 'PopCount', Mnemonic.BSF: 'TrailingZeroCount', Mnemonic.BSR: 'Log2'}[mn]
+            text = 'System.Numerics.BitOperations.%s(unchecked((%s)(%s)))' % (op, ty, a.text if a else '?')
+            write_lane(self, ins.op0_register, self._mk(text, _INT_TY, 'int'))
+            # BSF/BSR leave the destination undefined on zero. Their ZF tests
+            # the source, including for a zero index from a nonzero value.
+            result_flags(self, int_lane(a, width), width)
+            return
+
         # --- binops -----------------------------------------------------
         if mn in (Mnemonic.ADD, Mnemonic.SUB, Mnemonic.IMUL, Mnemonic.AND, Mnemonic.OR,
                   Mnemonic.XOR, Mnemonic.SHL, Mnemonic.SHR, Mnemonic.SAR):
             dst = reg_name(ins.op0_register)
-            if dst == 'RSP' and mn in (Mnemonic.ADD, Mnemonic.SUB) and A(1) in IMM_OPS:
-                # Stack locals/arguments are keyed by offset from the entry RSP.
-                # Track fixed-frame alloc/free so the same slot keeps one name
-                # across prologue setup and later call-site stack arguments.
-                adj = imm_of(ins, 1)
-                self.rsp_delta += adj if mn == Mnemonic.ADD else -adj
-                return
+            width = _reg_size(ins.op0_register)
             # 3-operand `imul dst, src, imm` (MSVC's scaled-index
             # idiom): the left operand is op1, NOT the destination's
             # stale old value, and the multiplier is operand 2 --
@@ -694,37 +721,42 @@ class _InsnMixin:
                           else self._read_mem(ins, asm))
                 else:
                     se = self.reg(reg_name(ins.op1_register))
+                se = numeric_lane(enum_lane(self, se), width)
                 self._hint_tok(se, _INT_TY)
                 st = se.text if se else '?'
                 sp = (se._prec if se is not None else None) or _ATOM_PREC
-                v3 = str(imm_of(ins, 2))
-                fr = _fold_bin(st, sp, '*', v3, _ATOM_PREC)
+                v3 = str(signed_value(imm_of(ins, 2), width))
+                fr = _fold_bin(st, sp, '*', v3, _ATOM_PREC, width)
                 if fr is not None:
-                    e = self._mk(fr[0], self._arty(se), 'int')
+                    e = self._mk(fr[0], self._arty(se, width), 'int')
                     e._prec = fr[1]
                 else:
                     e = self._mk(_bin_txt(st, sp, '*', v3, _ATOM_PREC),
-                                 self._arty(se), 'int')
+                                 self._arty(se, width), 'int')
                     e._prec = _BIN_PREC['*']
-                self.set_reg(dst, e)
+                write_lane(self, ins.op0_register, e)
+                result_flags(self, e, width, (st, v3))
                 return
-            a = self.reg(dst)
+            logical = mn in (Mnemonic.XOR, Mnemonic.AND, Mnemonic.OR)
+            lane = logical_lane if logical or width < 4 and mn in (Mnemonic.SHL, Mnemonic.SHR) else numeric_lane
+            a = lane(enum_lane(self, self.reg(dst)), width, ins.op0_register)
+            if not logical and a and a.ty and self.il._type_enum(a.ty) == 2:
+                a = numeric_lane(a, width)
             be = None
             if A(1) in IMM_OPS:
                 v = imm_of(ins, 1)
-                # pointer-kind adds/sub are address math: render the offset in
-                # the same hex as disp_add (`add rcx, 0x20` after a LEA prints
-                # `+ 0x20` like _mem_lvalue's `*(b + i*8 + 0x20)`), so a
-                # write-barrier twin lands byte-identical to the plain store
-                # and the exact-text twin dedup in the barrier path catches it
-                a0 = self.reg(dst)
-                if mn in (Mnemonic.ADD, Mnemonic.SUB) and a0 is not None \
-                        and a0.kind == 'ptr' and -0x80000000 < v < 0x80000000:
+                if width == 4 or width < 4 and mn in (Mnemonic.ADD, Mnemonic.SUB):
+                    v = signed_value(v, width)
+                # Spell pointer offsets like the equivalent memory operand.
+                if mn in (Mnemonic.ADD, Mnemonic.SUB) and a is not None \
+                        and a.kind == 'ptr' and -0x80000000 < v < 0x80000000:
                     btxt = '%+d' % v if v < 0 else '%#x' % v
                 else:
                     btxt = str(v)
             elif A(1) == OpKind.REGISTER:
                 be = self.reg(reg_name(ins.op1_register))
+                if mn not in (Mnemonic.SHL, Mnemonic.SHR, Mnemonic.SAR) and (not a or a.kind == 'int' or width <= 4):
+                    be = lane(enum_lane(self, be), width, ins.op1_register)
                 btxt = be.text if be else '?'
             elif A(1) == OpKind.MEMORY:
                 # A register destination does not imply a register source:
@@ -735,13 +767,48 @@ class _InsnMixin:
                 # mi 11974). Potential indirect dispatch still keeps the
                 # honest unknown because its hidden control flow is unproved.
                 if not getattr(self, '_memory_rhs_loop_guard', False):
-                    be = self._read_mem(ins, asm)
+                    be = lane(enum_lane(self, self._read_mem(ins, asm)), width)
                 btxt = be.text if be else '?'
             else:
                 btxt = '?'
             op = {Mnemonic.ADD: '+', Mnemonic.SUB: '-', Mnemonic.IMUL: '*', Mnemonic.AND: '&',
                   Mnemonic.OR: '|', Mnemonic.XOR: '^', Mnemonic.SHL: '<<', Mnemonic.SHR: '>>',
                   Mnemonic.SAR: '>>'}[mn]
+            if mn in (Mnemonic.SHL, Mnemonic.SAR) and be and be.ty and self.il._type_enum(be.ty) in (9, 10, 11):
+                btxt = 'unchecked((int)(%s))' % btxt
+            if mn == Mnemonic.SHR:
+                if width == 8 and A(1) in IMM_OPS and v == 32:
+                    upper = self._register_field(a, 4, 4)
+                    if upper:
+                        self.set_reg(dst, upper)
+                        result_flags(self, int_lane(upper, 8), 8)
+                        return
+                if width < 4 and a and a.kind == 'int':
+                    amount = btxt if A(1) in IMM_OPS else 'unchecked((int)(%s))' % btxt
+                    text = _bin_txt(a.text, a._prec or _ATOM_PREC, '>>', amount, _ATOM_PREC)
+                    e = self._mk(text, _INT_TY, 'int')
+                    e._prec = _BIN_PREC['>>']
+                else:
+                    target, cast = {1: ('int', 'byte'), 2: ('int', 'ushort'),
+                                    4: ('int', 'uint'), 8: ('long', 'ulong')}[width]
+                    text = 'unchecked((%s)((%s)(%s) >> (int)(%s)))' % (target, cast, a.text if a else '?', btxt)
+                    e = self._mk(text, _LONG_TY if width == 8 else _INT_TY, 'int')
+                write_lane(self, ins.op0_register, e)
+                result_flags(self, e, width, (a.text if a else '?', btxt, *saved_flags))
+                return
+            if op == '&' and a and be:
+                # A zero-extended predicate masks every bit except bit 0.
+                if a.ty == _BOOL_TY and getattr(be, '_low_bool', None):
+                    be = be._low_bool
+                    btxt = be.text
+                elif be.ty == _BOOL_TY and getattr(a, '_low_bool', None):
+                    a = a._low_bool
+            if (a and be and a.ty == be.ty == _BOOL_TY and op in ('&', '|', '^') and
+                    (left := bit_condition(a.text)) and (right := bit_condition(btxt))):
+                e = self._mk('((%s) %s (%s) ? 1 : 0)' % (left, op, right), _BOOL_TY, 'int')
+                write_lane(self, ins.op0_register, e)
+                result_flags(self, e, width)
+                return
             # `imul r,idx,S; add r, arr` -- the scaled index lands in
             # the base slot; keep the composite ARRAY-typed so a later
             # [r + D] deref folds to `(arr + idx*S)[k]` element syntax
@@ -750,14 +817,14 @@ class _InsnMixin:
                     and (a is None or a.kind in ('int', '?')):
                 e = self._mk('%s + %s' % (be.text,
                                            _term_up(a.text, mul=True) if a else '?'), be.ty, 'arr')
-                self.set_reg(dst, e)
-                self.flags = (e, Expr('0', None, 'int'))
+                write_lane(self, ins.op0_register, e)
+                result_flags(self, e, width)
                 return
             # self-operand folds: xor/sub with itself -> 0; and/or with itself -> itself
-            if A(1) == OpKind.REGISTER and reg_name(ins.op0_register) == reg_name(ins.op1_register)                 and mn in (Mnemonic.XOR, Mnemonic.SUB):
-                e = Expr('0', a.ty if a else None, 'int')
-                self.set_reg(dst, e)
-                self.flags = (e, Expr('0', None, 'int'))
+            if A(1) == OpKind.REGISTER and ins.op0_register == ins.op1_register and mn in (Mnemonic.XOR, Mnemonic.SUB):
+                e = Expr('0', _LONG_TY if width == 8 else _INT_TY, 'int')
+                write_lane(self, ins.op0_register, e)
+                result_flags(self, e, width, ('0', '0') if mn == Mnemonic.SUB else None)
                 return
             # ADD/SUB of an object address and a constant is also how
             # native code forms a field address for a GC write barrier.
@@ -769,14 +836,23 @@ class _InsnMixin:
                 if field.ty is not None and not field.text.startswith('*') \
                         and (field.text.startswith(_recv_fold(a.text) + '.') or a.kind == 'sfblob'):
                     e = self._mk('&' + field.text, field.ty, 'ptr')
-                    self.set_reg(dst, e)
-                    self.flags = (e, Expr('0', None, 'int'))
+                    write_lane(self, ins.op0_register, e)
+                    result_flags(self, e, width)
                     return
             if mn == Mnemonic.XOR and btxt == '1' and a is not None \
                     and a.ty is not None and self.il._type_enum(a.ty) == 0x02:
-                self.set_reg(dst, self._mk('!(%s)' % a.text, a.ty, 'int'))
-                self.flags = None
-                return
+                cond = bit_condition(a.text) or a.text
+                if _int_lit(cond) is None:
+                    result = self._mk('!(%s)' % cond, a.ty, 'int')
+                    write_lane(self, ins.op0_register, result)
+                    result_flags(self, result, width)
+                    return
+            if op in ('&', '|', '^'):
+                if a and a.ty and self.il._type_enum(a.ty) == 2:
+                    a = numeric_lane(a, width)
+                if be and be.ty and self.il._type_enum(be.ty) == 2:
+                    be = numeric_lane(be, width)
+                    btxt = be.text
             # The signed loop limit comes from SUB r32,r32; the immediately
             # following CMP replaces its flags. Preserve dword wraparound
             # even if the emitted assembly is compiled in checked mode.
@@ -788,10 +864,13 @@ class _InsnMixin:
             # GPR arithmetic/logic is integer by construction (floats go
             # through SSE): type the operands and, when nothing better is
             # known, the result
-            self._hint_tok(a, _INT_TY)
-            self._hint_tok(be, _INT_TY)
-            rty = self._arty(a)
+            lane = _LONG_TY if width == 8 else _INT_TY
+            self._hint_tok(a, lane)
+            self._hint_tok(be, _INT_TY if op in ('<<', '>>') else lane)
+            rty = self._arty(a, width)
             rkind = a.kind if a else '?'
+            if width <= 4 and rkind == '?' and rty == _INT_TY:
+                rkind = 'int'
             if mn == Mnemonic.ADD and be is not None and be.kind == 'ptr' \
                     and (a is None or a.kind in ('int', '?')):
                 # integer offset plus a pointer (`off + cursor` payload
@@ -801,6 +880,8 @@ class _InsnMixin:
                 rkind = 'ptr'
                 rty = be.ty if self._is_byte_ptr_ty(be.ty) else None
             a_txt = a.text if a else '?'
+            if width == 8 and mn in (Mnemonic.SHL, Mnemonic.SAR) and _int_lit(a_txt) is not None:
+                a_txt = str(_int_lit(a_txt)) + 'L'
             ap = a._prec if a is not None else None
             bp = be._prec if be is not None else None
             if len(a_txt) + len(btxt) > 160:
@@ -816,31 +897,35 @@ class _InsnMixin:
                     self._bind(a)
                     a_txt, ap = a.text, None
                 else:
-                    v = self.new_var()
-                    self.emit(ip, 'var %s = %s;' % (v, a_txt), None)
-                    a_txt = v
+                    temp = self.new_var()
+                    self.emit(ip, 'var %s = %s;' % (temp, a_txt), None)
+                    a_txt = temp
                     ap = None
             if mn in (Mnemonic.ADD, Mnemonic.SUB) and btxt == '1':
                 e = self._mk(_bin_txt(a_txt, ap or _ATOM_PREC, op, '1', _ATOM_PREC),
                              rty, rkind)
                 e._prec = _BIN_PREC[op]
-                self.set_reg(dst, e)
+                write_lane(self, ins.op0_register, e)
             elif op in ('&', '|') and btxt == a_txt:
                 e = a
-                self.set_reg(dst, a)
+                write_lane(self, ins.op0_register, a)
             else:
-                # Shape B: `lea r,[arr+i*S]; add r, 0x20` -- the array
-                # header bias lands after the index term; fold to `&arr[i]`
-                # when the base is array-typed and the bias aligns.
-                if mn == Mnemonic.ADD and a is not None and a.ty is not None \
-                        and btxt not in ('?',) and _int_lit(btxt) is not None:
-                    af = self._arr_add_fold(a.text, btxt, a.ty)
+                # LEA can form the scaled address before ADD supplies the header.
+                if mn == Mnemonic.ADD and width == 8 and a and a.ty and A(1) in IMM_OPS:
+                    address = a._array_addr
+                    if address:
+                        array, index, scale, bias = address
+                        address = (array, index, scale, bias + imm_of(ins))
+                        af = self._arr_elem_expr(*address, None)
+                    else:
+                        af = self._arr_add_fold(a.text, btxt, a.ty)
                     if af is not None:
-                        self.set_reg(dst, self._mk('&' + af.text, af.ty, 'ptr'))
-                        self.flags = (af, Expr('0', None, 'int'))
+                        value = self._mk('&' + af.text, af.ty, 'ptr')
+                        value._array_addr = address
+                        self.set_reg(dst, value)
                         return
                 fr = _fold_bin(a_txt, ap or _ATOM_PREC, op, btxt,
-                               bp or _ATOM_PREC)
+                               bp or _ATOM_PREC, width)
                 if fr is not None:
                     ftxt, fprec = fr
                     e = self._mk(ftxt, rty,
@@ -850,42 +935,68 @@ class _InsnMixin:
                     e = self._mk(_bin_txt(a_txt, ap or _ATOM_PREC, op, btxt,
                                           bp or _ATOM_PREC), rty, rkind)
                     e._prec = _BIN_PREC[op]
-                self.set_reg(dst, e)
-            # GPR arithmetic also writes ZF/SF/OF/CF in real x64; without
-            # this a jcc after `sub rsi,1` (loop counter) reads the STALE
-            # flags of some earlier test/cmp and the loop condition renders
-            # against the wrong variable (BitVector32.ToString). IMUL
-            # leaves ZF/SF undefined, so it stays out.
-            if mn != Mnemonic.IMUL:
-                self.flags = (e, Expr('0', None, 'int'))
+                write_lane(self, ins.op0_register, e)
+            if width == 8 and a and mn == Mnemonic.ADD:
+                if A(1) in IMM_OPS:
+                    self._record_index(e, a, 1, v)
+                elif ins.op0_register == ins.op1_register:
+                    self._record_index(e, a, 2, 0)
+            if width == 8 and a and be and not a._unk and not be._unk:
+                if (mn == Mnemonic.SUB and a.kind == be.kind == 'arr' and a.ty and be.ty and
+                        a.text.isidentifier() and be.text.isidentifier() and self.il._type_enum(a.ty) == 0x1d and
+                        self.il._closed_type_key(a.ty) == self.il._closed_type_key(be.ty)):
+                    e._array_delta = a, be
+                # Row-major addressing: row * bounds[1].length + column.
+                if mn == Mnemonic.IMUL and be._matrix and len(be._matrix) == 1 and a.kind == be.kind == 'int':
+                    e._matrix = (*be._matrix, a)
+                elif mn == Mnemonic.ADD and a._matrix and len(a._matrix) == 2 and be.kind == 'int':
+                    e._matrix = (*a._matrix, be)
+            operands = ((a_txt, btxt, *saved_flags) if mn in
+                        (Mnemonic.ADD, Mnemonic.SUB, Mnemonic.IMUL, Mnemonic.SHL, Mnemonic.SAR) else None)
+            result_flags(self, e, width, operands)
             return
         if mn in (Mnemonic.INC, Mnemonic.DEC):
             dst = reg_name(ins.op0_register)
-            a = self.reg(dst)
-            self._hint_tok(a, _INT_TY)
+            width = _reg_size(ins.op0_register)
+            a = numeric_lane(self.reg(dst), width, ins.op0_register)
+            self._hint_tok(a, _LONG_TY if width == 8 else _INT_TY)
             e = self._mk(_bin_txt(a.text if a else '?', (a._prec if a else None) or _ATOM_PREC,
                                   '+' if mn == Mnemonic.INC else '-', '1', _ATOM_PREC),
-                         self._arty(a), a.kind if a else '?')
+                         self._arty(a, width), a.kind if a else '?')
             e._prec = _BIN_PREC['+'] if mn == Mnemonic.INC else _BIN_PREC['-']
-            self.set_reg(dst, e)
+            write_lane(self, ins.op0_register, e)
             # inc/dec write ZF/SF/OF (not CF): keep the result for jcc
-            self.flags = (e, Expr('0', None, 'int'))
+            result_flags(self, e, width, (a.text, '1', carry) if a else None)
             return
-        if mn in (Mnemonic.NEG, Mnemonic.NOT):
+        if mn in (Mnemonic.NEG, Mnemonic.NOT) and A(0) == OpKind.REGISTER:
             dst = reg_name(ins.op0_register)
-            a = self.reg(dst)
-            self._hint_tok(a, _INT_TY)
+            width = _reg_size(ins.op0_register)
+            a = numeric_lane(self.reg(dst), width, ins.op0_register)
+            self._hint_tok(a, _LONG_TY if width == 8 else _INT_TY)
             # 132e: NOT is the bitwise complement, not negation
             op = '-' if mn == Mnemonic.NEG else '~'
-            self.set_reg(dst, self._mk(_unary_txt(op, a.text if a else '?', a._prec if a else None),
-                                       self._arty(a), a.kind if a else '?'))
-            # NEG writes SF/ZF/CF and nothing here models it; fix 60b's
-            # generic `_flags_mn` guard in _insn handles that without
-            # disturbing the pair itself (which ordinary je/jne
-            # consumers still read).
+            e = self._mk(_unary_txt(op, a.text if a else '?', a._prec if a else None),
+                         self._arty(a, width), a.kind if a else '?')
+            write_lane(self, ins.op0_register, e)
+            if mn == Mnemonic.NEG:
+                result_flags(self, e, width, ('0', a.text) if a else None)
             return
-        if mn == Mnemonic.BSWAP and self._bswap_leaf(ins, insns):
-            return
+        if mn == Mnemonic.BSWAP:
+            if self._bswap_leaf(ins, insns):
+                return
+            dst = reg_name(ins.op0_register)
+            width = _reg_size(ins.op0_register)
+            a = int_lane(self.reg(dst), width)
+            method = getattr(self, '_current_method', None)
+            if (a and a.ty and a.kind == 'int' and not a._unk and not a.ty[1] & (1 << 29) and
+                    self.il._type_enum(a.ty) in (8, 9, 10, 11) and width in (4, 8) and
+                    getattr(method, 'name', '') != 'ReverseEndianness' and
+                    not (method and 0 <= method.return_type < len(self.il.types) and
+                         self.il.types[method.return_type] and self.il.types[method.return_type][1] & (1 << 29))):
+                ty = 'int' if width == 4 else 'long'
+                text = 'System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(unchecked((%s)(%s)))' % (ty, a.text)
+                self.set_reg(dst, self._mk(text, _INT_TY if width == 4 else _LONG_TY, 'int'))
+                return
         if mn in (Mnemonic.MAXSS, Mnemonic.MINSS, Mnemonic.MAXSD, Mnemonic.MINSD):
             # MAXSS/MINSS were absent from every handler, so the destination
             # kept a stale live value (usually a fabricated `0f`). Hardware
@@ -936,8 +1047,9 @@ class _InsnMixin:
             # SSE arithmetic is float by construction; SS operates on R4 and
             # SD on R8
             fty = _R4_TY if sfx == 'f' else _R8_TY
-            if fty == _R4_TY and a is not None and a._prec in (_BIN_PREC['^'], _BIN_PREC['&']):
-                a = self._masked_single_operand(a, insns, idx)
+            if (a and a._prec in (_BIN_PREC['^'], _BIN_PREC['&']) and
+                    self.il._type_enum(a.ty) == self.il._type_enum(fty)):
+                a = self._masked_scalar_operand(a, insns, idx)
             aparts = getattr(a, '_parts', None)
             a_lane = getattr(a, '_slice', None) is not None
             b_lane = getattr(be, '_slice', None) is not None
@@ -1005,12 +1117,7 @@ class _InsnMixin:
             self.set_reg(dst, packed)
             return
         if mn == Mnemonic.SHUFPS and A(2) in (OpKind.IMMEDIATE8, OpKind.IMMEDIATE8TO32):
-            # dst[i] = dst[sel] for i<2, src[sel] for i>=2, sel=(imm>>(2i))&3.
-            # The reverted fault decoded one origin/selector for all lanes
-            # (every channel from .a); the per-lane map below pins identity
-            # 0xE4, broadcast 0x00 and 0x1B in tests. Any unproven lane
-            # keeps today's spelling (fall through) -- never partial-model,
-            # never pop: invalidation stays open (mi80548 gate).
+            # Two low lanes from the destination, two high lanes from the source.
             dst = reg_name(ins.op0_register)
             left = self.reg(dst)
             right = (self.reg(reg_name(ins.op1_register)) if A(1) == OpKind.REGISTER
@@ -1080,30 +1187,24 @@ class _InsnMixin:
                 packed._parts = parts
                 self.set_reg(dst, packed)
                 return
-        if mn == Mnemonic.CVTDQ2PS:
-            # Integer-lane to float-lane conversion. Model lanes only when
-            # each 4B source lane slices to an int-typed value; render
-            # (float)(lane) per lane, never a whole-register cast. Any
-            # unproven lane keeps today's spelling instead of fabricating.
+        if mn in (Mnemonic.CVTDQ2PS, Mnemonic.CVTDQ2PD) and ip not in getattr(self, '_sqrt_low_sites', {}).get('convert', ()):
             dst = reg_name(ins.op0_register)
-            right = (self.reg(reg_name(ins.op1_register)) if A(1) == OpKind.REGISTER
-                     else self._read_mem(ins, asm))
+            src = (self.reg(reg_name(ins.op1_register)) if A(1) == OpKind.REGISTER
+                   else self._read_mem(ins, asm))
+            width, ty, cast = (4, _R4_TY, 'float') if mn == Mnemonic.CVTDQ2PS else (8, _R8_TY, 'double')
             parts = []
-            ok = right is not None
-            if ok:
-                for lo in (0, 4, 8, 12):
-                    lane = self._lane_value(right, lo, _INT_TY)
-                    if lane is None:
-                        ok = False
-                        break
-                    fe = Expr('(float)(' + lane.text + ')', _R4_TY, 'float')
-                    parts.append((lo, fe, 0, 4))
-            if ok:
-                packed = Expr('?', None, 'bits')
+            for i in range(16 // width):
+                lane = self._lane_value(src, i * 4, _INT_TY)
+                if not lane:
+                    break
+                value = Expr('(%s)(%s)' % (cast, lane.text), ty, 'float')
+                parts.append((i * width, value, 0, width))
+            else:
+                packed = Expr(parts[0][1].text, ty, 'float')
                 packed._parts = parts
                 self.set_reg(dst, packed)
                 return
-        if mn in (Mnemonic.XORPS, Mnemonic.XORPD, Mnemonic.ANDPS, Mnemonic.ANDNPS,
+        if mn in (Mnemonic.XORPS, Mnemonic.XORPD, Mnemonic.ANDPS, Mnemonic.ANDPD, Mnemonic.ANDNPS,
                   Mnemonic.ORPS, Mnemonic.PXOR):
             dst = reg_name(ins.op0_register)
             a = self.reg(dst)
@@ -1112,7 +1213,7 @@ class _InsnMixin:
             else:
                 be = self._read_mem(ins, asm)
             op = {Mnemonic.XORPS: '^', Mnemonic.XORPD: '^', Mnemonic.PXOR: '^',
-                  Mnemonic.ANDPS: '&', Mnemonic.ANDNPS: '&', Mnemonic.ORPS: '|'}[mn]
+                  Mnemonic.ANDPS: '&', Mnemonic.ANDPD: '&', Mnemonic.ANDNPS: '&', Mnemonic.ORPS: '|'}[mn]
             # the packed logicals are float-class even though they operate
             # on raw bits; self-xor is the compiler's float zero
             if mn in (Mnemonic.XORPS, Mnemonic.XORPD, Mnemonic.PXOR) \
@@ -1121,6 +1222,7 @@ class _InsnMixin:
                     and (a is None or be is None or a.text == be.text
                          or (a.text == '0f' and be.text == '0f')):
                 e = Expr('0f', a.ty if a else None, 'float')
+                e._bytes = bytes(16)
                 self.set_reg(dst, e)
                 # Unlike integer XOR, packed logicals preserve EFLAGS. A
                 # subsequent jcc still tests the preceding cmp/test/ucomis.
@@ -1141,38 +1243,47 @@ class _InsnMixin:
                               op, b_txt, (be._prec if be else None) or _ATOM_PREC)
             fe = self._mk(packed, a.ty if (a is not None and isinstance(a.ty, tuple)) else _R4_TY, 'float')
             fe._prec = _BIN_PREC.get(op)
-            if (mn in (Mnemonic.ANDPS, Mnemonic.XORPS) and ins.is_ip_rel_memory_operand and
+            if (mn in (Mnemonic.ANDPS, Mnemonic.ANDPD, Mnemonic.XORPS, Mnemonic.XORPD) and ins.is_ip_rel_memory_operand and
                     a is not None and a.kind == 'float' and not a._unk and a.ty and
-                    not (a.ty[1] & (1 << 29)) and self.il._type_enum(a.ty) == 0x0c and
+                    not (a.ty[1] & (1 << 29)) and self.il._type_enum(a.ty) in (12, 13) and
                     a.text not in ('?', '_', '') and fe.text == packed):
                 bits = getattr(be, '_bytes', b'')
-                mask = b'\x00\x00\x00\x80' if mn == Mnemonic.XORPS else b'\xff\xff\xff\x7f'
+                size = 4 if self.il._type_enum(a.ty) == 12 else 8
+                sign = 1 << (size * 8 - 1)
+                mask = (sign if op == '^' else sign - 1).to_bytes(size, 'little')
                 va = ins.ip_rel_memory_address
-                if len(bits) == 16 and bits[:4] == mask and any(
+                if len(bits) == 16 and bits[:size] == mask and any(
                         s.name == '.rdata' and not s.chars & 0x80000000 and
                         s.addr <= va <= s.addr + s.rawsize - 16 for s in self.bin.sections):
                     # Retain the packed spelling in the register: other lanes
                     # need not contain anything related to the scalar value.
-                    low = (_unary_txt('-', a.text, a._prec) if mn == Mnemonic.XORPS else
+                    low = (_unary_txt('-', a.text, a._prec) if op == '^' else
                            'System.Math.Abs(%s)' % a.text)
                     owner = getattr(self, '_current_td', None)
                     method = getattr(self, '_current_method', None)
-                    if (mn == Mnemonic.ANDPS and getattr(owner, 'namespace', '') == 'System' and
+                    if (op == '&' and getattr(owner, 'namespace', '') == 'System' and
                             owner.name in ('Math', 'MathF') and getattr(method, 'name', '') == 'Abs'):
                         # The implementation of the intrinsic must not call itself.
-                        low = ('System.BitConverter.Int32BitsToSingle('
-                               'System.BitConverter.SingleToInt32Bits(%s) & int.MaxValue)' % a.text)
-                    if (dst == 'XMM0' and idx + 1 < len(insns) and
-                            insns[idx + 1].mnemonic == Mnemonic.RET and
-                            insns[idx + 1].ip == ins.next_ip and method is not None and
+                        low = (('System.BitConverter.Int32BitsToSingle('
+                                'System.BitConverter.SingleToInt32Bits(%s) & int.MaxValue)') if size == 4 else
+                               ('System.BitConverter.Int64BitsToDouble('
+                                'System.BitConverter.DoubleToInt64Bits(%s) & long.MaxValue)')) % a.text
+                    consumer = insns[idx + 1] if idx + 1 < len(insns) else None
+                    block = getattr(self.out, 'block', None)
+                    if consumer is None and block is not None and len(block.succs) == 1:
+                        # A second branch can join directly at the scalar RET.
+                        following = self._blocks[block.succs[0]].insns
+                        consumer = following[0] if following else None
+                    if (dst == 'XMM0' and consumer and consumer.mnemonic == Mnemonic.RET and
+                            consumer.ip == ins.next_ip and method is not None and
                             0 <= method.return_type < len(self.il.types)):
                         rt = self.il.types[method.return_type]
-                        if rt and not rt[1] & (1 << 29) and self.il._type_enum(rt) == 0x0c:
+                        if rt and not rt[1] & (1 << 29) and self.il._type_enum(rt) == self.il._type_enum(a.ty):
                             # RET consumes only the managed float. No high lane
                             # is observable in this return, including in flat mode.
                             self.set_reg(dst, Expr(low, rt, 'float'))
                             return
-                    self._masked_single = ip, fe, packed, low
+                    self._masked_scalar = ip, fe, packed, low
             self.set_reg(dst, fe)
             return
         # Packed opcodes used as scalar low-lane operations in the
@@ -1244,36 +1355,31 @@ class _InsnMixin:
                 t, txt, sty, dty = 'float', '(double)(%s)', _R4_TY, _R8_TY
             elif mn == Mnemonic.CVTSD2SS:
                 t, txt, sty, dty = 'float', '(float)(%s)', _R8_TY, _R4_TY
-            elif mn in (Mnemonic.CVTSI2SS,):
-                t, txt, sty, dty = 'float', '(float)(%s)', _INT_TY, _R4_TY
-            elif mn in (Mnemonic.CVTSI2SD,):
-                t, txt, sty, dty = 'float', '(double)(%s)', _INT_TY, _R8_TY
+            elif mn in (Mnemonic.CVTSI2SS, Mnemonic.CVTSI2SD):
+                width = _reg_size(ins.op1_register) if ins.op1_register else MemorySizeExt.size(ins.memory_size)
+                sty = _LONG_TY if width == 8 else _INT_TY
+                a = numeric_lane(a, width)
+                t, txt, dty = ('float', '(float)(%s)', _R4_TY) if mn == Mnemonic.CVTSI2SS else (
+                    'float', '(double)(%s)', _R8_TY)
             else:
-                t, txt, sty, dty = 'int', '(int)(%s)', \
-                    (_R4_TY if mn == Mnemonic.CVTTSS2SI else _R8_TY), _INT_TY
+                sty = _R4_TY if mn == Mnemonic.CVTTSS2SI else _R8_TY
+                wide = _reg_size(ins.op0_register) == 8
+                cast, dty = ('long', _LONG_TY) if wide else ('int', _INT_TY)
+                if not a or a._unk:
+                    self.set_reg(dst, self._unknown_register())
+                    return
+                self._hint_tok(a, sty)
+                # Masked CVTT returns integer indefinite on NaN and overflow.
+                # Modern CLR casts saturate instead. Sample mutable operands once.
+                x = (a.text if a.text.isidentifier() and a.text not in getattr(self, '_ref_params', ()) else
+                     self._materialize(a, limit=0))
+                limit = str(1 << (63 if wide else 31)) + ('f' if sty == _R4_TY else 'd')
+                text = f'({x} >= -{limit} && {x} < {limit} ? unchecked(({cast}){x}) : {cast}.MinValue)'
+                self.set_reg(dst, self._mk(text, dty, 'int'))
+                return
             self._hint_tok(a, sty)
             self.set_reg(dst, self._mk(txt % (a.text if a else '?'), dty, t))
             return
-        if mn == Mnemonic.PXOR:
-            dst = reg_name(ins.op0_register)
-            if A(1) == OpKind.REGISTER and ins.op0_register == ins.op1_register:
-                self.set_reg(dst, Expr('0', None, 'float'))
-                return
-            return
-        if mn == Mnemonic.XOR:
-            dst = reg_name(ins.op0_register)
-            if A(1) == OpKind.REGISTER and reg_name(ins.op0_register) == reg_name(ins.op1_register):
-                self.set_reg(dst, Expr('0', None, 'int'))
-                return
-            a = self.reg(dst)
-            be = self.reg(reg_name(ins.op1_register))
-            self.set_reg(dst, self._mk('(%s ^ %s)' % (a.text if a else '?', be.text if be else '?')))
-            return
-        if mn in (Mnemonic.CDQ, Mnemonic.CQO, Mnemonic.CQO if False else Mnemonic.CDQE):
-            return
-        if mn in (Mnemonic.DIV, Mnemonic.IDIV, Mnemonic.MUL):
-            return  # rare in managed code; ignore
-
         # --- float compares ---------------------------------------------
         if mn in (Mnemonic.COMISS, Mnemonic.UCOMISS, Mnemonic.COMISD, Mnemonic.UCOMISD):
             # flag-operand reads render nothing: the jcc/setcc/cmov
@@ -1295,176 +1401,150 @@ class _InsnMixin:
 
         # --- cmp/test/flags ---------------------------------------------
         if mn in (Mnemonic.CMP, Mnemonic.TEST):
-            # same counting rule as COMISS above: the consumer counts
-            # the render, the setter's operand reads do not (batch 37)
+            width = (MemorySizeExt.size(ins.memory_size) if A(0) == OpKind.MEMORY
+                     else _reg_size(ins.op0_register))
+            # The flag consumer counts the render. Keep the cast witness for
+            # pointer compares; integer comparisons use only the native lane.
             self._copying = True
-            if A(0) == OpKind.MEMORY:
-                a = self._read_mem(ins, asm)
-                self._copying = False
+            try:
+                a = self._read_mem(ins, asm) if A(0) == OpKind.MEMORY else self.reg(reg_name(ins.op0_register))
                 if A(1) in IMM_OPS:
-                    v = imm_of(ins, 1)
-                    # a GPR compare against a non-zero literal is an integer
-                    # compare; zero may be a null test, so it types nothing
-                    if v != 0:
+                    v = signed_value(imm_of(ins), width)
+                    if v:
                         self._hint_tok(a, _INT_TY)
                     rhs = str(v)
-                    # A qword equality test on a typed List<T> reference
-                    # compares against null. A generic valuetype or a class
-                    # with overloaded equality must not inherit this rule.
-                    if (mn == Mnemonic.CMP and v == 0 and a and a.ty and self.il._type_enum(a.ty) == 0x15 and
-                            not a.ty[1] & (1 << 29) and a.kind == 'obj' and MemorySizeExt.size(ins.memory_size) == 8 and
-                            idx+1 < len(insns) and insns[idx+1].mnemonic in (Mnemonic.JE, Mnemonic.JNE) and
-                            ins.next_ip == insns[idx+1].ip):
-                        td = self._td_of(a.ty)
-                        if td is not None:
-                            row = self.meta.typedefs[td]
-                            if (row.namespace, row.name) == ('System.Collections.Generic', 'List`1') and not row.is_valuetype:
-                                rhs = 'null'
-                    self.flags = (a, Expr(rhs, None, 'int'))
-                else:
+                    if (mn == Mnemonic.CMP and v == 0 and width == 8 and a and not a._unk and
+                            a.kind in ('arr', 'obj', 'str') and self._is_ref_elem(a.ty) and
+                            (self.il._type_enum(a.ty) != 0x15 or self._td_of(a.ty) is not None)):
+                        rhs = 'null'
+                    be = Expr(rhs, None, 'int')
+                elif A(1) == OpKind.REGISTER:
                     be = self.reg(reg_name(ins.op1_register))
-                    self.flags = (a, be)
-                    self._note_cast_narrow(ins, be)
-                return
-            a = self.reg(reg_name(ins.op0_register)) if A(0) == OpKind.REGISTER else None
-            if A(1) in IMM_OPS:
-                v = imm_of(ins, 1)
-                if v != 0:
-                    self._hint_tok(a, _INT_TY)
-                be = Expr(str(v), None, 'int')
-            elif A(1) == OpKind.REGISTER:
-                be = self.reg(reg_name(ins.op1_register))
-            elif A(1) == OpKind.MEMORY:
-                be = self._read_mem(ins, asm)
-            else:
-                be = None
-            self._copying = False
-            if mn == Mnemonic.TEST:
-                if be is not None and a is not None and be.text == a.text:
-                    self.flags = (a, Expr('0' if self._test_is_value(a) else 'null', None, 'int'))
                 else:
-                    self.flags = (a, Expr('null' if (be and be.text == '0') else (be.text if be else '0'), None, 'int'))
-            else:
-                self.flags = (a, be or Expr('0', None, 'int'))
+                    be = self._read_mem(ins, asm)
+            finally:
+                self._copying = False
+            # Keep the enum until the consumer can name a literal comparison.
+            if mn == Mnemonic.TEST or A(1) not in IMM_OPS:
+                a = enum_lane(self, a)
+            a = int_lane(a, width, ins.op0_register)
+            if A(1) not in IMM_OPS:
+                be = int_lane(enum_lane(self, be), width, ins.op1_register)
+            self.flags = self._test_flags(a, be) if mn == Mnemonic.TEST else (a, be)
+            self._flags_width = width
             return
-        if mn in (Mnemonic.SETA, Mnemonic.SETAE, Mnemonic.SETB, Mnemonic.SETBE, Mnemonic.SETG,
-                  Mnemonic.SETGE, Mnemonic.SETL, Mnemonic.SETLE, Mnemonic.SETE, Mnemonic.SETNE):
-            dst = reg_name(ins.op0_register)
-            op = {Mnemonic.SETA: '>', Mnemonic.SETAE: '>=', Mnemonic.SETB: '<', Mnemonic.SETBE: '<=',
-                  Mnemonic.SETG: '>', Mnemonic.SETGE: '>=', Mnemonic.SETL: '<', Mnemonic.SETLE: '<=',
-                  Mnemonic.SETE: '==', Mnemonic.SETNE: '!='}[mn]
-            lhs, rhs = (self.flags or (Expr('?', None, '?'), Expr('?', None, '?')))
+        if mn in _SET_AS_J:
+            jump = _SET_AS_J[mn]
+            op = self.CMP_OPS.get(jump)
+            lhs, rhs = self.flags or (None, None)
             self._note_use(lhs)
             self._note_use(rhs)
-            # setcc materialises a C# bool
-            self.set_reg(dst, self._mk('(%s %s %s ? 1 : 0)' % (
-                lhs.text if lhs else '?', op, rhs.text if rhs else '?'), _BOOL_TY, 'int'))
-            self.flags = None
-            return
-        if mn in (Mnemonic.CMOVA, Mnemonic.CMOVAE, Mnemonic.CMOVB, Mnemonic.CMOVBE,
-                  Mnemonic.CMOVE, Mnemonic.CMOVNE, Mnemonic.CMOVG, Mnemonic.CMOVGE,
-                  Mnemonic.CMOVL, Mnemonic.CMOVLE, Mnemonic.CMOVS, Mnemonic.CMOVNS,
-                  Mnemonic.CMOVO, Mnemonic.CMOVNO, Mnemonic.CMOVP, Mnemonic.CMOVNP):
-            # SHIPPED (batch 29, see todo.md 0l): `dst = cond ? src : dst` --
-#            a reconstruction of batch 27's ternary modeling, with the
-#            condition ALWAYS parenthesized (batch 29's own failed build
-#            emitted the bare `unknown >= unknown ? a : b` spelling, whose
-#            select-mark `?` a downstream unknowns pass then ate -- the one
-#            bad row that blocked it; the parenthesized form gates clean),
-#            the six flag-specific variants rendering `unknown`, and _mk's
-#            cap as the growth guard.
-            dst = reg_name(ins.op0_register)
-            old = self.regs.get(dst)
-            op = self.CMOV_OPS.get(mn)
-            if op is None:
-                # flag-specific variants (S/NS/O/NO/P/NP) have no mapped
-                # comparison operator. fix 60 derives the ones that ARE
-                # decidable from the flag SETTER (CMOVS/CMOVNS after a
-                # test or arithmetic is a sign test); anything else stays
-                # the syntax-safe placeholder, never a bare '?'
-                _lhs0, _rhs0 = (self.flags
-                                or (Expr('?', None, '?'), Expr('?', None, '?')))
-                cond = flag_cond(
-                    getattr(self, '_flags_mn', None), _CMOV_AS_J.get(mn),
-                    strip_outer(_lhs0.text) if _lhs0 else '?',
-                    strip_outer(_rhs0.text) if _rhs0 else '?')
-                cond = '(%s)' % cond if cond else 'unknown'
+            lt, rt = lhs.text if lhs else '?', rhs.text if rhs else '?'
+            cond = compare_text(self, mn, op, lt, rt)
+            # SETcc reads flags without modifying them. A second SETcc may
+            # use the same unordered/ordered comparison (e.g. SETE, SETNP).
+            # Bind the predicate itself so a long SETcc never declares a
+            # Boolean temporary with a numeric ternary on its right side.
+            if len(cond) > 128:
+                cond = self._materialize(Expr(cond, _BOOL_TY, 'int'), limit=0)
+            if A(0) == OpKind.MEMORY:
+                part = integer_part(self, ins)
+                if part:
+                    write_part(self, ins, asm, part, source=f'({cond} ? 1 : 0)')
+                else:
+                    self._write_mem(ins, asm, predicate=cond)
             else:
-                lhs, rhs = (self.flags or (Expr('?', None, '?'), Expr('?', None, '?')))
-                self._note_use(lhs)
-                self._note_use(rhs)
-                cond = '(%s %s %s)' % (lhs.text if lhs else '?', op,
-                                       rhs.text if rhs else '?')
-                # A managed Boolean call result was tested in AL. Comparing
-                # its C# spelling to integer zero is neither necessary nor
-                # legal. Do not apply to arbitrary TEST masks or integer lanes.
-                if (mn in (Mnemonic.CMOVE,Mnemonic.CMOVNE) and lhs and rhs and rhs.text in ('0','null') and
-                        lhs.ty and self.il._type_enum(lhs.ty)==2 and not lhs.ty[1]&(1<<29) and getattr(self,'_flags_mn',None)==Mnemonic.TEST):
-                    k=idx-1
-                    while k>=0 and insns[k].mnemonic in (Mnemonic.MOV,Mnemonic.LEA) and insns[k].next_ip==insns[k+1].ip:k-=1
-                    if (k>=1 and insns[k].mnemonic==Mnemonic.TEST and insns[k].op0_register==insns[k].op1_register==IReg.AL and
-                            insns[k-1].is_call_near and insns[k-1].next_ip==insns[k].ip and insns[k].next_ip==insns[k+1].ip):
-                        cond=('!' if mn==Mnemonic.CMOVE else '')+'('+lhs.text+')'
+                write_lane(self, ins.op0_register, Expr('(%s ? 1 : 0)' % cond, _BOOL_TY, 'int'))
+            return
+        if mn in _CMOV_AS_J:
+            width = _reg_size(ins.op0_register)
+            # Selecting zero precisely when the tested reference is null
+            # preserves its identity. A memory-source CMOV still performs a read.
+            if (width == 8 and A(1) == OpKind.REGISTER and mn in (Mnemonic.CMOVE, Mnemonic.CMOVNE) and
+                    self.flags and self._flags_width == 8 and self._flags_mn in (Mnemonic.TEST, Mnemonic.CMP)):
+                tested, rhs = self.flags
+                keep = dict.get(self.regs, reg_name(ins.op0_register))
+                take = dict.get(self.regs, reg_name(ins.op1_register))
+                value, zero = (keep, take) if mn == Mnemonic.CMOVE else (take, keep)
+                if (value and value is tested and not value._unk and self._is_ref_elem(value.ty) and
+                        rhs and rhs.text in ('null', '0', '0L') and zero and not zero._unk and
+                        zero.kind in ('int', 'null') and zero.text in ('0', '0L', 'null')):
+                    self.set_reg(reg_name(ins.op0_register), value)
+                    return
+            old = int_lane(self.reg(reg_name(ins.op0_register)), width)
+            op = self.CMP_OPS.get(_CMOV_AS_J[mn])
+            lhs, rhs = self.flags or (None, None)
+            self._note_use(lhs)
+            self._note_use(rhs)
+            cond = compare_text(self, mn, op, lhs.text if lhs else '?', rhs.text if rhs else '?')
+            if cond != 'unknown':
+                cond = '(%s)' % cond
             if A(1) == OpKind.REGISTER:
                 src = self.reg(reg_name(ins.op1_register))
             elif A(1) == OpKind.MEMORY:
                 src = self._read_mem(ins, asm)
             else:
                 src = None
+            src = int_lane(src, width)
             ty = src.ty if (src is not None and src.ty is not None) else (old.ty if old is not None else None)
             kind = src.kind if src is not None else (old.kind if old is not None else '?')
-            if mn == Mnemonic.CMOVE:
-                # exact-klass selection proves the selected value's
-                # runtime type: `dst = (recv.getClass() == typeof(T))
-                # ? recv : dst` selects recv only when its klass IS T
-                # exactly (pointer equality, not `is`). The compared
-                # typeof usage already carries the typedef, so the
-                # merge stamps it (GetChars mi 5769: the decoder proves
-                # Decoder, resolving bits/bitCount/firstByte). Only
-                # plain class rows qualify; anything else keeps the
-                # src/old fallback above.
-                _fl, _fr = (self.flags or (None, None))
-                _rv = getattr(_fl, 'recv', None)
-                if (_fl is not None and _fr is not None
-                        and getattr(_fl, 'kind', None) == 'klass'
-                        and (_fl.text or '').endswith('.getClass()')
-                        and _rv is not None and src is not None
-                        and src.text == _rv.text):
-                    _rty = getattr(_fr, 'ty', None)
-                    if (isinstance(_rty, tuple) and len(_rty) == 2
-                            and ((_rty[1] >> 16) & 0xFF) in (0x11, 0x12)
-                            and 0 <= _rty[0] < len(self.meta.typedefs)
-                            and not self.meta.typedefs[_rty[0]].is_valuetype):
-                        ty = (_rty[0], 0x12 << 16)
-                        kind = 'obj'
-            self.set_reg(dst, self._mk('(%s ? %s : %s)' % (
+            if (mn == Mnemonic.CMOVE and width == 8 and self._flags_mn == Mnemonic.CMP and
+                    self._flags_width == 8 and lhs and lhs.kind == 'klass' and src and lhs.recv is src and
+                    not src._unk and rhs and rhs.kind == 'klass' and not rhs._unk and
+                    old and not old._unk and old.text in ('0', '0L', 'null')):
+                from il2cpp.dec.typechecks import sealed_select
+                selected = sealed_select(self, src, rhs)
+                if selected:
+                    self.set_reg(reg_name(ins.op0_register), selected)
+                    return
+            write_lane(self, ins.op0_register, self._mk('(%s ? %s : %s)' % (
                 cond, src.text if src is not None else '?',
                 old.text if old is not None else '?'), ty, kind))
-            self.flags = None
             return
-        if mn == Mnemonic.XCHG:
-            return
-
-        # --- memory writes ------------------------------------------------
-        if mn in (Mnemonic.MOV,) and A(0) == OpKind.MEMORY:
-            self._write_mem(ins, asm)
-            return
-        if mn in (Mnemonic.MOVSS, Mnemonic.MOVSD, Mnemonic.MOVUPS, Mnemonic.MOVAPS) and A(0) == OpKind.MEMORY:
-            self._write_mem(ins, asm)
+        if mn == Mnemonic.XCHG and A(0) == A(1) == OpKind.REGISTER:
+            left, right = ins.op0_register, ins.op1_register
+            width = _reg_size(left)
+            a = int_lane(self.reg(reg_name(left)), width, left)
+            b = int_lane(self.reg(reg_name(right)), width, right)
+            write_lane(self, left, b)
+            write_lane(self, right, a)
             return
 
-        # ignore the rest silently (leave asm comment if enabled)
+        # Unmodelled register results are unknown. A memory write cannot be
+        # represented by killing a register: report an incomplete body.
+        info = _INFO.info(ins)
+        if any(mem.access in _WRITES for mem in info.used_memory()):
+            raise IncompleteLift('unsupported memory effect at %#x: %s' % (ip, ins))
+        for used in info.used_registers():
+            if used.access in _WRITES:
+                if reg_name(used.register) == 'RSP':
+                    raise IncompleteLift('unsupported stack effect at %#x' % ip)
+                unknown = Expr('unknown', None, '?')
+                unknown._unk = True
+                self.set_reg(reg_name(used.register), unknown)
         if asm:
             self.emit(ip, '', asm)
 
-    def _masked_single_operand(self, a, insns, idx):
+    def _test_flags(self, a, b):
+        if not a or not b:
+            return None
+        if a.text == b.text:
+            return a, Expr('0' if self._test_is_value(a) else 'null', None, 'int')
+        if a.ty and self.il._type_enum(a.ty) == 2 and b.text == '1':
+            return a, Expr('0', None, 'int')
+        value = _bin_txt(a.text, a._prec or _ATOM_PREC, '&', b.text, b._prec or _ATOM_PREC)
+        masked = self._mk(value, _INT_TY, 'int')
+        masked._prec = _BIN_PREC['&']
+        return masked, Expr('0', None, 'int')
+
+    def _masked_scalar_operand(self, a, insns, idx):
         """Use only at the first, destructive scalar arithmetic consumer.
 
         The packed mask stays intact at copies, binds, joins and wider reads.
         One unrelated self-zero may separate producer and consumer (MSVC's
         scheduling in CraneController.Update); it can't observe the value.
         """
-        proof = getattr(self, '_masked_single', None)
+        proof = getattr(self, '_masked_scalar', None)
         if not proof or proof[1] is not a or proof[2] != a.text or idx < 1:
             return a
         ins = insns[idx]
@@ -1479,7 +1559,7 @@ class _InsnMixin:
             prev = insns[idx - 2]
         if prev.ip != proof[0] or prev.op0_register != ins.op0_register:
             return a
-        return Expr(proof[3], _R4_TY, 'float')
+        return Expr(proof[3], a.ty, 'float')
 
     def _bswap_leaf(self, ins, insns):
         """One register copy from an argument, one byte swap, one return.
@@ -1562,7 +1642,17 @@ class _InsnMixin:
             if ins.memory_base != IReg.NONE:
                 return Expr('?addr', None, 'ptr')
             base = Expr('0', None, 'int')   # [idx*s+d] with no base register
+        width = _reg_size(ins.op0_register)
+        arithmetic = base.kind == 'int'
+        result_ty = _LONG_TY if width == 8 and arithmetic else _INT_TY
         idx = self.reg(reg_name(ins.memory_index))
+        if width == 4:
+            base = self._register_field(base, width) or base
+            idx = self._register_field(idx, width) or idx
+            arithmetic = base.kind == 'int'
+        if width == 4 or arithmetic:
+            idx = numeric_lane(idx, width)
+            base = numeric_lane(base, width)
         itxt = idx.text if idx is not None else '?'
         ip = (idx._prec if idx is not None else None) or _ATOM_PREC
         scale = ins.memory_index_scale or 1
@@ -1571,46 +1661,66 @@ class _InsnMixin:
             # x*(1+scale): the same text `imul r, x, 1+scale` would give
             if base.kind != 'ptr':
                 self._hint_tok(idx, _INT_TY)
-            rty = None if base.kind == 'ptr' else _INT_TY
-            fr = _fold_bin(itxt, ip, '*', str(1 + scale), _ATOM_PREC)
+            rty = None if base.kind == 'ptr' else result_ty
+            fr = _fold_bin(itxt, ip, '*', str(1 + scale), _ATOM_PREC, width)
             if fr is not None:
                 txt, prec = fr
             else:
                 txt = _bin_txt(itxt, ip, '*', str(1 + scale), _ATOM_PREC)
                 prec = _BIN_PREC['*']
+            if disp:
+                txt = '%s %s' % (txt, disp_add(disp))
+                prec = _BIN_PREC['+']
             e = self._mk(txt, rty, 'int')
             e._prec = prec
+            if width == 8 and _reg_size(ins.memory_index) == 8:
+                self._record_index(e, idx, 1 + scale, disp)
             return e
-        if base.kind == 'arr':
+        address = None
+        if (base.kind == 'arr' and width == 8 and idx and not idx._unk and not ins.has_segment_prefix
+                and _reg_size(ins.memory_base) == 8 and _reg_size(ins.memory_index) == 8):
             be0, d0 = self._arr_unbias(base, disp)
+            # LEA can form just array + index*stride; a later instruction
+            # supplies the header bias or member offset. Keep the operands.
+            if be0.text.isidentifier():
+                # Length is immutable even if a later call replaces an element.
+                reads = idx.text.replace(be0.text + '.Length', '')
+                if idx._matrix or not self._HEAP_READ.search(reads):
+                    address = (be0, idx, scale, d0)
             fe = self._arr_elem_expr(be0, idx, scale, d0, None)
             if fe is not None:
-                return self._mk('&' + fe.text, fe.ty, 'ptr')
+                e = self._mk('&' + fe.text, fe.ty, 'ptr')
+                e._array_addr = address
+                return e
         bp = base._prec or _ATOM_PREC
         if scale == 1:
             mtxt, mp = itxt, ip
         else:
-            fr = _fold_bin(itxt, ip, '*', str(scale), _ATOM_PREC)
+            fr = _fold_bin(itxt, ip, '*', str(scale), _ATOM_PREC, width)
             if fr is not None:
                 mtxt, mp = fr
             else:
                 mtxt = _bin_txt(itxt, ip, '*', str(scale), _ATOM_PREC)
                 mp = _BIN_PREC['*']
-        fr = _fold_bin(base.text, bp, '+', mtxt, mp)
+        fr = _fold_bin(base.text, bp, '+', mtxt, mp, width)
         if fr is not None:
             txt, prec = fr
         else:
             txt = _bin_txt(base.text, bp, '+', mtxt, mp)
             prec = _BIN_PREC['+']
         if disp:
-            txt = '%s %s' % (txt, disp_add(disp))
+            # Folding 0 + index can expose a lower-precedence expression.
+            txt = '%s %s' % (_term_up(txt) if prec < _BIN_PREC['+'] else txt, disp_add(disp))
             prec = _BIN_PREC['+']
         ptrish = base.kind not in ('int', 'float', '?')
         if not ptrish and idx is not None:
             self._hint_tok(idx, _INT_TY)
-        e = self._mk(txt, base.ty if base.kind == 'arr' else (None if ptrish else _INT_TY),
+        e = self._mk(txt, base.ty if base.kind == 'arr' else (None if ptrish else result_ty),
                      'ptr' if ptrish else 'int')
         e._prec = prec
+        if address:
+            e._array_addr = address
+            e._no_bind = True
         return e
 
     def _arr_unbias(self, be, disp):
@@ -1641,73 +1751,81 @@ class _InsnMixin:
         if m is None or self._ty_kind(ty) != 'arr':
             return None
         head, itxt, s_txt = m.group(1), m.group(2), m.group(3)
-        try:
-            S = int(s_txt, 0)
-        except (ValueError, TypeError):
+        if not itxt or not re.fullmatch(r'\w+', itxt):
             return None
-        k = vb - 0x20
-        if S <= 0 or not (0 <= k < 0x100000) or k % S != 0:
-            return None
-        if k:
-            itxt = '(%s + %d)' % (itxt, k // S)
-        return Expr('%s[%s]' % (head, itxt), self._elem_type(ty), self._ty_kind(self._elem_type(ty)))
+        return self._arr_elem_expr(Expr(head, ty, 'arr'), Expr(itxt, _INT_TY, 'int'),
+                                   int(s_txt), vb, None)
+
+    @staticmethod
+    def _record_index(result, value, scale, disp):
+        """MSVC forms (index + bias) * factor before applying the SIB scale."""
+        if not value or value._unk or value.kind != 'int' or value.ty != _LONG_TY:
+            return
+        terms = getattr(value, '_index_terms', None)
+        if terms:
+            value, factor, bias = terms
+            disp += scale * bias
+            scale *= factor
+        elif not (value.text.isidentifier() or
+                  re.fullmatch(r'unchecked\(\(long\)\(u?int\)\(\w+\)\)', value.text)):
+            return
+        if scale <= 0x10000 and abs(disp) < 0x100000:
+            result._index_terms = value, scale, disp
+
+    @staticmethod
+    def _array_index(index, scale, disp):
+        terms = getattr(index, '_index_terms', None)
+        if terms:
+            index, factor, bias = terms
+            return index, scale * factor, disp + scale * bias
+        return index, scale, disp
 
     def _arr_elem_expr(self, be, ie, scale, disp, size) -> Optional[Expr]:
-        """[arr + i*S + D] as an element access. Multidim indexing multiplies
-        the row stride into the index first, so D-0x20 lands on an element
-        boundary and folds back into the index (the same bias fold jump
-        tables use); a partial offset resolves to a member of a valuetype
-        element (chain offsets carry the 0x10 header). size=None means the
-        caller wants the element's *address* (LEA), not its value."""
-        if ie is None or scale <= 0:
+        """Translate a byte offset into exact SZArray elements. The SIB scale
+        is not necessarily the stride (an unrolled loop may skip elements)."""
+        if (not ie or ie._unk or scale <= 0 or not be.ty or be.ty[1] & (1 << 29)
+                or not _recv_shaped(be.text)):
             return None
-        itxt = ie.text
-        ip = ie._prec or _ATOM_PREC
-        k = sdisp(disp) - 0x20
-        if not (0 <= k < 0x100000):
+        ty = self._elem_type(be.ty)
+        if not ty or ty[1] & (1 << 29):
             return None
-        if k == 0:
-            ety = self._elem_type(be.ty)
-            return Expr('%s[%s]' % (be.text, itxt), ety, self._ty_kind(ety))
-        td_idx = self._td_of(be.ty)
-        if td_idx is not None and self.meta.typedefs[td_idx].is_valuetype \
-                and (size is None or size < scale):
-            chain = self.il.instance_field_chain(td_idx)
-            ent = chain.get(k + 0x10) if chain else None
-            if ent is not None:
-                fty = self.il.types[ent[1]] if 0 <= ent[1] < len(self.il.types) else None
-                return Expr('%s[%s].%s' % (be.text, itxt, ent[0]), fty, 'obj')
-        if k % scale == 0:
-            bias = k // scale
-            fr = _fold_bin(itxt, ip, '+', str(bias), _ATOM_PREC)
-            if fr is not None:
-                txt = fr[0]
+        stride = self.il._sf_field_size(ty, 0)
+        if self.il._type_enum(be.ty) == 0x1d and stride and (scale % stride or sdisp(disp) < 0x20):
+            ie, scale, disp = self._array_index(ie, scale, disp)
+        offset = sdisp(disp) - 0x20
+        if not stride or stride < 0 or not 0 <= offset < 0x100000 or scale % stride:
+            return None
+        if self.il._type_enum(be.ty) == 0x14:
+            if (not ie._matrix or len(ie._matrix) != 3 or ie._matrix[0] is not be or
+                    scale != stride or offset or self.il._array_element_rank(be.ty[0])[1] != 2):
+                return None
+            _, row, column = ie._matrix
+            return self._array_item(be, ty, '%s, %s' % (row.text, column.text), stride, 0, size)
+        text, prec = ie.text, ie._prec or _ATOM_PREC
+        for op, n in (('*', scale // stride), ('+', offset // stride)):
+            if n == (1 if op == '*' else 0):
+                continue
+            folded = _fold_bin(text, prec, op, str(n), _ATOM_PREC)
+            if folded:
+                text, prec = folded
             else:
-                txt = _bin_txt(itxt, ip, '+', str(bias), _ATOM_PREC)
-            ety = self._elem_type(be.ty)
-            return Expr('%s[%s]' % (be.text, txt), ety, self._ty_kind(ety))
-        return None
+                text, prec = _bin_txt(text, prec, op, str(n), _ATOM_PREC), _BIN_PREC[op]
+        return self._array_item(be, ty, text, stride, offset % stride, size)
 
     def _rip_str(self, slot):
         """A string constant whose ADDRESS is taken (`lea reg,[rel wstr]` --
         native-api names, interface strings). Printable + NUL-terminated
-        within 48 bytes; UTF-16LE first (IL2CPP wide strings), then ASCII."""
-        o = self.bin.va2off(slot)
-        if o is None:
+        within 48 wide or 96 narrow characters, including a complete terminator."""
+        d = self.bin.read(slot, 98)
+        if not d:
             return None
-        d = self.bin.d[o:o + 96]
-        if len(d) >= 6 and d[1] == 0 and 0x20 <= d[0] <= 0x7e:
-            chars = []
+        if len(d) >= 8 and d[1] == 0:
             for i in range(0, len(d) - 1, 2):
                 lo, hi = d[i], d[i + 1]
-                if lo == 0 and hi == 0:
+                if lo == hi == 0 and i >= 6:
+                    return meta_lit_repr(d[:i:2].decode('ascii'))
+                if hi or not 0x20 <= lo <= 0x7e:
                     break
-                if hi != 0 or not (0x20 <= lo <= 0x7e):
-                    chars = None
-                    break
-                chars.append(chr(lo))
-            if chars and 3 <= len(chars) <= 48:
-                return meta_lit_repr(''.join(chars))
         cs = self.bin.cstr(slot, 97)
         if cs and 3 <= len(cs) <= 96 and all(0x20 <= ord(ch) <= 0x7e for ch in cs):
             return meta_lit_repr(cs)
@@ -1723,34 +1841,139 @@ class _InsnMixin:
         ('TEST', 2): ('short', 0x06), ('TEST', 4): ('int', 0x08),
     }
 
+    def _byref_value(self, ins):
+        """A complete read/write through an entry byref accesses the parameter itself."""
+        if (not ins.memory_base or ins.memory_index or ins.memory_displacement or ins.has_segment_prefix or
+                _reg_size(ins.memory_base) != 8):
+            return None
+        base = dict.get(self.regs, reg_name(ins.memory_base))
+        if (not base or base.kind != 'byref' or base._unk or not base.text.startswith('&') or
+                not base.ty or not base.ty[1] & (1 << 29)):
+            return None
+        ty = (base.ty[0], base.ty[1] & ~(1 << 29))
+        if self.il._sf_field_size(ty, 0) != MemorySizeExt.size(ins.memory_size):
+            return None
+        return Expr(base.text[1:], ty, self._ty_kind(ty))
+
+    def _cursor_element(self, ins):
+        if (ins.memory_base not in (IReg.NONE, IReg.RIP, IReg.EIP, IReg.RSP, IReg.ESP)
+                and not ins.memory_index and not ins.has_segment_prefix):
+            saved = dict.get(self.regs, reg_name(ins.memory_base))
+            if (saved and not saved._unk and saved.kind == 'lengthptr' and
+                    re.fullmatch(r'&\w+\.Length', saved.text) and not ins.memory_displacement and
+                    _reg_size(ins.memory_base) == 8 and MemorySizeExt.size(ins.memory_size) == 4 and
+                    (ins.mnemonic in (Mnemonic.CMP, Mnemonic.TEST) or
+                     ins.mnemonic == Mnemonic.MOV and ins.op1_kind == OpKind.MEMORY)):
+                return Expr(saved.text[1:], _INT_TY, 'int')
+            address = getattr(saved, '_array_addr', None)
+            if address and _reg_size(ins.memory_base) == 8:
+                base, index, scale, bias = address
+                return self._arr_elem_expr(base, index, scale, bias + sdisp(ins.memory_displacement),
+                                           MemorySizeExt.size(ins.memory_size))
+        cursor = getattr(self, '_cursor_accesses', {}).get(ins.ip)
+        if cursor is not None:
+            reg, array, elem, bias, member = cursor
+            index = self.reg(reg).text
+            if bias:
+                index = '%s %s %d' % (index, '+' if bias > 0 else '-', abs(bias))
+            return Expr(f'{array}[{index}]{member}', elem, self._ty_kind(elem))
+        return None
+
+    def _sample_managed_load(self, ins, value, seq, idx):
+        """A managed field or array read can fault even when its result is
+        overwritten. Keep one evaluation at the load, including across joins.
+        """
+        if (not getattr(self.out, 'block', None) or value.ty[1] & (1 << 29) or '*(' in value.text or
+                getattr(value, '_parts', None) or ins.memory_base in (IReg.RSP, IReg.RIP)):
+            return False
+        base = dict.get(self.regs, reg_name(ins.memory_base))
+        if not base or not self._is_ref_elem(base.ty) or base.kind not in ('obj', 'str', 'arr'):
+            return False
+        if value.kind == 'int':
+            te = self.il._type_enum(value.ty)
+            if te not in range(2, 12) or te == 2 and mask_seed(self, seq, idx, value):
+                return False
+        elif (base.kind != 'arr' or value.kind not in ('str', 'obj') or not value.text.endswith(']') or
+              ins.mnemonic != Mnemonic.MOV or MemorySizeExt.size(ins.memory_size) != 8 or
+              not self._is_ref_elem(value.ty) or value in getattr(self, '_ref_array_elements', ())):
+            return False
+        # Simple getters already perform exactly one read at their return.
+        return not (idx + 1 < len(seq) and seq[idx+1].mnemonic == Mnemonic.RET and
+                    reg_name(ins.op0_register) == getattr(self, '_return_reg', None) == 'RAX' and
+                    not self._caller_is_void())
+
     def _read_mem(self, ins, asm) -> Optional[Expr]:
+        offset = getattr(self, '_byte_offsets', {}).get(ins.ip)
+        if offset:
+            count, array = (dict.get(self.regs, reg) for reg in offset)
+            if (count and not count._unk and count.kind == 'int' and count.text.isidentifier() and
+                    array and not array._unk and array.kind == 'arr' and array.ty and
+                    self.il._type_enum(array.ty) == 0x1d and not array.ty[1] & (1 << 29)):
+                ty = self._elem_type(array.ty)
+                if ty and self._is_ref_elem(ty) and self.il._sf_field_size(ty, 0) == 8:
+                    item = self._array_item(array, ty, '(%s - 32) / 8' % count.text, 8, 0, 8)
+                    return Expr(self._materialize(item, 0), ty, item.kind)
+        cursor = self._cursor_element(ins)
+        if cursor:
+            if (ins.ip in getattr(self, '_cursor_accesses', {}) and
+                    ins.mnemonic in (Mnemonic.MOV, Mnemonic.MOVZX, Mnemonic.MOVSX, Mnemonic.MOVSXD,
+                                     Mnemonic.MOVSS, Mnemonic.MOVSD)):
+                self._bind(cursor)
+            return cursor
+        if ins.memory_displacement == 8 and not ins.memory_index and MemorySizeExt.size(ins.memory_size) == 4:
+            base = dict.get(self.regs, reg_name(ins.memory_base))
+            if (base and not base._unk and base.ty and base.kind == 'obj' and base.text.isidentifier() and
+                    self.il._type_enum(base.ty) == 0x15 and self.il.span_element(base.ty)):
+                return Expr(base.text + '.Length', _INT_TY, 'int')
+        if ins.memory_index or not ins.memory_displacement:
+            from il2cpp.array_origin import checked_span_read
+            read = checked_span_read(self, ins)
+            if read:
+                value = Expr(read[0], read[1], 'int')
+                self._bind(value)
+                return value
         if ins.ip in getattr(self, '_this_reloads', ()):
             return Expr('this', (self._current_td.index, 0x12 << 16), 'obj')
         if ins.memory_base == IReg.RBP:
             param = getattr(self, '_entry_reference_loads', {}).get(ins.ip)
             if param is not None:
                 return Expr(param[0], param[1], self._ty_kind(param[1]))
-        return self._read_mem_raw(ins, asm)
+        if ins.mnemonic in (Mnemonic.MOV, Mnemonic.MOVSX, Mnemonic.MOVSXD, Mnemonic.MOVZX,
+                            Mnemonic.CMP, Mnemonic.TEST, Mnemonic.IMUL, Mnemonic.DIV, Mnemonic.IDIV) or ins.mnemonic in RMW_OPS:
+            part = integer_part(self, ins)
+            if part:
+                return read_part(*part)
+        return self._byref_value(ins) or self._read_mem_raw(ins, asm)
 
-    def _width_mark(self, ins, e):
+    def _width_mark(self, ins, e, *, numeric=False):
         """Fix 134: tag a whole raw deref `*(...)` with the width the
         instruction proves (`(__w_int)*(E + N)`, typed); else `e`."""
         if e is None or e.ty is not None or e.kind != 'ptr':
             return e
         t = e.text or ''
-        if not t.startswith('*(') or not t.endswith(')'):
+        if not t.startswith('*(') or not _outer_parens(t[1:]) or any(c in t for c in ('"', "'", '?')):
             return e
-        depth = 0
-        for k in range(1, len(t)):
-            ch = t[k]
-            if ch == '(':
-                depth += 1
-            elif ch == ')':
-                depth -= 1
-                if depth == 0 and k != len(t) - 1:
-                    return e            # `*(a) + b`: not one deref
-        if '"' in t or "'" in t or '?' in t:
-            return e
+        if numeric:
+            width = MemorySizeExt.size(ins.memory_size)
+            if ins.mnemonic in _WIDE_FLOAT_MN or ins.mnemonic in (
+                    Mnemonic.MOVSS, Mnemonic.MOVSD, Mnemonic.COMISD, Mnemonic.COMISS,
+                    Mnemonic.UCOMISD, Mnemonic.UCOMISS, Mnemonic.SQRTSD, Mnemonic.SQRTSS,
+                    Mnemonic.CVTTSS2SI, Mnemonic.CVTTSD2SI):
+                if width == 4:
+                    return Expr('(__w_float)' + t, _R4_TY, 'float')
+                if width == 8:
+                    return Expr('(__w_double)' + t, _R8_TY, 'float')
+            if ins.mnemonic in (Mnemonic.MOV, Mnemonic.CMP, Mnemonic.TEST, Mnemonic.ADD, Mnemonic.SUB,
+                                Mnemonic.IMUL, Mnemonic.MUL, Mnemonic.IDIV, Mnemonic.DIV, Mnemonic.XOR,
+                                Mnemonic.AND, Mnemonic.OR, Mnemonic.ADC, Mnemonic.SBB):
+                if width == 8:
+                    return Expr('(__w_long)' + t, _LONG_TY, 'int')
+                if width == 4:
+                    return Expr('(__w_int)' + t, _INT_TY, 'int')
+                if width == 2:
+                    return Expr('(__w_short)' + t, (0, 6 << 16), 'int')
+                if width == 1:
+                    return Expr(t, (0, 5 << 16), 'int')
         name = _MN_NAME.get(ins.mnemonic)
         if name in ('MOV', 'MOVZX', 'MOVSX', 'MOVSXD'):
             if ins.op_kind(0) != OpKind.REGISTER or _reg_size(ins.op0_register) not in (2, 4, 8):
@@ -1765,38 +1988,46 @@ class _InsnMixin:
             return e
         return Expr('(__w_%s)%s' % (w[0], t), (0, w[1] << 16), 'int')
 
-    def _note_cast_narrow(self, ins, be) -> None:
-        """fix 140: the inlined castclass / isinst hierarchy test
-        `cmp [K.typeHierarchy + depth*8 - 8], typeof(T)` (after the
-        `K.typeHierarchyDepth < T.typeHierarchyDepth` pre-check). On the
-        fall-through arm the object K was read from IS a T; failing arms
-        end in the noreturn cast throw (or the null of `as`), so a later
-        unresolved vtable dispatch on that object may resolve through T.
-        Recorded by the object's text; consumed only by VIRT_CALL slot
-        resolution when the receiver's own type names no slot."""
-        try:
-            if be is None or be.kind != 'klass' or not isinstance(be.ty, tuple):
-                return
-            if ins.memory_index == IReg.NONE or ins.memory_index_scale != 8 \
-                    or ins.memory_base == IReg.NONE:
-                return
-            d = ins.memory_displacement
-            if d not in (-8, 0xFFFFFFF8, 0xFFFFFFFFFFFFFFF8):
-                return
-            # uncounted read: a counted one would bind the hierarchy
-            # pointer to a temp (the check itself already consumed it)
-            hb = dict.get(self.regs, reg_name(ins.memory_base))
-            if hb is None or hb.kind != 'kmember' \
-                    or not (hb.text or '').endswith('.typeHierarchy'):
-                return
-            ob = getattr(hb, '_hobj', None)
-            if ob is None or not ob.text:
-                return
-            if not hasattr(self, '_cast_narrow') or self._cast_narrow is None:
-                self._cast_narrow = {}
-            self._cast_narrow[ob.text] = be.ty
-        except Exception:
-            return
+    @staticmethod
+    def _usage_value(usg):
+        ty = usg.get('type')
+        k = usg['kind']
+        if k == 5:
+            return Expr(usg.get('text', '?'), None, 'str')
+        if k == 2:
+            # A RuntimeTypeHandle contains the Il2CppType*, never an Il2CppClass*.
+            name = usg.get('text', '?')
+            if ty and ty[1] & (1 << 29):
+                name += '.MakeByRefType()'
+            return Expr(name + '.TypeHandle', None, 'usage')
+        if k == 1:
+            e = Expr(usg.get('text', '?'), ty, 'klass')
+            if usg.get('td') is not None:
+                e._td = usg['td']
+            return e
+        # fix 66: an icall thunk cell holds the NATIVE function
+        # pointer for `Type::Method`, resolved once from the
+        # signature string that fills it (scan_icall_cache).  A
+        # call through it IS a call to that managed method, so
+        # hand `_call` the identity: the `fptr` kind drops the
+        # `/*indirect*/` marker and `_mi` puts the site on the
+        # ordinary resolved-call path.  Gated on the signature
+        # having actually resolved -- an unresolved one keeps the
+        # honest `Type.Method() /*indirect*/(...)` render.
+        if k == 3 and usg.get('icall') \
+                and usg.get('method') is not None:
+            e = Expr(usg.get('text', '?'), None, 'fptr')
+            e._mi = usg['method']
+            return e
+        e = Expr(usg.get('text', '?'), ty, 'obj')
+        if k == 4 and 'field' in usg:
+            e.kind, e._field = 'fieldinfo', usg['field']
+        elif k == 6:
+            e._usg_idx = usg['idx']
+        elif k == 3 and usg.get('method') is not None:
+            e.kind = 'methodinfo'
+            e._mi = usg['method']
+        return e
 
     def _read_mem_raw(self, ins, asm) -> Optional[Expr]:
         if hasattr(self.il, '_sf_field_size'):
@@ -1805,80 +2036,41 @@ class _InsnMixin:
                 return packed
         if ins.memory_base == IReg.RIP:
             slot = ins.ip_rel_memory_address
-            usg = self.il.decode_slot(slot)
-            if usg:
-                ty = usg.get('type')
-                k = usg['kind']
-                if k == 5:
-                    return Expr(usg.get('text', '?'), None, 'str')
-                if k in (1, 2):
-                    e = Expr(usg.get('text', '?'), ty, 'klass')
-                    if usg.get('td') is not None:
-                        e._td = usg['td']
-                    return e
-                # fix 66: an icall thunk cell holds the NATIVE function
-                # pointer for `Type::Method`, resolved once from the
-                # signature string that fills it (scan_icall_cache).  A
-                # call through it IS a call to that managed method, so
-                # hand `_call` the identity: the `fptr` kind drops the
-                # `/*indirect*/` marker and `_mi` puts the site on the
-                # ordinary resolved-call path.  Gated on the signature
-                # having actually resolved -- an unresolved one keeps the
-                # honest `Type.Method() /*indirect*/(...)` render.
-                if k == 3 and usg.get('icall') \
-                        and usg.get('method') is not None:
-                    e = Expr(usg.get('text', '?'), None, 'fptr')
-                    e._mi = usg['method']
-                    return e
-                e = Expr(usg.get('text', '?'), ty, 'obj')
-                if k == 6:
-                    e._usg_idx = usg['idx']
-                elif k == 3 and usg.get('method') is not None:
-                    e.kind = 'methodinfo'
-                    e._mi = usg['method']
-                return e
-            q = self.bin.qword(slot)
-            if q is not None and self.bin.is_exec_va(q):
-                return Expr('fnptr_%x' % q, None, 'fptr')
-            if q is not None and self.bin.valid_va(q):
-                cs = self.bin.cstr(q, 64)
-                if cs and len(cs) > 2:
-                    return Expr(meta_lit_repr(cs), None, 'str')
-            # constant pool loads: render the raw constant. memory_size is
-            # iced's MemorySize *enum* (UINT32=3, UINT64=5, FLOAT32=29,
-            # FLOAT64=30, PACKED128_FLOAT32=74) -- byte counts never occur,
-            # so the old `in (4, 8)` check matched nothing and every pool
-            # constant rendered as data_NNN
             msz = ins.memory_size
-            if msz in (3, 5, 29, 30, 74) \
-                    and not (q and (q & 1) and (q >> 32) == 0):
-                o = self.bin.va2off(slot)
-                if o is not None:
-                    if msz == 29:
-                        fv = struct.unpack_from('<f', self.bin.d, o)[0]
-                        scalar = Expr(repr_f32(fv), None, 'float')
-                        # byte provenance for float-lane readers
-                        # (67525): mirrors the PACKED128 _bytes
-                        # attach below; integer consumers never
-                        # call _piece_value, and expected=None
-                        # still returns None there.
-                        scalar._bytes = bytes(self.bin.d[o:o + 4])
+            usg = self.il.decode_slot(slot) if msz == MemorySize.UINT64 else None
+            if usg:
+                return self._usage_value(usg)
+            # A global's initial bytes are not a constant; a narrow load never
+            # consumes its neighbour as the upper half of a metadata pointer.
+            if msz in (MemorySize.UINT32, MemorySize.UINT64, MemorySize.FLOAT32,
+                       MemorySize.FLOAT64, MemorySize.PACKED128_FLOAT32, MemorySize.PACKED128_FLOAT64):
+                width = MemorySizeExt.size(msz)
+                data = self.bin.read(slot, width)
+                if data and len(data) == width and not any(
+                        s.chars & 0x80000000 and s.addr <= slot < s.addr + (s.size or s.rawsize)
+                        for s in self.bin.sections):
+                    if msz == MemorySize.UINT32:
+                        return Expr(str(struct.unpack('<i', data)[0]), _INT_TY, 'int')
+                    if msz == MemorySize.UINT64:
+                        q = int.from_bytes(data, 'little')
+                        if self.bin.is_exec_va(q):
+                            return Expr('fnptr_%x' % q, None, 'fptr')
+                        if not self.bin.valid_va(q):
+                            return Expr(str(signed_value(q, 8)), _LONG_TY, 'int')
+                        cs = self.bin.cstr(q, 64)
+                        if cs and len(cs) > 2:
+                            return Expr(meta_lit_repr(cs), None, 'str')
+                    else:
+                        if msz == MemorySize.FLOAT32:
+                            text = repr_f32(struct.unpack('<f', data)[0])
+                        elif msz == MemorySize.FLOAT64:
+                            text = repr_f64(struct.unpack('<d', data)[0])
+                        else:
+                            a, b = struct.unpack_from('<2f', data)
+                            text = '(float2)(%s, %s)' % (repr_f32(a), repr_f32(b))
+                        scalar = Expr(text, None, 'float')
+                        scalar._bytes = bytes(data)
                         return scalar
-                    if msz == 74:
-                        f1, f2 = struct.unpack_from('<2f', self.bin.d, o)
-                        value = Expr('(float2)(%s, %s)' % (repr_f32(f1), repr_f32(f2)),
-                                     None, 'float')
-                        value._bytes = bytes(self.bin.d[o:o + 16])
-                        return value
-                    if msz == 3:
-                        return Expr(str(struct.unpack_from('<I', self.bin.d, o)[0]),
-                                    None, 'int')
-                    if msz == 5 and (q == 0 or not self.bin.valid_va(q)):
-                        return Expr('%#x' % q, None, 'int')
-                    dv = struct.unpack_from('<d', self.bin.d, o)[0]
-                    dscalar = Expr(repr_f64(dv), None, 'float')
-                    dscalar._bytes = bytes(self.bin.d[o:o + 8])
-                    return dscalar
             return Expr('data_%x' % slot, None, 'ptr')
         base = reg_name(ins.memory_base) if ins.memory_base != IReg.NONE else None
         idxr = reg_name(ins.memory_index) if ins.memory_index != IReg.NONE else None
@@ -1887,12 +2079,8 @@ class _InsnMixin:
         # ask MemorySizeExt for the true width (an unknown/unmapped
         # size keeps the old 8-byte default).
         size = MemorySizeExt.size(ins.memory_size) or 8
-        _cbe = self.reg(base) if base and base != 'RBP' else None
-        _caddr = self._stack_address(ins) \
-            if _cbe is not None and getattr(_cbe, '_stack_offset', None) is not None \
-            and idxr is None else None
-        if ((base == 'RSP' or (base == 'RBP' and self._rbp_is_frame()))
-                and idxr is None) or _caddr is not None:
+        _caddr = self._stack_address(ins) if base and idxr is None else None
+        if _caddr is not None or base == 'RBP' and idxr is None and self._rbp_is_frame():
             # loads through an RSP-copy register key the slot by absolute
             # address so [copy+N] aliases [rsp+M] of the same home; the
             # RSP-path key is identical to today's.
@@ -1906,22 +2094,19 @@ class _InsnMixin:
             # follow the same entry mapping (float/arr/obj/int).
             sty = self.slot_types.get(var)
             if sty is not None:
-                sbits = sty[1] if isinstance(sty, tuple) and len(sty) == 2 else 0
-                ste = (sbits >> 16) & 0xFF
-                if ste in (0x0c, 0x0d) and not ((sbits >> 29) & 1):
-                    skind = 'float'
-                elif ste in (0x1d, 0x14):
-                    skind = 'arr'
-                elif ste >= 0x10:
-                    skind = 'obj'
-                else:
-                    skind = 'int'
-                return Expr(var, sty, skind)
+                if sty[1] & (1 << 29) and size == 8:
+                    return Expr('&' + var, sty, 'byref')
+                entry = getattr(self, 'stack_values', {}).get(var)
+                if getattr(entry, '_byval_addr', False) and entry.text == var and entry.ty == sty:
+                    return self._copy_expr(entry) if size == 8 else self._unknown_register()
+                return Expr(var, sty, self._ty_kind(sty))
             return Expr(var, None, 'local')
-        if base is None and idxr is not None:
-            ie = self.reg(idxr)
-            return Expr('*(%s %s)' % (ie.text if ie else '?', disp_add(disp)), None, 'ptr')
-        be = self.reg(base) if base else None
+        if ins.mnemonic == Mnemonic.MOV and disp >= KLASS_VTABLE and not idxr:
+            entry = self._vtable_entry(ins)
+            if entry:
+                return entry
+        # SIB with no base still uses the full scaled index and displacement.
+        be = self.reg(base) if base else Expr('0', None, 'ptr')
         if be is not None and getattr(be, '_stack_offset', None) is not None and idxr is not None \
                 and base != 'RBP':
             # index arithmetic on a frame copy: the honest unknown-base shape.
@@ -1976,20 +2161,16 @@ class _InsnMixin:
                     return fe
             # scaled index in the BASE slot, array in the INDEX slot
             # (`imul r,idx,S; ... [r + arr + D]`): roles swap
-            if be.kind == 'int' and ie is not None and ie.kind == 'arr':
+            if scale == 1 and be.kind == 'int' and ie is not None and ie.kind == 'arr':
                 be0, d0 = self._arr_unbias(ie, disp)
                 fe = self._arr_elem_expr(be0, be, 1, d0, size)
                 if fe is not None:
                     return fe
-            if be.kind == 'ptr' and be.text.startswith('&data_'):
-                try:
-                    tab = int(be.text[6:], 16)
-                    self._last_tabread = (tab, ie, scale, disp)
-                except ValueError:
-                    pass
-            return self._mk('*(%s + %s*%d %s)' % (
+            raw = Expr('*(%s + %s*%d %s)' % (
                 _term_up(be.text), _term_up(ie.text, mul=True) if ie else '?',
                 scale, disp_add(disp)), None, 'ptr')
+            marked = self._width_mark(ins, raw, numeric=True)
+            return self._mk(marked.text, marked.ty, marked.kind)
         if be is None:
             return Expr('mem_%x' % disp, None, 'ptr')
         bound=getattr(self,'_length_bounds',{}).get(ins.ip)
@@ -2005,22 +2186,30 @@ class _InsnMixin:
             # A call returning string can carry the GPR kind 'int'. The
             # dword at this offset is its length, not a raw byte-pointer read.
             return Expr('%s.Length' % _recv_fold(be.text), _INT_TY, 'int')
+        if (disp == 0x10 and size == 8 and not ins.has_segment_prefix and
+                _reg_size(ins.memory_base) == 8):
+            if (be.kind == 'arr' and be.ty and self.il._type_enum(be.ty) == 0x14 and
+                    not be.ty[1] & (1 << 29) and self.il._array_element_rank(be.ty[0])[1] == 2):
+                bounds = Expr('*(%s + 0x10)' % be.text, None, 'bounds', be)
+                bounds._matrix = (be,)
+                bounds._no_bind = True
+                return bounds
+            if be.kind == 'bounds' and be.recv:
+                length = Expr('(long)%s.GetLength(1)' % _recv_fold(be.recv.text), _LONG_TY, 'int')
+                length._matrix = (be.recv,)
+                return length
         fe = self._field_expr(be, disp, size, elem_fold=True)
-        # fix 134: field-form raw reads spell their native width; arrays
-        # and strings keep the raw text later passes fold (`.Length`)
-        if be.kind not in ('arr', 'str') and _W134_BASE_RX.match(be.text or '') and not (
-                isinstance(be.ty, tuple) and len(be.ty) == 2
-                and ((be.ty[1] >> 16) & 0xFF) in (0x0e, 0x14, 0x1d)):
-            try:
-                fe = self._width_mark(ins, fe)
-            except Exception:
-                pass
+        if not base or ins.mnemonic == Mnemonic.IMUL or be.ty and self.il._type_enum(be.ty) == 0x0f:
+            return self._width_mark(ins, fe, numeric=True)
+        if be.kind not in ('arr', 'str') and _W134_BASE_RX.fullmatch(be.text or ''):
+            return self._width_mark(ins, fe)
         return fe
 
     def _mem_lvalue(self, ins) -> Optional[str]:
         """Assignable text for a memory destination, or None when the write is
         runtime bookkeeping that should not appear in the body."""
         self._lv_ty = None
+        self._lv_parts = None
         # fix 102: native width + (base, disp) parts for a raw
         # `*(...)` lvalue, so _write_mem/_rmw_mem can render a
         # width-preserving cast. Bookkeeping keeps raw text.
@@ -2029,15 +2218,13 @@ class _InsnMixin:
         self._lv_width = None
         self._lv_raw_parts = None
         self._lv_raw_idx = None
+        ref = self._cursor_element(ins) or self._byref_value(ins)
+        if ref:
+            self._lv_ty = ref.ty
+            return ref.text
         if ins.memory_base == IReg.RIP:
-            slot = ins.ip_rel_memory_address
-            q = self.bin.qword(slot)
-            usg = self.il.decode_slot(slot)
-            if usg is not None and usg.get('kind') == 3:
-                return None            # icall cache fill -- runtime bookkeeping
-            if ins.memory_size == 1 and (q is None or q == 0):
-                return None            # per-method initialized flag byte
-            return 'data_%x' % slot
+            # Proven flag and icall fills were already removed by runtime_guards.
+            return 'data_%x' % ins.ip_rel_memory_address
         base = reg_name(ins.memory_base) if ins.memory_base != IReg.NONE else None
         idxr = reg_name(ins.memory_index) if ins.memory_index != IReg.NONE else None
         disp = ins.memory_displacement
@@ -2045,16 +2232,12 @@ class _InsnMixin:
         # ask MemorySizeExt for the true width (an unknown/unmapped
         # size keeps the old 8-byte default).
         size = MemorySizeExt.size(ins.memory_size) or 8
-        _cbe = self.reg(base) if base and base != 'RBP' else None
-        _caddr = self._stack_address(ins) \
-            if _cbe is not None and getattr(_cbe, '_stack_offset', None) is not None \
-            and idxr is None else None
-        if ((base == 'RSP' or (base == 'RBP' and self._rbp_is_frame()))
-                and idxr is None) or _caddr is not None:
+        _caddr = self._stack_address(ins) if base and idxr is None else None
+        if _caddr is not None or base == 'RBP' and idxr is None and self._rbp_is_frame():
             # stores through an RSP-copy register key the slot by absolute
             # address (same aliasing as the load path); RSP-key identical.
             return self.slot_var(disp) if _caddr is None else self.slot_var(_caddr - self.rsp_delta)
-        be = self.reg(base) if base else None
+        be = self.reg(base) if base else Expr('0', None, 'ptr')
         if be is None:
             return 'mem[%d]' % sdisp(disp)
         if be is not None and getattr(be, '_stack_offset', None) is not None and idxr is not None \
@@ -2062,15 +2245,16 @@ class _InsnMixin:
             # indexed store through a frame copy: unknown-base shape.
             return 'mem[%d]' % sdisp(disp)
         if be.kind == 'klass':
-            return None                # static/klass bookkeeping
+            return None
         if idxr is not None:
             ie = self.reg(idxr)
-            if (ins.memory_index_scale or 1) == 1 and be.kind == 'int' \
+            scale = ins.memory_index_scale or 1
+            if scale == 1 and be.kind == 'int' \
                     and ie is not None and ie.kind == 'ptr' \
                     and self._is_byte_ptr_ty(ie.ty):
                 # same cursor-as-index swap as the load path.
                 be, ie = ie, be
-            if be.kind == 'int' and ie is not None and ie.kind == 'arr':
+            if scale == 1 and be.kind == 'int' and ie is not None and ie.kind == 'arr':
                 # scaled index in the BASE slot, array in the INDEX
                 # slot -- swap roles before the element fold
                 be0, d0 = self._arr_unbias(ie, disp)
@@ -2079,19 +2263,27 @@ class _InsnMixin:
                     self._lv_ty = fe.ty
                     return fe.text
             if be.kind == 'arr':
-                fe = self._arr_elem_expr(be, ie, ins.memory_index_scale or 1, disp, size)
+                be0, d0 = self._arr_unbias(be, disp)
+                fe = self._arr_elem_expr(be0, ie, scale, d0, size)
                 if fe is not None:
                     self._lv_ty = fe.ty
                     return fe.text
             itxt = ie.text if ie else '?'
-            scale = ins.memory_index_scale or 1
             self._lv_width = MemorySizeExt.size(ins.memory_size)
             self._lv_raw_parts = (be.text, disp_add(disp))
             self._lv_raw_idx = (itxt, scale)
             return '*(%s + %s*%d %s)' % (_term_up(be.text), _term_up(itxt, mul=True), scale, disp_add(disp))
-        fe = self._field_expr(be, disp, size)
+        region = self._value_region(be, sdisp(disp), size)
+        if region is not None:
+            if region.kind != 'bits':
+                self._lv_ty = region.ty
+                return region.text
+            self._lv_parts = getattr(region, "_parts", None)
+            self._lv_width, self._lv_raw_parts = size, (be.text, disp_add(disp))
+            return '*(%s %s)' % (be.text, disp_add(disp))
+        fe = self._field_expr(be, disp, size, elem_fold=be.kind == 'arr')
         if fe.kind == 'klass' and fe.text.endswith('.getClass()'):
-            return None            # object-header klass store -- bookkeeping
+            return None
         if be.kind == 'arr' and disp >= 0x20:
             # `_field_expr` already decided: a stride-verified element
             # access (possibly with a primitive-kind element, which the
@@ -2119,58 +2311,131 @@ class _InsnMixin:
         self._lv_raw_parts = (be.text, disp_add(disp))
         return '*(%s %s)' % (be.text, disp_add(disp))
 
-    def _coalesced_bool_store(self, ins, asm):
-        """Split a constant store only when every byte is a named Boolean.
+    def _store_value_region(self, ins, asm, lv, width):
+        """Copy all proved fields before overwriting an alias, or clear a whole struct."""
+        parts = self._lv_parts
+        if not parts and (not self._lv_ty or self.il._type_enum(self._lv_ty) != 17 or width != 16):
+            return False
+        if ins.op1_kind == OpKind.REGISTER:
+            reg = reg_name(ins.op1_register)
+            src = dict.get(self.regs, reg)
+            if not src or src._unk:
+                return False
+            zero = self._zero_bits(src, width)
+        elif ins.op1_kind in IMM_OPS and imm_of(ins) == 0:
+            zero = True
+        else:
+            return False
+        if not parts:
+            if (not zero or self._lv_ty[1] & (1 << 29) or
+                    self.il._sf_field_size(self._lv_ty, 0) != width):
+                return False
+            self._kill_stale(lv)
+            self.emit(ins.ip, lv + ' = default;', asm)
+            return True
+        if not zero:
+            for off, field, _, n in parts:
+                v = self._piece_value(src, off, n, field.ty)
+                if not v or v._unk or v.text in ('', '_', '?', 'unknown'):
+                    return False
+        for _, field, _, _ in parts:
+            self._kill_stale(field.text)
+        for off, field, _, n in parts:
+            value = 'default' if zero else self._piece_value(dict.get(self.regs, reg), off, n, field.ty).text
+            self.emit(ins.ip, '%s = %s;' % (field.text, value), asm)
+        return True
 
-        MSVC combines adjacent fields into word/dword/qword stores. The
-        immediate 0x0101 means *two* true fields, not one unknown/257 value.
-        Require exact, non-overlapping metadata coverage and canonical 0/1
-        bytes; mixed fields, padding, unknown layouts and indexed writes
-        deliberately keep a width-preserving raw store instead.
-        """
-        if ins.mnemonic != Mnemonic.MOV or ins.op1_kind not in IMM_OPS:
+    def _zero_return_fields(self, ins, asm):
+        """A packed zero store can cover several complete fields of an sret buffer."""
+        if (not self.slot_types.get('__ret') or ins.memory_index or ins.has_segment_prefix or
+                ins.op1_kind != OpKind.REGISTER):
             return False
+        buf = dict.get(self.regs, reg_name(ins.memory_base))
+        if not buf or buf.text != '&__ret' or buf.ty != self.slot_types['__ret']:
+            return False
+        src = dict.get(self.regs, reg_name(ins.op1_register))
         width = MemorySizeExt.size(ins.memory_size)
-        if width not in (2, 4, 8) or ins.memory_index != IReg.NONE:
+        if width not in (8, 16) or not self._zero_bits(src, width):
             return False
-        if ins.memory_base in (IReg.NONE, IReg.RIP, IReg.RSP, IReg.RBP):
+        td = self._td_of(buf.ty)
+        if td is None or self.il._type_enum(buf.ty) != 0x16:
             return False
-        # Proof reads must not increment the use-binding register counter.
+        fields = self.il.instance_field_chain(td) or {}
+        if set(fields) != {16, 24, 32} or any(self.il._sf_field_size(self.il.types[ti], 0) != 8
+                                              for _, ti in fields.values()):
+            return False
+        start = sdisp(ins.memory_displacement) + 16
+        if start not in fields or start + width > 40:
+            return False
+        for off in range(start, start + width, 8):
+            field = '__ret.' + fields[off][0]
+            self._kill_stale(field)
+            self.emit(ins.ip, field + ' = default;', asm)
+        return True
+
+    def _packed_field_store(self, ins, asm, width):
+        """Split a known bit pattern only across complete, non-overlapping scalar fields."""
+        if (ins.mnemonic != Mnemonic.MOV or ins.memory_index or ins.has_segment_prefix or
+                ins.memory_base in (IReg.NONE, IReg.RIP, IReg.RSP, IReg.RBP)):
+            return False
+        if ins.op1_kind in IMM_OPS:
+            value = imm_of(ins)
+        elif ins.op1_kind == OpKind.REGISTER:
+            src = dict.get(self.regs, reg_name(ins.op1_register))
+            value = _int_lit(src.text) if src and not src._unk and src.kind == 'int' else None
+        else:
+            return False
         be = dict.get(self.regs, reg_name(ins.memory_base))
-        if be is None or be.kind not in ('obj', 'local'):
+        if value is None or not be or be._unk or be.kind not in ('obj', 'local'):
             return False
-        ty = be.ty or self._type_hints.get(be.text) or self.slot_types.get(be.text)
-        ti = self._td_of(ty)
+        ti = self._td_of(be.ty or self._type_hints.get(be.text) or self.slot_types.get(be.text))
         if ti is None:
             return False
         td = self.meta.typedefs[ti]
-        if getattr(td, 'flags', 0) & 0x18 == 0x10:  # explicit/overlapping layout
+        if getattr(td, 'flags', 0) & 0x18 == 0x10:
             return False
-        chain = self.il.instance_field_chain(ti)
-        offset = sdisp(ins.memory_displacement) + (0x10 if td.is_valuetype else 0)
-        value = imm_of(ins, 1) & ((1 << (width * 8)) - 1)
-        fields = []
-        for i in range(width):
-            ent = chain.get(offset + i) if chain else None
-            if ent is None or not 0 <= ent[1] < len(self.il.types):
+        chain = self.il.instance_field_chain(ti) or {}
+        offset = sdisp(ins.memory_displacement) + (16 if td.is_valuetype else 0)
+        fields, used = [], 0
+        while used < width:
+            pos = offset + used
+            ent = chain.get(pos)
+            if not ent or not 0 <= ent[1] < len(self.il.types):
                 return False
-            fty = self.il.types[ent[1]]
-            byte = (value >> (8 * i)) & 0xFF
-            if self.il._type_enum(fty) != 0x02 or (fty[1] >> 29) & 1 or byte not in (0, 1):
+            ty = self.il.types[ent[1]]
+            te = self.il._type_enum(ty)
+            storage = enum_storage(self, ty) if te == 0x11 else te
+            size = 1 if te == 2 else _INT_SIZE.get(storage)
+            if (not size or ty[1] & (1 << 29) or used + size > width or
+                    any(p in chain for p in range(pos + 1, pos + size))):
                 return False
-            fields.append((ent[0], 'true' if byte else 'false'))
-        if len({name for name, _ in fields}) != width:
+            bits = (value >> (used * 8)) & ((1 << (size * 8)) - 1)
+            if te == 2 and bits > 1:
+                return False
+            literal = "'\\u%04x'" % bits if te == 3 else self._fimm(str(bits), ty)
+            if te == 0x11:
+                if self.il._sf_field_size(ty, 0) != size:
+                    return False
+                n = signed_value(bits, size) if storage in (4, 6, 8, 10) else bits
+                literal = self._fimm(str(n), ty)
+                if n and literal == str(n):
+                    literal = 'unchecked((%s)(%d))' % (self.il.type_name(ty), n)
+            fields.append((pos, ent[0], literal))
+            used += size
+        if len(fields) < 2 or len({name for _, name, _ in fields}) != len(fields):
             return False
-        # The base appears once per recovered field store. Bind any live
-        # expression before rendering, so an allocation/call is not repeated.
-        for _ in range(width - 1):
+        for _ in range(len(fields) - 1):
             self._note_use(be)
-        stores = [('%s.%s' % (_recv_fold(be.text), name), value)
-                  for name, value in fields]
+        stores = []
+        for pos, name, literal in fields:
+            receiver = self._field_receiver(be.text, ti, pos)
+            if receiver is None:
+                return False
+            stores.append((receiver + '.' + name, literal))
         for lv, _ in stores:
             self._kill_stale(lv)
-        for lv, value in stores:
-            self.emit(ins.ip, '%s = %s;' % (lv, value), asm)
+        for lv, literal in stores:
+            self.emit(ins.ip, '%s = %s;' % (lv, literal), asm)
         return True
 
     _WIDE_SIGNED = {2: 'short', 4: 'int', 8: 'long'}
@@ -2340,18 +2605,17 @@ class _InsnMixin:
         if ins.op_kind(1) == OpKind.REGISTER:
             se = dict.get(self.regs, reg_name(ins.op1_register))
             src_ty = se.ty if se is not None else None
-        cast = self._wide_src_cast(getattr(self, '_lv_width', None), st, src_ty)
-        if cast is None:
-            return None
-        idx = getattr(self, '_lv_raw_idx', None)
+        cast = self._wide_src_cast(self._lv_width, st, src_ty)
+        return (self._raw_target(cast), st) if cast else None
+
+    def _raw_target(self, cast):
+        """Address in bytes before applying the native width, including for RMW."""
+        base, disp = self._lv_raw_parts
+        address = '(byte*)' + _term_up(base)
+        idx = self._lv_raw_idx
         if idx is not None:
-            # fix 124: cast AFTER the byte-addressed sum -- `(T*)E + N`
-            # scales N by sizeof(T) (0x18 on float* is byte 0x60).
-            return '((%s*)((byte*)%s + %s*%d %s))[0]' % (
-                cast, _term_up(parts[0]), _term_up(idx[0], mul=True),
-                idx[1], parts[1]), st
-        # fix 124: byte-addressed displacement, then the width cast.
-        return '((%s*)((byte*)%s %s))[0]' % (cast, parts[0], parts[1]), st
+            address += ' + %s*%d' % (_term_up(idx[0], mul=True), idx[1])
+        return '((%s*)(%s %s))[0]' % (cast, address, disp)
 
     def _wide_rmw_disp(self, ins, lv, op, src):
         """Wide display lvalue for one raw RMW store, else None. -- fix 102"""
@@ -2367,22 +2631,16 @@ class _InsnMixin:
             if ins.op_kind(1) == OpKind.REGISTER:
                 se = dict.get(self.regs, reg_name(ins.op1_register))
                 src_ty = se.ty if se is not None else None
-        cast = self._wide_rmw_cast(getattr(self, '_lv_width', None), ins.mnemonic,
-                                   strip_outer(src), src_ty)
-        if cast is None:
-            return None
-        idx = getattr(self, '_lv_raw_idx', None)
-        if idx is not None:
-            # fix 124: cast AFTER the byte-addressed sum -- `(T*)E + N`
-            # scales N by sizeof(T) (0x18 on float* is byte 0x60).
-            return '((%s*)((byte*)%s + %s*%d %s))[0]' % (
-                cast, _term_up(parts[0]), _term_up(idx[0], mul=True),
-                idx[1], parts[1])
-        # fix 124: byte-addressed displacement, then the width cast.
-        return '((%s*)((byte*)%s %s))[0]' % (cast, parts[0], parts[1])
+        if self._lv_width in (1, 2):
+            # C# promotes byte and short arithmetic to int. Narrow explicitly
+            # at the write, after evaluating the operation at its native address.
+            self._lv_ty = (0, (5 if self._lv_width == 1 else 6) << 16)
+            return lv if self._lv_width == 1 else self._raw_target('short')
+        cast = self._wide_rmw_cast(self._lv_width, ins.mnemonic, strip_outer(src), src_ty)
+        return self._raw_target(cast) if cast else None
 
     def _wide_raw_lvalue(self, ins, width):
-        """Keep the complete native write when a Boolean blob cannot split."""
+        """Keep the complete native write when a packed store cannot split."""
         be = self.reg(reg_name(ins.memory_base)) if ins.memory_base != IReg.NONE else None
         base = _term_up(be.text) if be is not None else 'unknown'
         address = '(byte*)%s' % base
@@ -2394,50 +2652,93 @@ class _InsnMixin:
         unsigned_type = {2: 'ushort', 4: 'uint', 8: 'ulong'}[width]
         return '((%s*)(%s))[0]' % (unsigned_type, address)
 
-    def _write_mem(self, ins, asm):
-        if hasattr(self.il, '_sf_field_size'):
-            address = self._stack_address(ins)
-            if address is not None:
-                value = None
-                if ins.op_kind(1) == OpKind.REGISTER:
-                    value = self.reg(reg_name(ins.op1_register))
-                elif ins.op_kind(1) in IMM_OPS:
-                    value = Expr(str(imm_of(ins, 1)), None, 'int')
-                self._stack_store(address, MemorySizeExt.size(ins.memory_size), value)
+    def _write_mem(self, ins, asm, *, predicate=None):
+        address = self._stack_address(ins) if hasattr(self.il, '_sf_field_size') else None
         lv = self._mem_lvalue(ins)
         if lv is None:
-            if self.asm_comments and asm:
-                self.emit(ins.ip, '', asm)
-            return
-        if self._coalesced_bool_store(ins, asm):
+            raise IncompleteLift('unresolved memory store at %#x' % ins.ip)
+        if self._zero_return_fields(ins, asm):
             return
         width = MemorySizeExt.size(ins.memory_size)
-        if self._lv_ty is not None and self.il._type_enum(self._lv_ty) == 0x02 \
-                and width in (2, 4, 8):
-            # Do not turn a rejected packed store into one wrong Boolean
-            # assignment. Preserve its address, value AND native width.
-            self._kill_stale(lv)  # preserve reads of the known first field
+        if width in (8, 16) and self._store_value_region(ins, asm, lv, width):
+            return
+        te = self.il._type_enum(self._lv_ty) if self._lv_ty else None
+        storage = enum_storage(self, self._lv_ty) if te == 0x11 else te
+        size = 1 if te == 2 else 4 if te == 12 else _INT_SIZE.get(storage)
+        if size and width in (2, 4, 8) and size < width and not self._lv_ty[1] & (1 << 29):
+            if self._packed_field_store(ins, asm, width):
+                return
+            # Never narrow a rejected packed store to its first member.
+            self._kill_stale(lv)
             lv = self._wide_raw_lvalue(ins, width)
             self._lv_ty = None
         self._kill_stale(lv)
-        # spill typing: a register with a type stored into a stack slot
-        # records the slot's type so a reload restores the kind ('arr' for
-        # arrays) instead of degrading to 'local' -- the raw-pointer LEA
-        # receiver bug ((this.inventoryAmounts + 32 + num2*4).ToString())
-        # was exactly a spilled-and-reloaded array register. setdefault:
-        # first writer wins, same as the byref-slot convention.
-        if lv.startswith('s_') and ins.op_kind(1) == OpKind.REGISTER:
-            se = self.reg(reg_name(ins.op1_register))
-            hty = self._struct_home_ty(se) if se is not None else None
-            if se is not None and se.ty is not None \
-                    and (se.kind == 'arr' or hty is not None):
-                ty = se.ty if se.kind == 'arr' else hty
-                self.slot_types.setdefault(lv, ty)
-                self._type_hints.setdefault(lv, ty)
-        src = self._src_text(ins)
+        value = None
+        if predicate is not None:
+            target = self._lv_ty or self.slot_types.get(lv)
+            if target and self.il._type_enum(target) == 2:
+                value = Expr(predicate, target, 'int')
+            else:
+                value = Expr(f'(byte)({predicate} ? 1 : 0)', (0, 5 << 16), 'int')
+        src = value.text if value else self._src_text(ins)
+        if address is not None:
+            if predicate is None and ins.op_kind(1) == OpKind.REGISTER:
+                value = self.reg(reg_name(ins.op1_register))
+                if (value and not value._unk and value.kind == 'int' and ins.mnemonic == Mnemonic.MOV and
+                        value.ty and width == 4 and self.il._type_enum(value.ty) in (10, 11)):
+                    value = int_lane(value, width)
+                    src = value.text
+                elif (width == 8 and ins.mnemonic == Mnemonic.MOV and value and not value._unk and
+                      value.kind == 'int' and value.text == '0' and value.ty and self.il._type_enum(value.ty) == 8):
+                    # XOR r32,r32 zeroes all eight bytes of the subsequent GPR spill.
+                    value = Expr('0', _LONG_TY, 'int')
+            elif predicate is None and ins.op_kind(1) in IMM_OPS:
+                ty = {1: (0, 5 << 16), 2: (0, 7 << 16), 4: _INT_TY, 8: _LONG_TY}.get(width)
+                imm = imm_of(ins, 1)
+                src = str(signed_value(imm, width) if width >= 4 else imm)
+                value = Expr(src, ty, 'int')
+            if value and value.ty and value.kind not in ('ptr', 'byref'):
+                # A field of a larger struct can itself be an entire value.
+                sl = value._slice
+                if (sl and sl[2] == width and sl[0].ty and self.il._type_enum(sl[0].ty) == 0x11 and
+                        self.il._sf_field_size(value.ty, 0) == width and not getattr(value, '_parts', None)):
+                    field = self._piece_value(sl[0], sl[1], width, value.ty)
+                    if field and field.text == value.text and not field._unk:
+                        value = field
+                ty = self._struct_home_ty(value) if self.il._type_enum(value.ty) == 0x11 else value.ty
+                if ty and not ty[1] & (1 << 29) and self.il._sf_field_size(ty, 0) == width:
+                    self.slot_types.setdefault(lv, ty)
+                    self._type_hints.setdefault(lv, ty)
+                    # The emitted spill is already the snapshot. A later reload
+                    # must not re-read a field or array changed by another call.
+                    whole = (self.il._type_enum(ty) == 0x11 and self.slot_types[lv] == ty and
+                             not getattr(self.meta.typedefs[ty[0]], 'is_enum', False))
+                    if ((whole or self._reads_storage(value, None)) and not getattr(value, '_parts', None)
+                            and not getattr(value, '_slice', None)):
+                        value = Expr(lv, ty, 'obj' if whole else value.kind)
+            # A later edge copies the saved pointer, never the original
+            # receiver's class lookup. Keep the proof on the store itself.
+            saved = Expr(lv, None, 'local') if value and value.kind == 'vtinfo' else value
+            self._stack_store(address, width, saved)
+        if (ins.mnemonic == Mnemonic.MOV and self._lv_ty and ins.op1_kind == OpKind.REGISTER and
+                self.il._type_enum(self._lv_ty) in range(3, 12) and _int_lit(src) is None):
+            incoming = dict.get(self.regs, reg_name(ins.op1_register))
+            if (incoming and not incoming._unk and incoming.text == src and incoming.ty and
+                    self.il._sf_field_size(self._lv_ty, 0) == width):
+                src = return_lane(incoming, self._lv_ty).text
         src = self._fimm(src, self._lv_ty)
-        if width == 4 and ins.mnemonic == Mnemonic.MOV and ins.op1_kind == OpKind.REGISTER:
-            src = enum_mask(self, dict.get(self.regs, reg_name(ins.op1_register)), self._lv_ty, src)
+        if ins.mnemonic == Mnemonic.MOV and ins.op1_kind == OpKind.REGISTER:
+            incoming = dict.get(self.regs, reg_name(ins.op1_register))
+            if te == 2 and width == 1 and incoming:
+                bit = getattr(incoming, '_low_bool', incoming)
+                if bit.ty and self.il._type_enum(bit.ty) == 2 and not bit._unk:
+                    src = bit_condition(bit.text) or bit.text
+            if te == 0x11:
+                if size == width:
+                    src = enum_mask(self, incoming, self._lv_ty, src)
+                elif (incoming and getattr(incoming, '_parts', None) and
+                      self.il._sf_field_size(self._lv_ty, 0) == width):
+                    src = self._assembled_value(incoming, self._lv_ty) or src
         # Resuming a yield copies <>u__N and clears its entire one-byte
         # value. An integer zero is not assignable to a managed awaiter.
         if (src == '0' and width == 1 and ins.mnemonic == Mnemonic.MOV and self._lv_ty and
@@ -2457,52 +2758,10 @@ class _InsnMixin:
             if fp is not None:
                 lv, src = fp[0], fp[1]
                 self._lv_ty = fp[2]
-            # single-field whole store (F2-S2): `X.f = Y` displays as
-            # `X = Y` when the holder X and Y resolve to the same closed
-            # non-enum single-field valuetype, f is its field at the
-            # written displacement, and the width covers the struct.
-            # Display-only: every bookkeeping key below stays on raw `lv`.
-            _fold = None
-            try:
-                _mx = re.fullmatch(r'([A-Za-z_]\w*)\.([A-Za-z_]\w*)',
-                                    (lv or '').strip())
-                if _mx is not None and ins.op_kind(1) == OpKind.REGISTER:
-                    _re2 = self.reg(reg_name(ins.op1_register))
-                    _rty = _re2.ty if _re2 is not None else None
-                    _hty = None
-                    for _mp in ('_var_types', '_type_hints', 'slot_types'):
-                        try:
-                            _mm = getattr(self, _mp, None)
-                            _hty = _mm.get(_mx.group(1)) if _mm else None
-                        except Exception:
-                            _hty = None
-                        if isinstance(_hty, tuple):
-                            break
-                    if isinstance(_hty, tuple):
-                        _xtd = self._td_of(_hty) if hasattr(self, '_td_of') else None
-                        _xtdo = self.meta.typedefs[_xtd] \
-                            if _xtd is not None and 0 <= _xtd < len(self.meta.typedefs) else None
-                        if _xtdo is not None:
-                            _ch = self.il.instance_field_chain(_xtd) \
-                                if _xtd is not None else None
-                            _en = bool(getattr(_xtdo, 'is_enum', False))
-                            _vt = bool(getattr(_xtdo, 'is_valuetype', False))
-                            try:
-                                _sz = self.il.value_type_size(_xtd)
-                            except Exception:
-                                _sz = None
-                            _fold = self._single_field_store(
-                                lv, _hty, _rty, width, _sz,
-                                ins.memory_displacement, _ch or {}, _en, _vt)
-            except Exception:
-                _fold = None
         if lv in self.stack_map.values():
-            sev = None
-            if ins.op_kind(1) in IMM_OPS:
-                sev = Expr(src, self._lv_ty, 'float' if isinstance(self._lv_ty, tuple)
-                           and self.il._type_enum(self._lv_ty) in (0x0c, 0x0d) else 'int')
-            elif ins.op_kind(1) == OpKind.REGISTER:
-                sev = self._copy_expr(self.reg(reg_name(ins.op1_register)))
+            if value is None and ins.op_kind(1) == OpKind.REGISTER:
+                value = self.reg(reg_name(ins.op1_register))
+            sev = self._copy_expr(value)
             if sev is None:
                 self.stack_values.pop(lv, None)
             else:
@@ -2521,63 +2780,80 @@ class _InsnMixin:
         wide = self._wide_store_disp(ins, lv, src)
         st = wide[1] if wide is not None else strip_outer(src)
         stmt = '%s = %s;' % (wide[0] if wide is not None else lv, st)
-        if self._last_stmt_text() == stmt:
-            if self.asm_comments and asm:
-                self.emit(ins.ip, '', asm)
-            return
+        if (address is not None and width == 8 and value and not value._unk and
+                (value._usg_idx is not None or value.kind == 'vtinfo' and value._vslot) and
+                ins.memory_base == IReg.RSP and not ins.memory_index and value.text == st and
+                lv == self.stack_map.get(address) and getattr(self.out, 'block', None) is not None):
+            witness = value._vslot if value.kind == 'vtinfo' else value._usg_idx
+            self._methodref_stores[address] = self.out.block, ins.ip, witness, lv, stmt
         self.emit(ins.ip, stmt, asm)
 
-    def _pointee_of(self, e) -> Expr:
-        """Chain-walk addr_of to the slot an address aliases, cycle-guarded,
-        so a boxed value passed via a slot reload resolves to its pointee."""
-        ao = getattr(self, 'addr_of', None)
-        if not ao or e is None or not e.text:
-            return e
-        seen = set()
-        cur = e.text
-        while cur in ao and cur not in seen:
-            seen.add(cur)
-            cur = ao[cur]
-        if cur == e.text:
-            return e
-        return Expr(cur, e.ty, e.kind, e.recv)
-
-    def _rmw_mem(self, ins, asm, op):
-        """`add [this+0x20], 11` -> `this.num = this.num + 11;`"""
+    def _rmw_mem(self, ins, asm, op, flags=None):
+        """Update storage and the flag result together, invalidating old stack bytes."""
         lv = self._mem_lvalue(ins)
         if lv is None:
-            return
-        if lv in self.stack_map.values():
+            raise IncompleteLift('unresolved memory update at %#x' % ins.ip)
+        width = MemorySizeExt.size(ins.memory_size)
+        address = self._stack_address(ins)
+        if address is not None:
+            self._stack_store(address, width, None)
             self.stack_values.pop(lv, None)
+            self.addr_of.pop(lv, None)
+            if width in (4, 8):
+                self._lv_ty = self.slot_types.setdefault(lv, _INT_TY if width == 4 else _LONG_TY)
         self._kill_stale(lv)
-        if op in ('++', '--'):
-            dsp = self._wide_rmw_disp(ins, lv, op, '1')
-            dd = dsp if dsp is not None else lv
-            self.emit(ins.ip, '%s = %s %s 1;' % (dd, dd, op[0]), asm)
-            self._rmw_flags(lv)
-            return
-        src = self._src_text(ins)
-        src = self._fimm(src, self._lv_ty)
-        if op == '+':
-            v = _int_lit(src)
-            if v is not None and v < 0:
-                op, src = '-', str(-v)
-        dsp = self._wide_rmw_disp(ins, lv, op, src)
-        dd = dsp if dsp is not None else lv
-        self.emit(ins.ip, '%s = %s %s %s;' % (dd, dd, op, src), asm)
-        self._rmw_flags(lv)
-
-    def _rmw_flags(self, lv):
-        """fix 60b: `add/sub/inc/dec/and/or/xor [mem], x` writes ZF/SF
-        just like its register-destination twin, and the lvalue holds
-        the RESULT once the statement above is emitted -- so park it in
-        the lhs slot with a 0 rhs, the same convention the register path
-        uses. Without this a following jcc read some earlier compare's
-        pair: InventoryManager.Update's `this.currentInventoryIndex -= 1;
-        if (!(unknown))` is exactly that, and reads
-        `if (this.currentInventoryIndex < 0)` with it."""
-        self.flags = (Expr(lv, self._lv_ty, 'int'),
-                      Expr('0', None, 'int'))
+        unary = op in ('++', '--')
+        invert = ins.mnemonic in (Mnemonic.NEG, Mnemonic.NOT)
+        src = '1' if unary else '0' if invert else self._fimm(self._src_text(ins), self._lv_ty)
+        dest = self._wide_rmw_disp(ins, lv, op, src) or lv
+        operator = op[0] if unary else op
+        ty = self._lv_ty
+        te = (ty[1] >> 16) & 255 if ty else None
+        if ins.has_lock_prefix:
+            if (te not in (8, 10) or width != (4 if te == 8 else 8) or ty[1] & (1 << 29)
+                    or ins.mnemonic not in (Mnemonic.ADD, Mnemonic.SUB, Mnemonic.INC, Mnemonic.DEC)
+                    or src in ('?', 'unknown', '_')):
+                raise IncompleteLift('unsupported atomic update at %#x' % ins.ip)
+            if unary:
+                method = 'Increment' if operator == '+' else 'Decrement'
+                call = f'System.Threading.Interlocked.{method}(ref {dest})'
+            else:
+                delta = src if operator == '+' else f'unchecked(-({src}))'
+                call = f'System.Threading.Interlocked.Add(ref {dest}, {delta})'
+            # The returned value is the native result even if another thread
+            # immediately writes the field again.
+            result = self._materialize(Expr(call, ty, 'int'), limit=0)
+            if flags is not None:
+                inverse = '-' if operator == '+' else '+'
+                cast = 'int' if width == 4 else 'long'
+                old = f'unchecked(({cast})(({result}) {inverse} ({src})))'
+                result_flags(self, Expr(result, ty, 'int'), width, (old, src, *flags))
+        elif flags is not None and _INT_SIZE.get(enum_storage(self, ty) if te == 17 else te) == width:
+            rhs = update_with_flags(self, ins, dest, operator, src, width, flags)
+            if te not in (8, 10):
+                rhs = f'unchecked(({self.il.type_name(ty)})({rhs}))'
+            self.emit(ins.ip, f'{dest} = {rhs};', asm)
+        elif ins.mnemonic in (Mnemonic.ADC, Mnemonic.SBB):
+            raise IncompleteLift('unproven carry destination at %#x' % ins.ip)
+        else:
+            rhs = f'{operator}({dest})' if invert else f'{dest} {operator} {_term_up(src, mul=True)}'
+            if invert and te in (3, 4, 5, 6, 7, 9, 11, 17):
+                cast = self.il.type_name(ty)
+                rhs = f'unchecked(({cast})({operator}(long)({dest})))'
+            elif (te == 17 and operator in ('&', '|', '^') and (n := _int_lit(src)) is not None and
+                    _INT_SIZE.get(enum_storage(self, ty)) == width):
+                rhs = f'{dest} {operator} unchecked(({self.il.type_name(ty)})({n}))'
+            elif ins.mnemonic == Mnemonic.SHR:
+                signed = {1: 'sbyte', 2: 'short', 4: 'int', 8: 'long'}[width]
+                unsigned = {1: 'byte', 2: 'ushort', 4: 'uint', 8: 'ulong'}[width]
+                cast = unsigned if te in (5, 7, 9, 11) else signed
+                rhs = f'unchecked(({cast})(({unsigned})({dest}) >> (int)({src})))'
+            elif te in (3, 4, 5, 6, 7):
+                cast = {3: 'char', 4: 'sbyte', 5: 'byte', 6: 'short', 7: 'ushort'}[te]
+                rhs = f'unchecked(({cast})({rhs}))'
+            elif operator == '+' and (n := _int_lit(src)) is not None and -0x80000000 < n < 0:
+                rhs = f'{dest} - {-n}'
+            self.emit(ins.ip, f'{dest} = {rhs};', asm)
 
     def _fimm(self, src, ty):
         """An integer immediate stored into a float/double-typed location is
@@ -2611,8 +2887,7 @@ class _InsnMixin:
             etd = self._td_of(ty)
             em = self.il.enum_members(etd) if etd is not None else None
             if em and v in em:
-                return '%s.%s' % (csharp_type_name(self.meta.typedefs[etd].name),
-                                  em[v])
+                return '%s.%s' % (self.il.type_name(ty), em[v])
         try:
             if te == 0x0c:
                 return repr_f32(struct.unpack('<f', struct.pack('<I', v & 0xFFFFFFFF))[0])
@@ -2667,6 +2942,8 @@ class _InsnMixin:
             return str(imm_of(ins, 1))
         if k == OpKind.REGISTER:
             e = self.reg(reg_name(ins.op1_register))
+            if ins.op1_register in (IReg.AH, IReg.BH, IReg.CH, IReg.DH):
+                e = self._register_field(e, 1, 1) or int_lane(e, 1, ins.op1_register)
             return e.text if e else '?'
         if k == OpKind.MEMORY:
             # mov [mem],[mem] impossible on x86

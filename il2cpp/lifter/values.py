@@ -1,32 +1,26 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.common import csharp_type_name, u64
+from il2cpp.lifter.integer import _INT_SIZE, _LONG_TY, return_lane
+from il2cpp.metadata import parameter_modifier
 from il2cpp.csharp import declares_member_name
-from il2cpp.expr import Expr, _BARE_HINT_RX, _BARE_TOKEN_RX, _INT_TY, _byref_arg_render, _is_unresolved_gp, _mentions, _merge_arr_proof, _recv_fold
-from il2cpp.text import _int_lit, disp_add, strip_outer
-from il2cpp.x64 import ARG_XMM, KLASS_ELEMENT_CLASS, KLASS_INITIALIZED, KLASS_STATIC_FIELDS, KLASS_VTABLE
+from il2cpp.expr import Expr, _BARE_HINT_RX, _BARE_TOKEN_RX, _INT_TY, _byref_arg_render, _is_unresolved_gp, _mentions, _merge_arr_proof, _recv_fold, same_value
+from il2cpp.text import bit_condition, _int_lit, disp_add, mask_literals, reg_name, strip_outer
+from il2cpp.x64 import ARG_XMM, KLASS_ELEMENT_CLASS, KLASS_INITIALIZED, KLASS_STATIC_FIELDS, KLASS_VTABLE, _reg_size
 
 class _ValuesMixin:
-    def _stack_arg_texts(self, count, *, callee=False):
-        """Current Win64 stack-argument texts, in ABI order.
+    def _stack_argument(self, slot, tail):
+        # The fifth slot starts at RSP+32 before CALL; a tail jump reuses
+        # the existing return address, so its fifth slot starts at RSP+40.
+        if getattr(self, '_dynamic_rsp', False):
+            raise IncompleteLift('unproved stack argument at %#x' % self._cur_ip)
+        address = getattr(self, 'rsp_delta', 0) + 8 * (slot + int(tail))
+        name = getattr(self, 'stack_map', {}).get(address)
+        return name, getattr(self, 'stack_values', {}).get(name)
 
-        Caller-side stack arguments start at [rsp+0x20]. Callee-side stack
-        parameters start one slot higher because the return address sits at
-        [rsp+0x0], then the 32-byte shadow space, so arg5 is [rsp+0x28].
-        Only existing contiguous slots are returned; missing earlier slots are
-        not guessed later.
-        """
+    def _stack_arg_texts(self, count, *, callee=False):
         out = []
-        base = 0x28 if callee else 0x20
-        sv = getattr(self, 'stack_values', {})
-        sm = getattr(self, 'stack_map', {})
-        delta = getattr(self, 'rsp_delta', 0)
-        for i in range(count):
-            key = base + 8 * i + delta
-            name = sm.get(key)
-            if name is None:
-                break
-            txt = name
-            e = sv.get(name)
+        for slot in range(4, 4 + count):
+            name, e = self._stack_argument(slot, callee)
+            txt = name or '_'
             if e is not None and e.text:
                 et = e.text
                 if re.fullmatch(r'(?:&)?[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[[^\]]+\])*', et) \
@@ -50,11 +44,7 @@ class _ValuesMixin:
                         vt = self._var_types = {}
                     vt.setdefault(v, expr.ty)
             if not getattr(self, 'dry', False):
-                self.emit(0, 'var %s = %s;' % (v, expr.text), None)
-            expr = Expr(v, expr.ty, 'ptr' if expr.text.startswith('&') else expr.kind)
-            # keep in a temp so later uses can reference
-            self._last_tmp = v
-            self._tmp_expr = expr
+                self.emit(getattr(self, '_cur_ip', 0), 'var %s = %s;' % (v, expr.text), None)
             return v
         return expr.text
 
@@ -74,17 +64,18 @@ class _ValuesMixin:
         if h is not None:
             h.setdefault(t, ty)
 
-    def _arty(self, a):
-        """Result type for GPR arithmetic: the operand's type when known,
-        Int32 when unknown, nothing when the operand smells like a native
-        pointer (its arithmetic is address math, not integer math)."""
-        if a is None:
-            return _INT_TY
-        if isinstance(a.ty, tuple):
-            return a.ty
-        return None if a.kind == 'ptr' else _INT_TY
+    def _arty(self, a, width=4):
+        """Preserve declared operand types; otherwise use the native lane."""
+        if a is not None:
+            if isinstance(a.ty, tuple):
+                if a.kind == 'int' and width <= 4 and 2 <= self.il._type_enum(a.ty) <= 7:
+                    return _INT_TY
+                return a.ty
+            if a.kind == 'ptr':
+                return None
+        return _LONG_TY if width == 8 else _INT_TY
 
-    def _positional_args(self, args, m2, rty):
+    def _positional_args(self, args, m2, rty, arg_exprs=(), *, tail=False, direct_target=None):
         """Render a resolved Win64 call by ABI position, not raw register order.
 
         The raw call-site list is GPR-first with any live XMM values appended,
@@ -95,124 +86,121 @@ class _ValuesMixin:
         arguments from the stack home area.
         """
         want = m2.param_count + (0 if m2.is_static else 1)
-        if self.il.returns_sret(rty):
-            want += 1
+        receiver = int(self.il.returns_sret(rty))
+        want += receiver
         gpr_want = min(want, 4)
         out = list(args[:gpr_want])
         if len(out) < gpr_want:
             out.extend(['_'] * (gpr_want - len(out)))
         if want > 4:
-            out.extend(self._stack_arg_texts(want - 4))
-            from il2cpp.stack_literal import stack_literal_args
-            stack_literal_args(self,m2,want-m2.param_count,out)
-        xmm = getattr(self, '_xmm_pending', None) or []
-        ri = 0 if m2.is_static else 1      # RCX is the receiver when instance
-        if self.il.returns_sret(rty):
-            ri += 1                        # hidden sret buffer in RCX
-        base = ri
-        for pi, p in enumerate(self.meta.method_params(m2)):
-            pt = self.il.types[p.type] if 0 <= p.type < len(self.il.types) else None
-            pt = self._class_type_subst(pt)
-            if pt is None:
-                break
-            bits = pt[1]
-            te = (bits >> 16) & 0xFF
-            is_float = te in (0x0c, 0x0d) \
-                and not ((bits >> 29) & 1) and te != 0x10
-            if not is_float:
-                continue
-            pos = base + pi
-            if pos > 3 or pos >= len(out):
-                continue
-            xe = None
-            for k, e in xmm:
-                if k == pos:
-                    xe = e
-                    break
-            out[pos] = xe.text if xe is not None and xe.text else '_'
+            # A JMP reuses the caller's return address; CALL still has to push it.
+            out.extend(self._stack_arg_texts(want - 4, callee=tail))
+            if not tail:
+                from il2cpp.stack_literal import stack_literal_args
+                stack_literal_args(self, m2, want - m2.param_count, out)
+        self._hint_arg_types(out, arg_exprs, m2.index, rty, tail=tail)
         nulls=getattr(self,'_arg_nulls',{}).get(getattr(self,'_cur_ip',None))
         if nulls and nulls[0]==m2.index:
             for slot in nulls[1]:
                 if slot<len(out) and out[slot]=='0':out[slot]='null'
         while len(out) > gpr_want and out[-1] == '_':
             out.pop()
+        if (direct_target is not None and not m2.is_static and m2.name != 'Finalize'
+                and out[receiver] == 'this' and receiver < len(arg_exprs)
+                and self._direct_base_target(direct_target, m2.index, arg_exprs[receiver])):
+            out[receiver] = 'base'
         return out
 
-    def _hint_arg_types(self, args, arg_exprs, mi, rty):
-        """Type inference from call sites: a bare-token argument carrying a
-        parameter's metadata type. The Win64 assignment is reconstructed
-        exactly (receiver/integers fill RCX,RDX,R8,R9, floats fill XMM0-3,
-        both in signature order), so each parameter maps to its true slot:
-        args[0..3] are the GPR slots (always populated, `_` when unset) and
-        the XMM tail was recorded in _xmm_pending. Params on the stack
-        (5th+ integer), slots whose register was never set and pointer-kind
-        expressions are skipped: the latter hold the *address* for a byref
-        parameter, not its value. A valuetype return means RCX carries the
-        hidden sret buffer -- including when that buffer is a register-held
-        local rather than `&s_N`, which the sret fold above does not catch
-        -- so the GPR walk starts one slot later."""
+    def _argument_base_known(self, rty):
+        # The return buffer shifts every source argument by one native slot.
+        if rty is None or self.il._type_enum(rty) != 0x15:
+            return True
+        return hasattr(self.il, '_return_abi_is_known') and self.il._return_abi_is_known(rty)
+
+    def _hint_arg_types(self, args, arg_exprs, mi, rty, *, tail=False):
+        """Select scalar lanes and type the arguments at their Win64 positions."""
         m2 = self.meta.methods[mi]
-        xmm = getattr(self, '_xmm_pending', None) or []
-        ri = 0 if m2.is_static else 1      # RCX is the receiver when instance
-        # fix 59c: size-tested, see _positional_args -- an enum or other
-        # 1/2/4/8-byte struct return spends no slot on a buffer.
-        if self.il.returns_sret(rty):
-            ri += 1                        # hidden sret buffer in RCX
-        base = ri
-        # fix 54: the sret test one line up is size-tested 0x11 only, so a
-        # GENERICINST return that is really a struct would consume RCX
-        # without `ri` knowing, shifting every parameter one slot left.
-        # A mis-slotted type HINT is invisible; a mis-slotted `ref` is
-        # visible wrongness -- so the arg rewrite below stands down
-        # entirely on that shape rather than guess.
-        trust = rty is None or self.il._type_enum(rty) != 0x15
-        for pi, p in enumerate(self.meta.method_params(m2)):
+        sret = self.il.returns_sret(rty)
+        base = int(not m2.is_static) + int(sret)
+        trust = sret or self._argument_base_known(rty)
+        for ai, p in enumerate(self.meta.method_params(m2), base):
+            if ai >= len(args):
+                break
             pt = self.il.types[p.type] if 0 <= p.type < len(self.il.types) else None
+            modifier = parameter_modifier(pt)
             pt = self._class_type_subst(pt)
             if pt is None:
-                break
-            e = None
-            ai = -1
-            # byref (bit 29 or enum 0x10) is pointer-class even when its
-            # pointee is float: the machine passes an address in a GPR
-            bits = pt[1]
-            is_float = (bits >> 16) & 0xFF in (0x0c, 0x0d)                 and not ((bits >> 29) & 1) and ((bits >> 16) & 0xFF) != 0x10
-            # fix 53 (todo lead #7, mirrors 42b/_positional_args): register
-            # index == parameter position, one shared counter -- NOT a
-            # per-class ordinal. An interleaved signature (float, int, ...)
-            # would otherwise put the int at RDX instead of R8.
-            slot = base + pi
-            if is_float:
-                for q, (k, xe) in enumerate(xmm):
-                    if k == slot:
-                        ai = 4 + q
-                        e = xe
-                        break
-            else:
-                if slot <= 3:
-                    ai = slot
-                    e = arg_exprs[slot] if slot < len(arg_exprs) else None
-            if ai < 0 or ai >= len(args):
                 continue
+            bits = pt[1]
+            if ai >= 4:
+                _, e = self._stack_argument(ai, tail)
+                width = _INT_SIZE.get((bits >> 16) & 255)
+                if (width and trust and not modifier and hasattr(self.il, '_sf_field_size') and
+                        (not e or e.kind != 'int' or not e.ty or self.il._sf_field_size(e.ty, 0) != width)):
+                    address = self.rsp_delta + 8 * (ai + int(tail))
+                    raw = self._constant_piece(self._stack_piece(address, width), width)
+                    if raw is not None:
+                        args[ai] = self._fimm(str(raw), pt)
+                        continue
+            elif (bits >> 16) & 255 in (12, 13) and not bits & (1 << 29):
+                # A byref float is an address in a general-purpose register.
+                e = next((value for slot, value in self._xmm_pending if slot == ai), None)
+                args[ai] = e.text if e and e.text and not e._unk else '_'
+            else:
+                e = arg_exprs[ai] if ai < len(arg_exprs) else None
             # a byref parameter's argument holds the *address*; the pointee
             # type still types the local or stack slot being addressed
             at = args[ai]
+            narrowed = self._cast_narrow.get(e) if getattr(self, '_cast_narrow', None) else None
+            if (narrowed and trust and e and e.text == at and at.isidentifier() and
+                    self.il._closed_type_key(narrowed) == self.il._closed_type_key(pt) and
+                    self.il._closed_type_key(e.ty) != self.il._closed_type_key(pt)):
+                args[ai] = '(%s)%s' % (self.il.type_name(pt), at)
+                continue
+            if (at in ('0', '0L') and not tail and trust and e and not e._unk and e.text == at and
+                    m2.name == '.ctor' and not modifier):
+                from il2cpp.null_argument import constructor_zero
+                zero = constructor_zero(self, m2, ai, pt)
+                if zero:
+                    args[ai] = zero
+                    continue
+            if (ai >= 4 and trust and not modifier and e and not e._unk and e.kind == 'int' and
+                    e.ty and e.text == at and self.il._type_enum(e.ty) in (10, 11) and
+                    self.il._type_enum(pt) in (8, 9) and _int_lit(at) is None):
+                args[ai] = return_lane(e, pt).text
+                continue
+            if trust and e and e.text == at and (bits >> 16) & 255 == 0x11:
+                assembled = self._assembled_value(e, pt)
+                if assembled:
+                    args[ai] = assembled
+                    continue
+            if (bits & (1 << 29) and e and e.kind == 'sfblob' and e.text == at and
+                    at.startswith('typeof(') and at.endswith(').__static_fields')):
+                # A blob base is the address of its first field. Require
+                # the field's exact closed type before passing it by ref.
+                field = self._field_expr(e, 0, 0)
+                key = self.il._closed_type_key
+                actual = key(field.ty)
+                if actual and actual == key((pt[0], bits & ~(1 << 29))):
+                    args[ai] = (modifier or 'ref ') + field.text
+                    continue
             # A resolved System.Char parameter consumes a UTF-16 code unit.
             # Keep punctuation escaped so it cannot look like call syntax.
-            if ((bits >> 16) & 0xff) == 0x03 and not bits & (1 << 29) and re.fullmatch(r'[0-9]{1,5}', at):
-                unit = int(at)
-                if unit <= 0xffff:
+            if ((bits >> 16) & 0xff) == 3 and not bits & (1 << 29):
+                if re.fullmatch(r'[0-9]{1,5}', at) and int(at) <= 0xffff:
+                    unit = int(at)
                     args[ai] = {10: r"'\n'", 13: r"'\r'", 32: "' '"}.get(unit, "'\\u%04x'" % unit)
+                    continue
+                if trust and e and not e._unk and e.text == at and e.kind == 'int' and e.ty:
+                    args[ai] = return_lane(e, pt).text
                     continue
             # a bool parameter receives `(cond ? 1 : 0)` (a setcc render of
             # the condition); the ternary is the 0/1 materialization and the
             # param is already bool, so the condition stands alone. Byref
             # params are excluded: their arg is an address render, not a value
-            if (bits >> 16) & 0xFF == 0x02 and not ((bits >> 29) & 1) \
-                    and ((bits >> 16) & 0xFF) != 0x10:
-                m = re.match(r'^\(([^?]+?) \? 1 : 0\)$', at)
-                if m:
-                    args[ai] = '(%s)' % m.group(1)
+            if (bits >> 16) & 0xFF == 0x02 and not bits & (1 << 29):
+                if predicate := bit_condition(at):
+                    args[ai] = '(%s)' % predicate
                     continue
                 # fix 48 (todo lead #3): a Boolean parameter fed the
                 # raw int literal the lifter renders for xor edx,edx /
@@ -240,9 +228,7 @@ class _ValuesMixin:
                     etd = self._td_of(pt)
                     em = self.il.enum_members(etd) if etd is not None else None
                     if em and ev in em:
-                        args[ai] = '%s.%s' % (
-                            csharp_type_name(self.meta.typedefs[etd].name),
-                            em[ev])
+                        args[ai] = '%s.%s' % (self.il.type_name(pt), em[ev])
                         continue
                 # A typed integer expression is not implicitly convertible to
                 # an enum parameter. Shared getter resolution exposes this
@@ -259,7 +245,13 @@ class _ValuesMixin:
                             self.meta.typedefs[etd], 'is_enum', False):
                         args[ai] = '(%s)(%s)' % (self.il.type_name(pt), at)
                         continue
-            if at.startswith('&') and hasattr(self.il, '_sf_field_size'):
+            if trust and at.startswith('&') and hasattr(self.il, '_sf_field_size'):
+                if (not tail and not sret and (bits >> 16) & 255 == 0x15 and m2.param_count == 1 and
+                        (m2.is_static or args[0] == 'this') and e and e.text == at):
+                    span = self._array_span_arg(m2, e, pt)
+                    if span:
+                        args[ai] = span
+                        continue
                 aggregate = self._copied_struct_arg(at, pt)
                 if aggregate is not None:
                     args[ai] = aggregate
@@ -304,9 +296,14 @@ class _ValuesMixin:
                 # regardless of the signature.
                 rep = _byref_arg_render(
                     at, bool(((bits >> 29) & 1) or (bits >> 16) & 0xFF == 0x10),
-                    self._byval_struct(pt), trust)
+                    self._byval_struct(pt), trust, modifier=modifier or 'ref ')
                 if rep is not None:
                     args[ai] = rep
+                    if (modifier == 'out ' and e and not e._unk and e.text == at and e._stack_offset is not None
+                            and self.stack_map.get(e._stack_offset) == at[1:] and not self.dry):
+                        key = self.il._closed_type_key(pointee)
+                        if self._out_slots.setdefault(at[1:], key) != key:
+                            self._out_slots[at[1:]] = None
                 continue
             if not _BARE_TOKEN_RX.match(at):
                 continue
@@ -314,38 +311,34 @@ class _ValuesMixin:
                 continue
             self._type_hints.setdefault(at, pt)
 
-    def _tail_method_args(self, mi, args, arg_exprs, direct_target=None):
-        """Prepare a resolved Win64 direct tail from its declared signature.
-
-        Tails need the same positional rebuild as ordinary calls, but they do
-        not naturally arrive with an appended XMM tail. Reconstruct that tail
-        here, then let `_positional_args` place floats and stack arguments by
-        ABI position. Hidden-sret and generic-return tails retain their legacy
-        ABI until their argument/return-buffer model is implemented together.
-        """
+    def _tail_method_args(self, mi, args, arg_exprs, direct_target=None, spec=None):
+        """Recover Win64 positions, removing a proven forwarded result buffer."""
         m2 = self.meta.methods[mi]
         rty = self.il.types[m2.return_type] if 0 <= m2.return_type < len(self.il.types) else None
-        want = m2.param_count + (0 if m2.is_static else 1)
-        legacy = list(args[:want])
-        while legacy and legacy[-1] == '_':
-            legacy.pop()
-        self._call_class_args = None
+        self._call_class_args = self._call_method_args = None
+        self._call_class_refs = {}
+        if spec is not None:
+            _, ci, gi = self.il.method_specs[spec]
+            self._call_class_args = self.il._method_spec_type_args(ci)
+            self._call_method_args = self.il._method_spec_type_args(gi)
+            rty = self.il.candidate_return_type(('generic', spec)) or rty
         self._xmm_pending = []
-        if self.il.returns_sret(rty) or (rty is not None and self.il._type_enum(rty) == 0x15):
-            return legacy
+        sret = self.il.returns_sret(rty)
+        if sret or not self._argument_base_known(rty):
+            key = getattr(self.il, '_closed_type_key', lambda _: None)
+            if (not sret or not args or args[0] != '&__ret' or not key(rty) or
+                    key(self.slot_types.get('__ret')) != key(rty)):
+                return list(args[:m2.param_count + int(not m2.is_static)])
         prepared = list(args[:4])
         prepared.extend(['_'] * (4 - len(prepared)))
         for k, reg in enumerate(ARG_XMM):
             e = self.regs.get(reg)
             if e is not None and e.text and not e._unk:
                 self._xmm_pending.append((k, e))
-                prepared.append(e.text)
-        self._hint_arg_types(prepared, arg_exprs, mi, rty)
-        out = self._positional_args(prepared, m2, rty)
+        out = self._positional_args(prepared, m2, rty, arg_exprs, tail=True, direct_target=direct_target)
         out = self._materialize_float_lanes(out, arg_exprs, m2, rty)
-        if (direct_target is not None and out and out[0] == 'this' and arg_exprs and
-                self._direct_base_target(direct_target, mi, arg_exprs[0])):
-            out[0] = 'base'
+        if sret:
+            out = out[1:]
         return out
 
     def _direct_base_target(self, target, mi, receiver):
@@ -515,22 +508,83 @@ class _ValuesMixin:
             out.append(v.text)
         return out
 
+    _HEAP_READ = re.compile(r'\.[A-Za-z_<>]|\[|\*\(')
+
+    def _reads_storage(self, e, lv):
+        """A call can change every reachable object. Different receivers, indices
+        and byref parameters can also denote the same location on a store."""
+        if not e or not e.text or e._unk or e.text.startswith('&'):
+            return False
+        text = e.text
+        if getattr(e, '_byval_addr', False):
+            return False
+        if lv and lv in text and _mentions(text, lv):
+            return True
+        if (e.kind not in ('int', 'float', 'arr', 'obj', 'str', 'local') or
+                not e.ty or text.startswith(('new ', '"', "'")) or
+                text.startswith('typeof(') and self._bare_typeof_target(text)):
+            return False
+        if lv and e.kind == 'obj' and self.il._type_enum(e.ty) == 17 and (
+                lv.startswith(text + '.') or '.' in text and '.' + text.rpartition('.')[2] + '.' in lv or
+                '[' in text and '[' in lv):
+            return True
+        refs = getattr(self, '_ref_params', ())
+        if lv and lv not in refs and '.' not in lv and '[' not in lv and not lv.startswith('*('):
+            return False
+        if any(name in text and _mentions(text, name) for name in refs):
+            return True
+        if not self._HEAP_READ.search(text):
+            return False
+        code = mask_literals(text, False)[0]
+        if not lv or lv in refs:
+            return bool(self._HEAP_READ.search(code))
+        if lv.startswith('*('):
+            # Keep raw pointer aliases and references through the same base.
+            parts = getattr(self, '_lv_raw_parts', None)
+            return '*(' in code or bool(parts and _mentions(text, parts[0]))
+        if lv.endswith(']'):
+            return '[' in code
+        return '.' + lv.rpartition('.')[2] in code
+
     def _kill_one(self, e, lv, seen):
-        """Materialize one expression to a temp when its text reads `lv`.
-        Identical texts share a temp: text is the value model, so a register
-        and a comparison operand holding the same expression are the same
-        value and must not print twice."""
-        if e is None or not e.text or e.text == '?':
+        """Save shared reads once, including live lanes hidden by a scalar display."""
+        if e is None or e._unk and not e._slice and not getattr(e, '_parts', None):
             return e
-        if e.text.startswith('&'):
-            return e
-        if not _mentions(e.text, lv):
-            return e
-        t = seen.get(e.text)
-        if t is not None:
+        sl = e._slice
+        if (sl and sl[0] is not e and sl[0].ty and sl[0].kind == 'obj' and
+                self.il._type_enum(sl[0].ty) == 17 and (self.il._sf_field_size(sl[0].ty, 0) or 0) > 16):
+            # Several registers may still hold bytes of the same pre-store struct.
+            root = self._kill_one(sl[0], lv, seen)
+            if root is not sl[0]:
+                return self._fragment(root, sl[1], sl[2])
+            if root.text.isidentifier() and root.text in getattr(self, '_var_types', {}):
+                return e
+        parts = getattr(e, '_parts', None)
+        if parts:
+            if e in seen:
+                return seen[e]
+            saved = [(lo, self._kill_one(value, lv, seen), off, n) for lo, value, off, n in parts]
+            if saved == parts:
+                return e
+            t = self._copy_expr(e)
+            t._parts = saved
+            t._slice = None
+            lo, low, off, _ = parts[0]
+            if not lo and not off and low.text == e.text and saved[0][1] is not low:
+                t.text, t._prec = saved[0][1].text, None
+            seen[e] = t
             return t
+        if not self._reads_storage(e, lv):
+            return e
+        if e in seen:
+            return seen[e]
+        key = e.text, e.kind, e.ty
+        prior = seen.get(key)
+        if prior is not None and same_value(prior[0], e):
+            seen[e] = prior[1]
+            return prior[1]
         v = self.new_var()
-        if isinstance(e.ty, tuple) and e.kind != 'ptr' and not e.text.startswith('&'):
+        if isinstance(e.ty, tuple) and e.kind != 'ptr':
             if _is_unresolved_gp(e.ty):
                 self._gp_blocked.add(v)
             else:
@@ -539,95 +593,40 @@ class _ValuesMixin:
                     vt = self._var_types = {}
                 vt.setdefault(v, e.ty)
         self.emit(0, 'var %s = %s;' % (v, strip_outer(e.text)), None)
-        # an address-of temp stays pointer-kind: call-arg type hints must
-        # not type it as the pointee
-        t = Expr(v, e.ty, 'ptr' if e.text.startswith('&') else e.kind, e.recv)
-        # the temp freezes this exact value: identity proofs survive the
-        # move (a methodinfo temp that loses `_mi` crashes the delegate
-        # path indexing it -- 8 sweep failures -- instead of resolving).
-        if getattr(e, '_mi', None) is not None:
-            t._mi = e._mi
-        if getattr(e, '_usg_idx', None) is not None:
-            t._usg_idx = e._usg_idx
-        # the temp freezes this exact value, so newarr-exactness and
-        # array-klass provenance ride along (same value, same klass).
-        if getattr(e, '_newarr', None) is not None:
-            t._newarr = e._newarr
-        if getattr(e, '_arr_klass', None) is not None:
-            t._arr_klass = e._arr_klass
-        if getattr(e, '_dry_proof', None) is not None:
-            t._dry_proof = e._dry_proof
-        # Scalar SSE writes preserve upper lanes.  If kill-on-write freezes
-        # the low expression, retain only higher packed lanes that do not
-        # themselves read the overwritten lvalue; disputed lanes stay
-        # honestly absent.
-        parts = getattr(e, '_parts', None)
-        if parts:
-            frozen = Expr(v, e.ty, e.kind)
-            kept = []
-            for lo, value, off, count in parts:
-                if lo == 0 and off == 0 and value.text == e.text:
-                    kept.append((lo, frozen, off, count))
-                elif _mentions(value.text, lv):
-                    saved = self._kill_one(value, lv, seen)
-                    if saved is not value:
-                        kept.append((lo, saved, off, count))
-                else:
-                    kept.append((lo, value, off, count))
-            if kept:
-                t._parts = kept
-        seen[e.text] = t
+        t = Expr(v, e.ty, e.kind, e.recv)
+        # The saved scalar retains its method and array identities, never a
+        # slice or predicate that could read the original storage again.
+        t._mi, t._usg_idx = e._mi, e._usg_idx
+        t._newarr, t._arr_klass, t._dry_proof = e._newarr, e._arr_klass, e._dry_proof
+        seen[key] = e, t
+        seen[e] = t
         return t
 
-    def _kill_stale(self, lv):
-        """Kill-on-write: a store to `lv` invalidates every live register --
-        and every captured comparison operand -- whose symbolic text reads
-        `lv`: that text re-renders at each later use and would pick up the
-        post-store value once the store lands. Materialize each such
-        expression to a temp before the store and rebind it, so the
-        pre-store value survives under a stable name."""
+    def _kill_stale(self, lv=None):
+        """Freeze reads before an overlapping write, or a call when lv is None."""
         seen = {}
-        # items(), not a keyed loop: this walks every register looking for
-        # stale text, and reads through the counting dict would count as uses
-        for r, e in list(self.regs.items()):
-            # `lv not in e.text` is the C-speed miss filter; _mentions only
-            # settles the token boundary on actual substring hits
-            if e is None or not e.text or e.text == '?' or lv not in e.text:
+        for reg, value in self.regs.items():
+            if reg == '!flags':
                 continue
-            if r == '!flags':
-                # fix 131: the cross-block flags sentinel is a merge token
-                # (`lhs<0x01>rhs`), not a value; freezing it emitted an
-                # `object objN = <cond operand>` twin. The pair itself is
-                # handled below.
-                continue
-            self.regs[r] = self._kill_one(e, lv, seen)
-        if self.flags is not None \
-                and self.flags is getattr(self, '_carried_flags', None):
-            # fix 131: a pair inherited from the predecessor's jcc was
-            # already rendered there; freezing it here would evaluate its
-            # text a second time (`object objN = call(...)` twins). The
-            # later reader, if any, sees no flags -- the honest unknown.
-            _lhs, _rhs = self.flags
-            if any(x is not None and x.text and lv in x.text for x in (_lhs, _rhs)):
+            saved = self._kill_one(value, lv, seen)
+            if saved is not value:
+                if reg.startswith('!mem:'):
+                    saved = self._fragment(saved, 0, int(reg.rsplit(':', 1)[1]))
+                self.regs[reg] = saved
+        for name, value in getattr(self, 'stack_values', {}).items():
+            self.stack_values[name] = self._kill_one(value, lv, seen)
+        if not self.flags:
+            return
+        if self.flags is getattr(self, '_carried_flags', None):
+            # A predecessor already evaluated this comparison. Repeating a
+            # mutable read in the successor cannot prove the original flags.
+            if any(self._reads_storage(e, lv) for e in self.flags):
                 self.flags = None
-        if self.flags is not None:
-            lhs, rhs = self.flags
-            nl = lhs if (lhs is None or not lhs.text or lv not in lhs.text) \
-                else self._kill_one(lhs, lv, seen)
-            nr = rhs if (rhs is None or not rhs.text or lv not in rhs.text) \
-                else self._kill_one(rhs, lv, seen)
-            if nl is not lhs or nr is not rhs:
-                # fix 60: re-rendering stale text is not a new flag
-                # write, so the recorded setter must survive it
-                _mn0 = getattr(self, '_flags_mn', None)
-                self.flags = (nl, nr)
-                self._flags_mn = _mn0
-
-    # ------------------------------------------------------------------
-    # (mem_expr used to sit here: a klass/sfblob-aware [base+disp] folder
-    # with no callers -- every deref went through _field_expr instead,
-    # which is why *(typeof(X) + 0xb8) rendered raw until its branches
-    # moved into _field_expr.)
+            return
+        # This is not a new flag setter. Preserve its mnemonic and lane.
+        self._flags = tuple(self._kill_one(e, lv, seen) for e in self.flags)
+        if self._flags_inputs and (not lv or any(lv in text for text in self._flags_inputs)):
+            self._flags_inputs = None
 
     def _recv_is_vt(self, base: Expr) -> bool:
         """True when base's (hinted) type is a value type -- its
@@ -638,6 +637,38 @@ class _ValuesMixin:
             ty = self._type_hints.get(base.text)
         td_idx = self._td_of(ty)
         return td_idx is not None and self.meta.typedefs[td_idx].is_valuetype
+
+    def _field_receiver(self, text, td_index, offset):
+        """A hidden field needs its declaring class even on an exact offset hit."""
+        owner = getattr(self.il, '_hidden_fields', {}).get((td_index, offset))
+        recv = _recv_fold(text)
+        if owner is None:
+            return recv
+        if text == 'this' and self.il.base_chain_tds(td_index)[1] == owner:
+            return 'base'
+        if self.meta.typedefs[owner].generic_container != -1:
+            return None
+        return '((%s)%s)' % (self.il.type_name((owner, 0x12 << 16)), recv)
+
+    def _vtable_entry(self, ins):
+        """The two pointers of a VirtualInvokeData share the same klass and slot.
+        Reading either pointer is bookkeeping, not a second rendering of the receiver.
+        """
+        disp = ins.memory_displacement
+        if (not KLASS_VTABLE <= disp < KLASS_VTABLE + 16 * 0x10000 or disp % 8 or
+                ins.memory_index or ins.has_segment_prefix or _reg_size(ins.memory_base) != 8 or
+                MemorySizeExt.size(ins.memory_size) != 8):
+            return None
+        klass = dict.get(self.regs, reg_name(ins.memory_base))
+        if not klass or klass._unk or klass.kind != 'klass':
+            return None
+        slot, off = divmod(disp - KLASS_VTABLE, 16)
+        if off:
+            value = Expr('*(%s %s)' % (klass.text, disp_add(disp)), None, 'vtinfo', klass.recv)
+        else:
+            value = Expr('%s.vtable[%d]' % (klass.text, slot), None, 'vtmethod', klass.recv)
+        value._vslot = klass, slot
+        return value
 
     def _field_expr(self, base: Expr, disp: int, size: int, elem_fold=False) -> Expr:
         _ifm = getattr(base, '_ifm', None)
@@ -681,33 +712,40 @@ class _ValuesMixin:
                     if _fsz is not None and size and size > _fsz:
                         return Expr('*(%s %s)' % (base.text, disp_add(disp)), None, 'ptr')
                     base = Expr(nm, sty, 'local')
-        if base.kind == 'obj' and disp == 0 and not self._recv_is_vt(base):
+        if base.kind == 'byref' and base.ty and base.ty[1] & (1 << 29):
+            target = (base.ty[0], base.ty[1] & ~(1 << 29))
+            td = self._td_of(target)
+            if td is None or not self.meta.typedefs[td].is_valuetype:
+                return Expr('*(%s %s)' % (base.text, disp_add(disp)), None, 'ptr')
+            base = Expr(base.text.removeprefix('&'), target, 'local')
+        if base.kind == 'obj' and disp == 0 and size == 8 and not self._recv_is_vt(base):
             # klass pointer load: mov rax,[obj] -- never for a value
             # type receiver: an unboxed struct has no header, [r+0]
             # is its first field
             ke = self._mk('%s.getClass()' % _recv_fold(base.text), base.ty, 'klass')
             ke.recv = base
             return ke
-        # klass layout: the static-fields blob, vtable slots, name/init flags.
-        # A typeof usage loaded via LEA carries kind 'usage' -- same layout.
-        if base.kind == 'klass' or (base.kind == 'usage'
-                                    and (base.text or '').startswith('typeof(')):
+        if base.kind == 'usage':
+            slot = getattr(base, '_usage_slot', None)
+            if elem_fold and slot is not None and not disp and size == 8:
+                usage = self.il.decode_slot(slot)
+                if usage:
+                    return self._usage_value(usage)
+            return Expr('*(%s %s)' % (base.text, disp_add(disp)), None, 'ptr')
+        if base.kind == 'klass':
             if disp == KLASS_STATIC_FIELDS:
                 se = Expr('%s.__static_fields' % base.text, base.ty, 'sfblob')
                 if getattr(base, '_td', None) is not None:
                     se._td = base._td
                 return se
-            if disp >= KLASS_VTABLE and (disp - KLASS_VTABLE) % 16 == 0:
-                ve = Expr('%s.vtable[%d]' % (base.text, (disp - KLASS_VTABLE) // 16),
-                          None, 'vtmethod')
-                ve.recv = base.recv
-                return ve
             km = self._klass_member(disp)
             if km != '%#x' % disp:
-                kme = Expr('%s.%s' % (base.text, km), base.ty, 'kmember')
-                # fix 140: the hierarchy check names its object
-                kme._hobj = getattr(base, 'recv', None)
-                return kme
+                member = '%s.%s' % (base.text, km)
+                if km == 'typeHierarchyDepth' and size == 1:
+                    return Expr(member, (0, 5 << 16), 'int')
+                if km == 'initialized' and size == 4:
+                    return Expr(member, _INT_TY, 'int')
+                return Expr(member, base.ty, 'kmember')
             return Expr('*(%s %s)' % (base.text, disp_add(disp)), None, 'ptr')
         if base.kind == 'sfblob':
             td_idx = self._td_of(base.ty)
@@ -758,9 +796,19 @@ class _ValuesMixin:
         # resolves this deref to a real member instead of *(tok + 0x18)
         if ty is None and text and getattr(self, '_type_hints', None):
             ty = self._type_hints.get(text)
+        if disp >= 0x10 and base.kind == 'obj' and getattr(self, '_cast_narrow', None):
+            narrowed = self._cast_narrow.get(base)
+            if narrowed and narrowed != ty:
+                target = narrowed[0]
+                field = (self.il.instance_field_chain(target) or {}).get(disp)
+                if (field and 0 <= field[1] < len(self.il.types) and
+                        self.il._sf_field_size(self.il.types[field[1]], 0) == size and
+                        self.meta.typedefs[target].flags & 0x18 != 0x10):
+                    ty = narrowed
+                    text = '(%s)%s' % (self.il.type_name(ty), text)
         # arrays
         if base.kind == 'arr':
-            if disp in (0x10, 0x18):
+            if disp == 0x18 and size in (4, 8):
                 return Expr('%s.Length' % _recv_fold(text), _INT_TY, 'int')
             if disp >= 0x20:
                 ety = self._elem_type(base.ty)
@@ -771,17 +819,17 @@ class _ValuesMixin:
                 # raw deref instead of a plausible-wrong index.
                 _sf = getattr(self.il, '_sf_field_size', None)
                 stride = _sf(ety, 0) if (_sf is not None and ety is not None) else None
-                if stride:
-                    k = disp - 0x20
-                    if k % stride == 0:
-                        return Expr('%s[%#x]' % (_recv_fold(text), k // stride),
-                                    ety, self._ty_kind(ety))
+                if stride and stride > 0 and self.il._type_enum(base.ty) == 0x1d and not base.ty[1] & (1 << 29):
+                    index, inner = divmod(disp - 0x20, stride)
+                    item = self._array_item(base, ety, hex(index), stride, inner, size if elem_fold else None)
+                    if item is not None:
+                        return item
                 return Expr('*(%s %s)' % (text, disp_add(disp)), None, 'ptr')
         if base.kind == 'str':
-            if disp in (0x10, 0x18):
+            if disp == 0x10 and size == 4:
                 return Expr('%s.Length' % _recv_fold(text), _INT_TY, 'int')
-            if disp == 0x14:
-                return Expr('%s[0]' % _recv_fold(text), None, 'char')
+            if 0x14 <= disp < 0x100000 and not disp % 2 and size == 2:
+                return Expr('%s[%d]' % (_recv_fold(text), (disp - 0x14) // 2), (0, 3 << 16), 'int')
         # instance fields by type offsets (whole inheritance chain).
         # A PTR/BYREF base (a typed native pointer -- `SimulationMessage*
         # obj10` off Allocate's typed return; ground truth BabyDoll.
@@ -816,7 +864,14 @@ class _ValuesMixin:
                         'str' if fte == 0x0e else (
                             'float' if fte in (0x0c, 0x0d) else (
                             'obj' if fte >= 0x10 else 'int')))
-                    fe = Expr('%s%s%s' % (_recv_fold(text), _sep, fname), fty, fkind)
+                    receiver = self._field_receiver(text, td_idx, disp)
+                    if receiver is None or _ptr_base and receiver != _recv_fold(text):
+                        return Expr('*(%s %s)' % (text, disp_add(disp)), None, 'ptr')
+                    fe = Expr('%s%s%s' % (receiver, _sep, fname), fty, fkind)
+                    if fte == 0x11 and size and size < 8:
+                        scalar = self._register_field(fe, size)
+                        if scalar:
+                            return scalar
                     if fname == 'invoke_impl' and self._delegate_invoke_method(ty) is not None:
                         fe.kind = 'delegate_impl'
                         fe.recv = base
@@ -832,7 +887,7 @@ class _ValuesMixin:
                     elif _ptr_base and fte == 0x0e:
                         fkind = 'str'
                     return Expr('%s%s%s' % (_recv_fold(text), _sep, fname), fty, fkind)
-        if elem_fold and disp == KLASS_ELEMENT_CLASS and base.kind == 'ptr':
+        if elem_fold and size == 8 and disp == KLASS_ELEMENT_CLASS and base.kind == 'ptr':
             # element klass of a newarr-proven array: [arrklass+0x40] is
             # Il2CppClass.element_class. The provenance was captured when
             # the klass pointer was loaded ([arr+0] below); the fold fires
@@ -845,7 +900,7 @@ class _ValuesMixin:
                 if en is not None:
                     return Expr('typeof(%s)' % en[0], en[1], 'klass')
         e = Expr('*(%s %s)' % (text, disp_add(disp)), None, 'ptr')
-        if base.kind == 'arr' and disp == 0:
+        if elem_fold and size == 8 and base.kind == 'arr' and disp == 0:
             # klass-pointer load off a managed array (Il2CppArray.klass is
             # at offset 0): record the array's type and newarr-exactness
             # for the +0x40 fold above. The effective proof covers a
@@ -856,20 +911,41 @@ class _ValuesMixin:
             e._arr_klass = (pt if pt is not None else base.ty, pt is not None)
         return e
 
-    def _field_index_for_offset(self, td_idx, disp):
-        td = self.meta.typedefs[td_idx]
-        fo = self.il.field_offsets[td_idx]
-        for k, off in enumerate(fo):
-            if off == disp:
-                return td.field_start + k
-        return None
+    def _array_item(self, array, element, index, stride, offset, size):
+        """Require a whole element or one complete field of a sequential value type."""
+        text = '%s[%s]' % (_recv_fold(array.text), index)
+        if not offset and (size is None or size == stride):
+            return Expr(text, element, self._ty_kind(element))
+        field = self._array_field(element, stride, offset, size)
+        if not field:
+            return None
+        name, ty = field
+        return Expr(text + '.' + name, ty, self._ty_kind(ty))
+
+    def _array_field(self, element, stride, offset, size):
+        if (not size or offset + size > stride or self.il._type_enum(element) != 0x11
+                or not 0 <= element[0] < len(self.meta.typedefs)):
+            return None
+        td = self.meta.typedefs[element[0]]
+        if (not td.is_valuetype or getattr(td, 'is_enum', False) or getattr(td, 'flags', 0) & 0x18 == 0x10
+                or getattr(td, 'generic_container', -1) != -1):
+            return None
+        row = (self.il.instance_field_chain(element[0]) or {}).get(16 + offset)
+        if not row or not 0 <= row[1] < len(self.il.types):
+            return None
+        ty = self.il.types[row[1]]
+        if not ty or ty[1] & (1 << 29) or self.il._sf_field_size(ty, 0) != size:
+            return None
+        return row[0], ty
 
     def _elem_type(self, ty):
         """Element type of an szarray/multidim type tuple."""
         if not isinstance(ty, tuple):
             return None
         te = (ty[1] >> 16) & 0xFF
-        if te in (0x1d, 0x14):
+        if te == 0x14:
+            return self.il._array_element_rank(ty[0])[0]
+        if te == 0x1d:
             return self.il.type_from_ptr(ty[0])
         return None
 
@@ -884,8 +960,8 @@ class _ValuesMixin:
         directly nameable too: a reference type (C# `as` is illegal on
         value types), closed (no VAR/MVAR), and not System.Object (an `as
         object` fold is noise, and `type_name` also spells its own
-        fallback as `object`). Generic-instance and nested-array elements
-        decline in this slice -- honest markers, follow-up work.
+        fallback as `object`). Closed generic classes need their own
+        argument proof. Nested arrays decline.
         """
         if not exact:
             return None
@@ -930,23 +1006,7 @@ class _ValuesMixin:
         """
         if self._open_generic(ety):
             return None
-        args = self._generic_class_args(ety)
-        if not args:
-            return None
-        try:
-            o = self.bin.va2off(ety[0])
-        except Exception:
-            return None
-        if o is None:
-            return None
-        try:
-            basep = u64(self.bin.d, o)
-        except Exception:
-            return None
-        base = self.il.type_from_ptr(basep) if basep else None
-        if base is None or self.il._type_enum(base) not in (0x11, 0x12):
-            return None
-        td = self._td_of(base)
+        td = self._td_of(ety)
         tdt = self.meta.typedefs[td] \
             if td is not None and 0 <= td < len(self.meta.typedefs) else None
         if tdt is None or tdt.is_valuetype or tdt.is_enum:
@@ -1009,13 +1069,9 @@ class _ValuesMixin:
         """First metadata `byte*` row, cached per Lifter instance
         (binary-local, like all lifter state). None when the binary
         declares no byte pointer -- callers keep today's spelling."""
-        t = getattr(self, '_byte_ptr_cache', None)
-        if t is None:
-            for ty in self.il.types:
-                if self._is_byte_ptr_ty(ty):
-                    t = self._byte_ptr_cache = ty
-                    break
-        return t
+        if not hasattr(self, '_byte_ptr_cache'):
+            self._byte_ptr_cache = next((t for t in self.il.types if self._is_byte_ptr_ty(t)), None)
+        return self._byte_ptr_cache
 
     def _is_byte_cursor(self, e) -> bool:
         """A bound `(byte*)P + N` payload cursor declares `byte*`.
@@ -1068,23 +1124,8 @@ class _ValuesMixin:
         if te == 0x1c:
             find_object = getattr(self.il, '_system_object_td', None)
             return find_object() if find_object is not None else None
-        if te == 0x15:
-            synth = getattr(self.il, '_synthetic_lookup', lambda v: None)(data)
-            if synth is not None:
-                base_tup = synth[0]
-                if base_tup:
-                    te2 = self.il._type_enum(base_tup)
-                    if te2 in (0x11, 0x12) and base_tup[0] < len(self.meta.typedefs):
-                        return base_tup[0]
-                return None
-            o = self.bin.va2off(data)
-            if o is None:
-                return None
-            t = self.il.type_from_ptr(u64(self.bin.d, o))
-            if t:
-                te2 = self.il._type_enum(t)
-                if te2 in (0x11, 0x12) and t[0] < len(self.meta.typedefs):
-                    return t[0]
+        if te in (0x15, 0x16):
+            return self.il.td_of_ty(ty)
         return None
 
     def _delegate_invoke_method(self, ty):
@@ -1195,25 +1236,7 @@ class _ValuesMixin:
         return idx.get(ek)
 
     def _generic_class_args(self, ty):
-        """Concrete Il2CppType arguments of a GENERICINST, if readable."""
-        if ty is None or self.il._type_enum(ty) != 0x15:
-            return None
-        synth = getattr(self.il, '_synthetic_lookup', lambda v: None)(ty[0])
-        if synth is not None:
-            return list(synth[1])
-        o = self.bin.va2off(ty[0])
-        if o is None:
-            return None
-        io = self.bin.va2off(u64(self.bin.d, o + 8))
-        if io is None:
-            return None
-        argc = u64(self.bin.d, io)
-        argv = u64(self.bin.d, io + 8)
-        out = []
-        for k in range(min(argc, 16)):
-            tp = self.bin.qword(argv + k * 8) if argv else None
-            out.append(self.il.type_from_ptr(tp) if tp else None)
-        return out
+        return self.il._generic_inst_args(ty) if ty and self.il._type_enum(ty) == 0x15 else None
 
     def _proved_struct_home(self, info, args, rty):
         """(slot, type) for a proved-generic struct home, else None.
@@ -1307,7 +1330,7 @@ class _ValuesMixin:
         text = getattr(recv, 'text', None) or ''
         kind = getattr(recv, 'kind', None)
         if kind in ('ptr', 'klass', 'usage', 'sfblob', 'initflag',
-                    'methodinfo', 'fptr', 'vtmethod', 'null'):
+                    'methodinfo', 'fptr', 'vtmethod', 'vtinfo', 'null'):
             if not (kind == 'ptr' and text.startswith('&')
                     and getattr(td, 'is_valuetype', False)):
                 return None
@@ -1321,7 +1344,12 @@ class _ValuesMixin:
         return (nm, ty)
 
     def _class_type_subst(self, ty):
-        """Substitute a delegate TypeDef's VAR with its instance argument."""
+        """Resolve a root class or method parameter at this call only."""
+        if ty and (ty[1] >> 16) & 255 == 0x1e:
+            method_args = getattr(self, '_call_method_args', None)
+            if method_args:
+                return self.il._subst_closed(ty, None, method_args) or ty
+            return ty
         args = getattr(self, '_call_class_args', None)
         if ty is None or not args or self.il._type_enum(ty) != 0x13:
             return ty
@@ -1356,18 +1384,8 @@ class _ValuesMixin:
             return True
         if te != 0x15:
             return False
-        synth = getattr(self.il, '_synthetic_lookup', lambda v: None)(ty[0])
-        if synth is not None:
-            base_tup = synth[0]
-            return bool(base_tup) and self.il._type_enum(base_tup) == 0x11
-        try:
-            o = self.bin.va2off(ty[0])
-            if o is None:
-                return False
-            t = self.il.type_from_ptr(u64(self.bin.d, o))
-        except Exception:
-            return False
-        return bool(t) and self.il._type_enum(t) == 0x11
+        base, _ = self.il._generic_parts(ty[0])
+        return self.il._type_enum(base) == 0x11
 
     def _struct_home_ty(self, e):
         """Proved struct type for a value stored into a stack home.
@@ -1396,7 +1414,7 @@ class _ValuesMixin:
         return ty
 
     def _klass_member(self, disp):
-        return {KLASS_STATIC_FIELDS: 'static_fields', KLASS_INITIALIZED: 'initialized',
+        return {KLASS_STATIC_FIELDS: 'static_fields', getattr(self.il, 'cctor_offset', KLASS_INITIALIZED): 'initialized',
                 0x10: 'name', 0x18: 'namespace',
                 # v31 layout, confirmed against the compiled IsInst fast
                 # path: the depth byte at 0x130 indexes the hierarchy array
@@ -1406,12 +1424,4 @@ class _ValuesMixin:
     # ------------------------------------------------------------------
     CMP_OPS = {Mnemonic.JE: '==', Mnemonic.JNE: '!=', Mnemonic.JL: '<', Mnemonic.JGE: '>=',
                Mnemonic.JG: '>', Mnemonic.JLE: '<=', Mnemonic.JA: '>', Mnemonic.JBE: '<=',
-               Mnemonic.JB: '<', Mnemonic.JAE: '>='}
-    # same op set as CMP_OPS/SETcc, for CMOVcc's flags-derived condition
-    # (batch 29). The six flag-specific variants (S/NS/O/NO/P/NP) are
-    # deliberately absent -- CMOVcc.get(mn) returns None for them, and the
-    # dispatch below renders `unknown` rather than guessing a comparison.
-    CMOV_OPS = {Mnemonic.CMOVA: '>', Mnemonic.CMOVAE: '>=', Mnemonic.CMOVB: '<',
-                Mnemonic.CMOVBE: '<=', Mnemonic.CMOVE: '==', Mnemonic.CMOVNE: '!=',
-                Mnemonic.CMOVG: '>', Mnemonic.CMOVGE: '>=', Mnemonic.CMOVL: '<',
-                Mnemonic.CMOVLE: '<='}
+               Mnemonic.JB: '<', Mnemonic.JAE: '>='} if HAVE_ICED else {}

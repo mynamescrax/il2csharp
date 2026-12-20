@@ -43,25 +43,21 @@ Desktop.ini
 # testgame/ is LOCAL ONLY (licensed game data; removed from git in the
 # 2026-09-28 history scrub — see docs/public_release.md). Never track it.
 work/
-work/logs/
-work/*_out/
-work/*.log
-work/*.err
-work/*.pid
 final_out/
 bckups/
 testgame/
 temptools/
-il2csharp_out/
 il2csharp_out*/
-b*_out1/
 *_out1/
 *_out2/
 *_dbg/
 *.zip
 
 # validation_reports: keep summaries/verification + SHA256SUMS, ignore big blobs
-validation_reports/**/*.methods.jsonl.gz
+*.tail-args.jsonl.gz
+*.full.json
+*.methods.jsonl.gz
+*.log.gz
 validation_reports/**/output_changes.diff.gz
 validation_reports/**/*comparison.json
 validation_reports/**/output_audit.json

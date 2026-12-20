@@ -71,6 +71,23 @@ def test_parser_gate_rejects_hidden_zero_width_recovery(tmp_path):
     assert report["bad_files"] == 1
     assert report["errors"] + report["missing"] + report["recovery_nodes"] > 0
 
+
+def test_error_coordinates_are_one_based_utf8_bytes_across_files(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from validate_corpus import parse_tree
+    row = '    int café = @@@;'.encode()
+    for i in range(20):
+        (tmp_path / f'Broken{i}.cs').write_bytes(b'class C {\r\n' + row + b'\r\n}')
+    path = tmp_path / 'diagnostics.json'
+    assert parse_tree(SimpleNamespace(tree=tmp_path, report=path)) == 1
+    result = json.loads(path.read_text(encoding='utf8'))
+    assert result['bad_files'] == 20
+    for diagnostics in result['details'].values():
+        for item in diagnostics:
+            assert item['row'] == 2
+            assert row[item['column'] - 1:].startswith(item['text'].encode())
+
 def test_sweep_comparison_works_after_reports_are_moved(tmp_path):
     import gzip
     import json
@@ -89,3 +106,35 @@ def test_sweep_comparison_works_after_reports_are_moved(tmp_path):
     assert compare(SimpleNamespace(before=str(tmp_path/'before.json'),
                                    after=str(tmp_path/'after.json'), report=str(report))) == 0
     assert json.loads(report.read_text())['changed_method_count'] == 1
+
+
+def test_labels_use_lexical_scopes_and_comment_line_endings():
+    for newline in ('\r','\n','\u0085','\u2028','\u2029'):
+        assert audit_body(['// note'+newline+'goto L_f;'])['dangling_gotos']==1
+    siblings = ['{ L_a: ; goto L_a; }', '{ L_a: ; goto L_a; }']
+    assert not any(audit_body(siblings).values())
+    for body in (['L_a: ; L_a: ;'], ['{ L_a: ; } L_a: ;'], ['L_a: ; { L_a: ; }']):
+        assert audit_body(body)['duplicate_labels']==1
+    for statement in ('x = ok ? L_a : 0;', 'M(L_a: 1);', 'Console.WriteLine("L_a:");'):
+        assert audit_body(['goto L_a;', statement])['dangling_gotos']==1
+
+
+def test_new_crash_in_an_added_method_is_in_the_comparison(tmp_path):
+    import gzip
+    import json
+    from types import SimpleNamespace as NS
+    from validate_corpus import compare
+    good = {'mi':1,'va':'0x100','type':'T','name':'M','sha256':'1'*64}
+    crash = {'mi':2,'va':'0x120','type':'T','name':'N','exception':'bad'}
+    for name, rows in [('a',[good]),('b',[good,crash])]:
+        manifest=tmp_path/(name+'.methods.jsonl.gz')
+        with gzip.open(manifest,'wt') as f:
+            for row in rows:
+                f.write(json.dumps(row)+'\n')
+        (tmp_path/name).write_text(json.dumps({'method_manifest':str(tmp_path/'archive')+'\\'+manifest.name,
+            'metadata_sha256':'same','binary_sha256':'same','methods':len(rows)}))
+    report=tmp_path/'diff.json'
+    assert compare(NS(before=tmp_path/'a',after=tmp_path/'b',report=report))==0
+    result=json.loads(report.read_bytes())
+    assert result['new_crash_count']==1 and result['new_crashes']==[crash]
+    assert result['added_methods']==[2] and result['changed_method_count']==0

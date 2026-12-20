@@ -110,6 +110,17 @@ def test_call_to_provable_target_reads_only_its_arguments():
     assert _sig(code, {other: bytes.fromhex('4889c8c3')}) == ('g', '', '', '')
 
 
+def test_a_second_call_has_no_remaining_volatile_argument_to_trace():
+    first, second = BASE + 0x100, BASE + 0x200
+    code = 'e8' + _rel32(BASE + 5, first) + 'e8' + _rel32(BASE + 10, second) + 'c3'
+    il = _IL({BASE: bytes.fromhex(code), first: bytes.fromhex('4889c8c3'), second: bytes.fromhex('4889d0c3')})
+    assert entry_live_args(il, BASE) == ('g', '', '', '')
+    assert not any(key[1] == second for key in il._entry_live_cache)
+    # A tail still needs its stack-argument proof after all volatile registers were killed.
+    code = 'e8' + _rel32(BASE + 5, first) + 'e9' + _rel32(BASE + 10, second)
+    assert _sig(code, {first: b'\xc3', second: bytes.fromhex('488b442428c3')}) is None
+
+
 def test_memoized_answer_is_order_independent():
     other = BASE + 0x100
     blobs = {BASE: bytes.fromhex('e8' + _rel32(BASE + 5, other) + 'c3'),
@@ -151,3 +162,13 @@ def test_result_width_declines_untyped_copy_write_and_rax():
     assert _width('f30f2ac1' 'c3') is None        # cvtsi2ss xmm0,ecx (write)
     assert _width('4889c1' 'f30f590500000000') is None   # mov rcx,rax first
     assert _width('c3') is None                   # nothing read before ret
+
+
+def test_only_the_old_accumulator_value_competes_with_an_xmm_return():
+    convert = 'f2480f2cc8'  # cvttsd2si rcx,xmm0
+    for prefix in ('b82a000000', '48c7c02a000000 48f7eb', '31c0 4801c3'):
+        assert _width(prefix + convert) == 8
+    assert _width('f2480f2cc0') == 8  # cvttsd2si rax,xmm0 writes RAX
+    assert _width('f30f2cc0') == 4
+    for prefix in ('488b00', '0fb6c0', '4887c1', '480f44c1', 'b000', '6689d0', '4889c1 31c0'):
+        assert _width(prefix + convert) is None

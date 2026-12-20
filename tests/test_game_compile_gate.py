@@ -1,7 +1,7 @@
 """Real-SDK compile gate on the promoted mscorlib tree (needs fixture).
 
 Compiles final_out/mscorlib with Roslyn and requires zero syntax
-errors (CS1xxx). Binding errors are reported, not gated: game trees
+errors from the parser. Binding errors are reported, not gated: game trees
 have no reference closure here and mscorlib self-hosts. Skips when
 no dotnet SDK is present. Proves the emitter output is compiler
 ingestible end to end, beyond tree-sitter parse gates.

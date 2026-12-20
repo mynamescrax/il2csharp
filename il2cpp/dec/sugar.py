@@ -1,160 +1,11 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.cfg import _LIT_RX, _in_string
+from il2cpp.cfg import _in_string
 from il2cpp.metadata import source_params
 from il2cpp.names import emit_ident
+from il2cpp.text import bit_condition, _outer_parens, mask_literals, qualified, sub_code
 
-
-class _LateDecompiler:
-    """Late-bound stand-in for il2cpp.dec.Decompiler.
-
-    This module is imported while il2cpp.dec is still initialising, so the
-    class is looked up on first attribute use rather than at import time.
-    """
-
-    def __getattr__(self, name):
-        from il2cpp.dec import Decompiler as _D
-        return getattr(_D, name)
-
-    def __setattr__(self, name, value):
-        from il2cpp.dec import Decompiler as _D
-        setattr(_D, name, value)
-
-
-Decompiler = _LateDecompiler()
 
 class _SugarMixin:
-    def _image_table_fold(self, lines: List[str]) -> List[str]:
-        """`*(&data_180000000 + i*4 + T) + &data_180000000` is the runtime's
-        RVA function-table idiom: the il2cpp-section tables (invoker/thunk
-        pointer arrays) hold rel32 offsets the code reads and rebases to a
-        VA. The double-base dance collapses to one named table access; the
-        index arithmetic stays exactly as composed."""
-        out = []
-        for s in lines:
-            m = self._IMG_TABLE_RX.search(s)
-            if m:
-                va = 0x180000000 + int(m.group(2), 16)
-                s = s[:m.start()] + '*(data_%x + %s)' % (va, m.group(1)) + s[m.end():]
-            out.append(s)
-        return out
-
-    def _is_sugar(self, lines: List[str]) -> List[str]:
-        """The inlined il2cpp IsInst fast path: a depth pre-check
-        (`objType.typeHierarchyDepth < typeof(T).typeHierarchyDepth`, taken
-        when definitely-not-T) and the hierarchy check
-        (`objType.typeHierarchy[T.depth - 1] != typeof(T)`). With the
-        `klass = recv.getClass()` link both become `recv is T`."""
-        link = {}
-        tlink = {}
-        for s in lines:
-            m = self._GETCLASS_RX.match(s)
-            if m:
-                link[m.group(1)] = m.group(2)
-            m = re.match(r'^\s*(?:[A-Za-z_][\w.]*\s+)?(\w+) = (typeof\([^)]*\));', s)
-            if m:
-                tlink[m.group(1)] = m.group(2)[7:-1]
-
-        def ty_of(t: str) -> str:
-            # the is-RHS is a type name, not a typeof() expression
-            if t.startswith('typeof(') and t.endswith(')'):
-                return t[7:-1]
-            return tlink.get(t, t)
-
-        def same_t(a: str, b: str) -> bool:
-            if a.startswith('typeof('):
-                a = a[7:-1]
-            if b.startswith('typeof('):
-                b = b[7:-1]
-            return a == b or tlink.get(a) == tlink.get(b)
-
-        def rw_cond(c: str) -> str:
-            m = self._DEPTH_RX.search(c)
-            if m:
-                k = link.get(m.group(1), m.group(1))
-                return c[:m.start()] + '!(%s is %s)' % (k, ty_of(m.group(2))) + c[m.end():]
-            m = self._HIER_RX.search(c)
-            if m and same_t(m.group(2), m.group(3)):
-                k = link.get(m.group(1), m.group(1))
-                return c[:m.start()] + '!(%s is %s)' % (k, ty_of(m.group(2))) + c[m.end():]
-            return c
-
-        out = []
-        for s in lines:
-            if '.typeHierarchyDepth' not in s and '.typeHierarchy ' not in s:
-                out.append(s)
-                continue
-            m = re.match(r'^(\s*)(if|while) \((.*)\)\s*$', s)
-            if m:
-                out.append('%s%s (%s)' % (m.group(1), m.group(2),
-                                          rw_cond(m.group(3))))
-                continue
-            m = re.match(r'^(\s*)return (.*);\s*$', s)
-            if m and ('typeHierarchy' in m.group(2)):
-                out.append('%sreturn %s;' % (m.group(1), rw_cond(m.group(2))))
-                continue
-            out.append(s)
-        # a rewritten condition no longer names the link temps: drop the
-        # `objN = recv.getClass();` / `objN = typeof(T);` decls whose only
-        # remaining occurrence is the declaration itself
-        drops = set()
-        for t in set(link) | set(tlink):
-            tr = re.compile(r'(?<![\w.])%s(?![\w])' % re.escape(t))
-            if sum(1 for s in out if tr.search(s)) <= 1:
-                drops.add(t)
-        if drops:
-            drx = re.compile(r'^\s*(?:[A-Za-z_][\w.]*(?:<[^=]*?>)?(?:\[\d*\])*(?:\* )?)?(%s) = '
-                             % '|'.join(re.escape(d) for d in sorted(drops)))
-            out = [s for s in out if not drx.match(s)]
-        return out
-
-    # fix 72b: closure-class members start with `<>` (`<>9__1_0`, the
-    # `<>c` singleton `<>9`) -- `\w+` never matched them, so a named
-    # delegate-cache store was never marked seen and its byte-cast
-    # twin (fix 72c) always survived.
-    _SF_NAMED_RX = re.compile(
-        r'^\s*(typeof\([^)]*\)|[\w.]+)\.((?:<>)*\w+) = (.*);\s*$')
-    _SF_BLOB_RX = re.compile(
-        r'^\s*((?:typeof\([^)]*\)|[\w.]+)\.__static_fields)(?: \+ (0x[0-9a-f]+|\d+))? = (.*);\s*$')
-    # fix 72c: the same twin through the residual-pointer render --
-    # the store's address composed through an ADD, so `_render`'s
-    # `*(E + N)` spelling became `((byte*)BLOB + N)[0] = v;`
-    # (1,403 sites, most of them the __c delegate-cache slot).
-    _SF_BCAST_RX = re.compile(
-        r'^\s*\(\(byte\*\)((?:typeof\([^)]*\)|[\w.<>]+)\.__static_fields)'
-        r'(?: \+ (0x[0-9a-f]+|\d+))?\)\[0\] = (.*);\s*$')
-    # fix 72d: the twin's spelling AT DEDUPE TIME is the star-deref
-    # store (renamed_locals mints it, _render re-spells it into the
-    # byte-cast form at the very end) -- the spelling the original
-    # blob regex and the byte-cast regex both miss.
-    _SF_BSTAR_RX = re.compile(
-        r'^\s*\*\(((?:typeof\([^)]*\)|[\w.<>]+)\.__static_fields)'
-        r'(?: \+ (0x[0-9a-f]+|\d+))?\) = (.*);\s*$')
-
-    _CLSINIT_IF_RX = re.compile(
-        r'^\s*if \(!?\(?'
-        r'((?:typeof\([^)]*\)|[\w.]+)\.initialized'
-        r'|\*\((?:obj|num|flag|real)\d+ \+ (?:0xe4|224)\))'
-        r'\s*(==|!=)\s*((?:obj|num|flag|real)\d+|0)'
-        r'\)?\)?\s*$')
-    _CLSINIT_IF2_RX = re.compile(
-        r'^\s*if \(!?\(?((?:obj|num|flag|real)\d+)'
-        r'\s*(==|!=)\s*'
-        r'((?:typeof\([^)]*\)|[\w.]+)\.initialized)'
-        r'\)?\)?\s*$')
-    _CLSINIT_BODY_RX = re.compile(
-        r'^(?:[\w.]+ = )?il2cpp_runtime_class_init\((?:[\w.]+|typeof\([^)]*\))\);$')
-    # dead register copies and hoisted klass loads MSVC schedules inside the
-    # guard block (both side-effect-free; the block's only live effect is
-    # the class-init call itself)
-    _CLSINIT_COPY_RX = re.compile(
-        r'^(?:obj|num|flag|real)\d+ = (?:(?:obj|num|flag|real)\d+|typeof\([^)]*\));$')
-    # a stray `objN = il2cpp_runtime_class_init(...)` outside a stripped
-    # guard: the helper returns the klass, so the assignment reads as a
-    # plain klass load (which _drop_dead_locals removes once unused)
-    _CLSINIT_ASSIGN_RX = re.compile(
-        r'^(?:(object|Type)\s+)?(\w+) = il2cpp_runtime_class_init'
-        r'\((?:typeof\(([^)]*)\)|([\w.]+))\);$')
-
     # fix 61c: a 16-bit zero-extension now spells its own mask, so the
     # identity strip has to know both widths. fix 68: the strip itself
     # moved off a character-class regex onto _bzext_strip's balanced-
@@ -163,8 +14,8 @@ class _SugarMixin:
     _BZEXT_KW = frozenset(('if', 'while', 'switch', 'for', 'foreach',
                           'using', 'lock', 'catch', 'fixed'))
 
-    @staticmethod
-    def _bzext_strip(s):
+    @classmethod
+    def _bzext_strip(cls, s, comment=False):
         """Zero-extension of a byte is the identity (`b & 0xFF == b`
         for both byte and bool in C#); strip the `/*z*/`-marked mask
         wherever it survives. Two shapes (batch 58 sizing, work/
@@ -204,10 +55,13 @@ class _SugarMixin:
         paren belonging to anything else."""
         pos = 0
         while True:
-            blank = _LIT_RX.sub(lambda mm: 'x' * len(mm.group(0)), s)
-            am = Decompiler._BZEXT_ANCHOR_RX.search(blank, pos)
+            am = cls._BZEXT_ANCHOR_RX.search(s, pos)
             if am is None:
                 return s
+            blank = mask_literals(s, comment)[0]
+            if blank[am.start()] == '\0':
+                pos = am.end()
+                continue
             end = am.end()
             if end < len(blank) and blank[end] == ')':
                 depth = 1
@@ -244,7 +98,7 @@ class _SugarMixin:
                             pass
                         elif before.isspace():
                             wm = re.search(r'([A-Za-z_]\w*)\s*$', blank[:open_idx])
-                            if wm and wm.group(1) in Decompiler._BZEXT_KW:
+                            if wm and wm.group(1) in cls._BZEXT_KW:
                                 reject = True
                         elif before != '':
                             reject = True
@@ -255,103 +109,34 @@ class _SugarMixin:
             s = s[:am.start()] + s[end:]
             pos = am.start()
 
-    # The first alternative is the original ASCII rule, byte-for-byte; the
-    # second admits an obfuscated (non-ASCII) property name, which the old
-    # pattern could never match, so `<X>k__BackingField` reached the tree raw
-    # and unlexable.
-    _BK_RX = re.compile(r'<([A-Za-z_]\w*|[^<>\x00-\x7f][^<>]*)>k__BackingField')
-    _STATIC_ADDR_RX = re.compile(
-        r'(typeof\(([A-Za-z_][\w.]*(?:<[^()]*>)?)\)\.__static_fields'
-        r'(?: \+ (0x[0-9a-fA-F]+|\d+))?)')
+    _MEMBER_RX = re.compile(
+        r'typeof\((?P<owner>[A-Za-z_][\w.]*(?:<[^()]*>)?)\)\.__static_fields\b'
+        r'(?: \+ (?P<offset>0x[0-9a-fA-F]+|\d+)\b)?'
+        r'|<(?P<backing>[A-Za-z_]\w*|[^<>\x00-\x7f][^<>]*)>k__BackingField'
+        r'|(?<![\w.>)\]])\((?P<receiver>[\w.]+)\)\.')
 
     def _member_fold(self, lines: List[str]) -> List[str]:
-        """Two render-quality folds, both literal-aware:
-        - compiler auto-property fields render as `<Foo>k__BackingField`;
-          the diamond/suffix is metadata noise -- the accessor pair IS the
-          property, so the field reads `Foo`.
-        - a `typeof(T).__static_fields + N` blob whose offset resolves
-          through the metadata static-field map reads `typeof(T).field`
-          (same as the klass-chain named-store path). Intermediate hops of
-          a longer address chain (blob followed by more arithmetic) stay
-          raw -- the named form would fold the wrong offset."""
-        out = []
-        for s in lines:
-            parts = re.split(r'("[^"\\]*(?:\\.[^"\\]*)*")', s)
-            for k in range(0, len(parts), 2):
-                parts[k] = self._fold_static_addrs(parts[k])
-                parts[k] = self._BK_RX.sub(
-                    lambda m: emit_ident(m.group(1)), parts[k])
-                # stale receiver parens (fix 40d): a fix-40 fold
-                # parenthesized the then-complex receiver, and a
-                # rewrite here (accessor -> property) simplified the
-                # inside to a plain token/dotted text. `(token).` is
-                # never a cast (casts take an operand, not a dot).
-                # fix 134e: a `(` glued to `>`/`)`/`]` is a CALL
-                # paren (`Find<T>(true).Length`, `f()(x).y`) --
-                # stripping it glued callee to argument
-                # (`Find<T>true.Length`). Rendered binary operators
-                # are space-separated, so `>(` is never `a > (b)`.
-                parts[k] = re.sub(r'(?<![\w.>)\]])\(([\w.]+)\)\.', r'\1.', parts[k])
-            out.append(''.join(parts))
-        return out
+        """Resolve named storage without consuming the surrounding call's parentheses."""
+        def replace(m):
+            if '\0' in code[m.start():m.end()]:
+                return m[0]
+            if m['receiver']:
+                return m['receiver'] + '.'
+            if m['backing']:
+                return emit_ident(m['backing'])
+            after = code[m.end():].lstrip(' \t\0')
+            if after.startswith(('+', '-', '*', '/', '.')):
+                return m[0]
+            field = self._static_field_name(m['owner'], m['offset'])
+            return m['owner'] + '.' + field if field else m[0]
 
-    def _fold_static_addrs(self, text):
-        m = self._STATIC_ADDR_RX.search(text)
-        while m:
-            # fix 72b: look PAST whitespace -- rendered chains are
-            # space-separated, so the old one-char check saw `' '`
-            # and an intermediate `+ N` hop folded anyway (naming
-            # the first offset's field for an address past it). The
-            # tuple also avoids `'' in '+-*/'` (empty string is a
-            # substring of anything), which silently disabled the
-            # guard at end-of-string.
-            after = text[m.end():].lstrip()[:1]
-            if after in ('+', '-', '*', '/'):
-                return text
-            # fix 72b: a `.` after the blob is the lifter's own
-            # unresolved-offset miss spelling (`.__static_N`);
-            # naming the blob as its offset-0 field while the
-            # suffix claims another offset minted a
-            # confidently-wrong name. Leave it honest (fix 72 in
-            # il2csharp.py resolves the resolvable ones upstream).
-            if after == '.':
-                return text
-            fi = self._static_field_name(m.group(2), m.group(3))
-            if fi is None:
-                return text
-            start = m.start()
-            end = m.end()
-            pre = text[start - 1] if start > 0 else ''
-            # a `(` immediately before the blob is the enclosing CALL's
-            # paren (write_barrier(typeof...) -- do not swallow it; a bare
-            # (blob) with a matching `)` after is the blob's own group.
-            # `pre == '(' and after == ')'` alone CANNOT tell those apart:
-            # in a SINGLE-ARGUMENT call (`NotifyPropertyChanged(blob);`) the
-            # `(` is the call's open paren and the `)` is its close paren,
-            # and swallowing both glued the callee to its argument
-            # (`NotifyPropertyChangedtypeof(X).field;`). The batch-16
-            # write_barrier fix only held because that call has a second
-            # arg, so `after` was `,`. Disambiguate one char further out: a
-            # call paren attaches directly to the callee identifier, a
-            # grouping paren never does.
-            pre2 = text[start - 2] if start > 1 else ''
-            call_paren = bool(pre2) and (pre2.isalnum() or pre2 == '_')
-            # fix 58d: this decompiler also spells callees with a trailing
-            # annotation -- `Method() /*indirect*/(args)`, `sub_X/*shared
-            # body, N candidates*/(args)`. The char before those call
-            # parens is `/`, not an identifier char, so the test above
-            # read them as grouping parens and glued the callee to its
-            # argument. A call paren attaches directly to the callee's
-            # closing comment just as it does to its identifier.
-            if not call_paren and start > 2 and text[start - 3:start - 1] == '*/':
-                call_paren = True
-            if pre == '(' and after == ')' and not call_paren:
-                start = start - 1
-                end = end + 1
-            text = '%stypeof(%s).%s%s' % (text[:start], m.group(2), fi,
-                                          text[end:])
-            m = self._STATIC_ADDR_RX.search(text, start + 10)
-        return text
+        out, comment = [], False
+        for line in lines:
+            if comment or '/*' in line or ').' in line or '>k__BackingField' in line:
+                code, comment = mask_literals(line, comment)
+                line = sub_code(self._MEMBER_RX, replace, line, code)
+            out.append(line)
+        return out
 
     _SF_DECL_RX = re.compile(r'^([\w.<>\[\], ]+)\s+([A-Za-z_]\w*)\s*=\s*(.+);$')
     _SF_RHS_RX = re.compile(r'^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$')
@@ -498,24 +283,14 @@ class _SugarMixin:
         return None
 
     def _td_idx_by_name(self, full):
-        # Per INSTANCE, never per class: the values are TypeDef indices, which
-        # are binary-local (CLAUDE.md), so a class-level map hands a second
-        # Decompiler -- a second fixture -- another binary's indices, and
-        # _static_field_name then names another type's static field.
-        c = self.__dict__.setdefault('_tdname_cache', None)
-        if c is None:
-            c = {}
-            try:
-                for i, td in enumerate(self.L.meta.typedefs):
-                    c.setdefault((td.namespace, td.name), i)
-            except Exception:
-                c = {}
-            self.__dict__['_tdname_cache'] = c
-        if '.' in full:
-            ns, nm0 = full.rsplit('.', 1)
-        else:
-            ns, nm0 = '', full
-        return c.get((ns, nm0))
+        if '_tdname_cache' not in self.__dict__:
+            mapping = {}
+            for i, td in enumerate(self.L.meta.typedefs):
+                key = td.namespace, td.name
+                mapping[key] = None if key in mapping else i
+            self._tdname_cache = mapping
+        namespace, _, name = full.rpartition('.')
+        return self._tdname_cache.get((namespace, name))
 
     def _static_field_name(self, full, off):
         td = self._td_idx_by_name(full)
@@ -541,106 +316,8 @@ class _SugarMixin:
         ent = self.L.il.static_off_path(td, k)
         return ent[0] if ent is not None else None
 
-    def _sfblob_dedupe(self, lines: List[str]) -> List[str]:
-        """The static-field stores render twice: once through the named
-        field (`typeof(X).fieldName = v;`, from the klass chain) and once
-        through the blob register (`typeof(X).__static_fields + N = v;`,
-        the use-count re-render with the type dropped). Keep the named
-        one, drop the blob twin that assigns the same value -- but only
-        when the key writes one unambiguous offset (Dec F6)."""
-        # fix 72c: two-phase -- named twins are collected first, so
-        # a blob/byte-cast twin is dropped wherever it sits relative
-        # to its named twin (the old single pass kept both when the
-        # twin rendered first).
-        seen = {}          # (owner, value) -> True
-        for s in lines:
-            m = self._SF_NAMED_RX.match(s)
-            if m and '.__static' not in m.group(2):
-                seen[(m.group(1), m.group(3))] = True
-        # Dec F6: (owner, value) alone is not the twin's identity -- two
-        # static fields of one type can receive the same value. The named
-        # store only proves the blob write redundant when that key has a
-        # single offset spelling; with several the twin is ambiguous, so
-        # keep them all (raw is honest).
-        offsets = {}       # (owner, value) -> set of offset spellings
-        blob = []          # one match per line, aligned with `lines`
-        for s in lines:
-            m = self._SF_BLOB_RX.match(s) or self._SF_BSTAR_RX.match(s) \
-                or self._SF_BCAST_RX.match(s)
-            blob.append(m)
-            if m:
-                owner = m.group(1)[: -len('.__static_fields')]
-                offsets.setdefault((owner, m.group(3)),
-                                   set()).add(m.group(2))
-        out = []
-        for s, m in zip(lines, blob):
-            if m:
-                owner = m.group(1)[: -len('.__static_fields')]
-                key = (owner, m.group(3))
-                if seen.get(key) and len(offsets.get(key, ())) <= 1:
-                    continue
-            out.append(s)
-        return out
-
-    def _class_init_strip(self, lines):
-        """The runtime's one-time class-init guard: `if (k.initialized == 0) {
-        il2cpp_runtime_class_init(k); }` is bookkeeping; drop it. Guards that
-        compare the flag against a register temp (the lifter's reads through
-        the klass object) or deref the klass pointer directly (`*(objN +
-        0xe4) == 0`) are the same shape as long as the guard body's own
-        class-init argument is the same klass. The preceding
-        `Type objN = typeof(X);` dies in _drop_dead_locals when nothing else
-        reads it."""
-        out = []
-        i, n = 0, len(lines)
-        while i < n:
-            m = self._CLSINIT_IF_RX.match(lines[i])
-            lhs = m.group(1) if m else None
-            if not m:
-                m2 = self._CLSINIT_IF2_RX.match(lines[i])
-                lhs = m2.group(3) if m2 else None
-            tok = None
-            if m or m2:
-                if lhs.startswith('*'):
-                    tm = re.match(r'\*\(((?:obj|num|flag|real)\d+) \+', lhs)
-                    tok = tm.group(1) if tm else None
-                else:
-                    tok = lhs[: -len('.initialized')]
-                if i + 1 < n and lines[i + 1].strip() == '{':
-                    j = i + 2
-                    ok = True
-                    saw = False
-                    while j < n and lines[j].strip() != '}':
-                        t = lines[j].strip()
-                        if self._CLSINIT_COPY_RX.match(t):
-                            pass
-                        else:
-                            bm = self._CLSINIT_BODY_RX.match(t)
-                            if bm:
-                                arg = t[t.find('(') + 1:t.rfind(')')]
-                                if tok is None or arg == tok:
-                                    saw = True
-                                else:
-                                    ok = False
-                                    break
-                            else:
-                                ok = False
-                                break
-                        j += 1
-                    if ok and saw and (j + 1 >= n or lines[j + 1].strip() != 'else'):
-                        i = j + 1
-                        continue
-            am = self._CLSINIT_ASSIGN_RX.match(lines[i])
-            if am:
-                if am.group(3):
-                    val = 'typeof(%s)' % am.group(3)
-                else:
-                    val = am.group(4)
-                decl = ('%s ' % am.group(1)) if am.group(1) else ''
-                lines[i] = '%s%s = %s;' % (decl, am.group(2), val)
-            out.append(lines[i])
-            i += 1
-        return out
+    _BOOL_SET_RX = re.compile(r'^(\s*(?:bool )?)(flag\d+) = (.+);$')
+    _BOOL_TEST_RX = re.compile(r'(?<![\w.])(flag\d+) (!=|==) 0\b')
 
     def _bool_sugar(self, lines, m=None):
         """Zero-extension of a byte is the identity in C# (`b & 0xFF` == b
@@ -650,45 +327,47 @@ class _SugarMixin:
         if m is not None:
             try:
                 rt = self.L.il.types[m.return_type]
-                ret_is_bool = bool(rt) and self.L.il._type_enum(rt) == 0x02
+                ret_is_bool = bool(rt) and not rt[1] & (1 << 29) and self.L.il._type_enum(rt) == 0x02
             except Exception:
                 ret_is_bool = False
         else:
             ret_is_bool = False
+        params = getattr(getattr(self, 'L', None), '_param_names', ())
         out = []
+        comment = False
         for s in lines:
-            s = self._bzext_strip(s)
-            if ret_is_bool:
+            if '/*z*/' in s:
+                s = self._bzext_strip(s, comment)
+            start_comment = comment
+            code, comment = mask_literals(s, comment)
+            if ret_is_bool and code.startswith('return '):
                 if s in ('return 0;', 'return 1;'):
                     s = 'return true;' if s == 'return 1;' else 'return false;'
-                m = re.match(r'^return \(([^?]+?) \? 1 : 0\);$', s)
-                if m and (re.search(r'[<>!=]', m.group(1)) or re.fullmatch(r'flag\d+', m.group(1).strip())):
-                    s = 'return %s;' % m.group(1)
-            # flagN locals are bool by construction: `cond ? 1 : 0` renders
-            # of a setcc fold back to the bare condition. The condition must
-            # not itself contain a ternary (junk renders from setcc chains
-            # like `a ? 1 : 0 | b != 0 ? 1 : 0` stay as-is).
-            # flagN locals are bool by construction: `cond ? 1 : 0` renders
-            # of a setcc fold back to the bare condition. The plain (no
-            # trailing-parens) forms guard with [^?] so a condition that is
-            # itself a ternary (junk renders like `a ? 1 : 0 | b != 0 ? 1 : 0`)
-            # is never unfolded; the paren-wrapped form was validated
-            # tree-wide in earlier batches and stays exactly as is.
-            # paren-wrapped forms use the same [^?] guard as the plain
-            # ones below: a lazy (.+?) spans a `&`-joined pair of
-            # ternaries (`(A ? 1 : 0) & (B ? 1 : 0)`), dropping the outer
-            # parens asymmetrically into unparseable text (101899 etc.).
-            s = re.sub(r'\b(flag\d+) = \(([^?]+?) \? 1 : 0\);$', r'\1 = \2;', s)
-            s = re.sub(r'\bbool (flag\d+) = \(([^?]+?) \? 1 : 0\);$', r'bool \1 = \2;', s)
-            s = re.sub(r'\bbool (flag\d+) = ([^?]+?) \? 1 : 0;$', r'bool \1 = \2;', s)
-            s = re.sub(r'\b(flag\d+) = ([^?]+?) \? 1 : 0;$', r'\1 = \2;', s)
-            s = re.sub(r'\bbool (flag\d+) = ([^?]+?) \? 1 : 0;$', r'bool \1 = \2;', s)
-            s = re.sub(r'\b(flag\d+) = 0;$', r'\1 = false;', s)
-            s = re.sub(r'\bbool (flag\d+) = 0;$', r'bool \1 = false;', s)
-            s = re.sub(r'\b(flag\d+) = 1;$', r'\1 = true;', s)
-            s = re.sub(r'\bbool (flag\d+) = 1;$', r'bool \1 = true;', s)
-            s = re.sub(r'\b(flag\d+) != 0\b', r'\1', s)
-            s = re.sub(r'\b(flag\d+) == 0\b', r'!\1', s)
+                else:
+                    pred = bit_condition(code[7:-1]) if code.endswith(';') else None
+                    if pred and (re.search(r'[<>!=]|(?:float|double)\.IsNaN\(', pred) or
+                                 re.fullmatch(r'flag\d+', pred.strip())):
+                        s = 'return %s;' % s[8:8+len(pred)]
+            if 'flag' in code:
+                assignment = self._BOOL_SET_RX.fullmatch(code)
+                if assignment and assignment[2] not in params:
+                    rhs = assignment[3]
+                    if rhs in ('0', '1'):
+                        s = s[:assignment.start(3)] + ('true;' if rhs == '1' else 'false;')
+                    else:
+                        start = assignment.start(3)
+                        value = s[start:assignment.end(3)]
+                        pred = bit_condition('(' + value + ')' if rhs.endswith(' ? 1 : 0') else value)
+                        if pred:
+                            s = s[:start] + pred + ';'
+                if '!= 0' in s or '== 0' in s:
+                    if len(s) != len(code):
+                        code = mask_literals(s, start_comment)[0]
+                    def test(hit):
+                        if hit[1] in params or qualified(code, hit.start()):
+                            return hit[0]
+                        return ('!' if hit[2] == '==' else '') + hit[1]
+                    s = sub_code(self._BOOL_TEST_RX, test, s, code)
             out.append(s)
         return out
 
@@ -767,20 +446,4 @@ class _SugarMixin:
             i = j + 1
         return out
 
-    @staticmethod
-    def _paren_wraps_whole(s):
-        """True when s starts with '(' and that paren closes exactly at
-        the last char -- string-literal aware, so a ')' or '(' inside a
-        literal cannot skew the depth count."""
-        masked = _LIT_RX.sub(lambda mm: '""' if mm.group(0).startswith('"')
-                             else "''", s)
-        depth = 0
-        for k, c in enumerate(masked):
-            if c == '(':
-                depth += 1
-            elif c == ')':
-                depth -= 1
-                if depth == 0:
-                    return k == len(masked) - 1
-        return False
-
+    _paren_wraps_whole = staticmethod(_outer_parens)

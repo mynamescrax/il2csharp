@@ -278,6 +278,9 @@ def array_fill_sites(lift, blocks, pads, method=None):
     seen=set(); candidates=[]
     while cur not in seen:
         seen.add(cur); b=blocks[cur]
+        # The single-entry prefix executes at most once. An array allocated
+        # here must keep its identity through the loop and the final return.
+        allocs.update(i.ip for i in b.insns if i.is_call_near and i.near_branch_target in lift.rt_arrnew)
         if len(b.succs)!=1 or b.succs[0] not in reached:
             break
         nxt=b.succs[0]; use=blocks[nxt]

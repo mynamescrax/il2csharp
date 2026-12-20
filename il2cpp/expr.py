@@ -1,9 +1,19 @@
 from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.text import mask_literals
+
+def next_value_name(lift):
+    """Unknown register values, merge variables and cycle spills share one namespace."""
+    i = getattr(lift, '_u', 0) + 1
+    reserved = getattr(lift, '_param_names', ())
+    while f'v{i}' in reserved:
+        i += 1
+    lift._u = i
+    return f'v{i}'
+
 
 class Expr:
     __slots__ = ('text', 'ty', 'kind', 'recv',
-                 # use-binding / precedence state, read through __getattr__
-                 # until first set, so creation stays allocation-free
+                 # Hot fields have explicit defaults; only optional proofs are sparse.
                  '_uses', '_use_ip', '_defpos', '_prec', '_usg_idx',
                  '_sites',
                  # fix 58: minted by the entry seed or by _fresh_unknowns,
@@ -33,27 +43,22 @@ class Expr:
                  # newarr (exact runtime klass); `_arr_klass` carries an
                  # array's (type, exactness) on its klass-pointer load.
                  '_newarr', '_arr_klass',
+                 # A saved element address and a row-major index must
+                 # retain the exact array value that produced them.
+                 '_array_addr', '_matrix', '_index_terms', '_array_delta', '_byval_addr',
                   # element-class fold: dry unanimous-merge proof that a
                   # value is a same-method newarr of the carried array
                   # type. Pass 2 reads dry end_states at loop back-edges,
                   # so without this the proof dies at every loop header.
                   '_dry_proof',
-                  # sidecar phase 1: merge-side unanimous whole-tile
-                  # proof (origin text, offset, width, closed type key,
-                  # bytes). Consumers reroot exact tiles through it;
-                  # nothing reads it yet (record-only).
-                  '_tile_proof',
                   # fix 139: (mi, class_args, name) of the interface slot an
                   # `il2cpp_interface_get_method` result resolves; `_call`
                   # renders `call [rax]` through it as a managed call
-                  '_ifm',
-                  # fix 140: the object a `K.typeHierarchy` read came from
-                  # (record-only: `recv` would change binding behaviour)
-                  '_hobj',
-                  # LEA of a decoded TypeInfo usage slot, not its class value.
-                   '_typeinfo_slot',
+                  '_ifm', '_vslot',
+                  # LEA records the address; an initializer returns its value.
+                   '_usage_slot', '_field',
                    # Proven NEG carry / self-SBB / Boolean mask, with next IP.
-                   '_mask_step')
+                   '_mask_step', '_sign_of', '_low_bool', '_zero_width')
 
     def __init__(self, text, ty=None, kind='?', recv=None):
         self.text = text      # rendered C# expression
@@ -61,31 +66,12 @@ class Expr:
         self.kind = kind      # 'obj','klass','int','float','str','arr','ptr','?','null','initflag'
         self.recv = recv      # for klass exprs: the object it was loaded from
 
-    def __getattr__(self, name):
-        # defaults for the use-binding slots: unset means "never used".
-        # __getattr__ only fires on a miss, so bound expressions pay nothing
-        # extra after the first assignment.
-        if name == '_use_ip':
-            return -1
-        if name in ('_uses', '_defpos', '_prec', '_usg_idx', '_sites'):
-            return None
-        if name == '_unk':
-            return False
-        if name == '_mi':
-            return None
-        if name == '_no_bind':
-            return False
-        if name == '_alloc':
-            return None
-        if name == '_newarr':
-            return False
-        if name == '_arr_klass':
-            return None
-        if name == '_dry_proof':
-            return None
-        if name == '_tile_proof':
-            return None
-        raise AttributeError(name)
+        self._use_ip = -1
+        self._uses = self._defpos = self._prec = self._usg_idx = self._sites = None
+        self._mi = self._alloc = self._arr_klass = self._dry_proof = None
+        self._unk = self._no_bind = self._newarr = False
+        self._stack_offset = self._slice = self._ifm = self._vslot = None
+        self._array_addr = self._matrix = None
 
     def __repr__(self):
         return 'E(%s)' % self.text
@@ -130,9 +116,9 @@ def _tile_proof_for(vals, type_key):
             return None
         ids = []
         for v in vals:
-            if not isinstance(v, Expr):
+            if not isinstance(v, Expr) or v._unk:
                 return None
-            sl = getattr(v, '_slice', None)
+            sl = v._slice
             if sl is None or len(sl) != 3:
                 return None
             o, off, w = sl
@@ -146,12 +132,34 @@ def _tile_proof_for(vals, type_key):
                 return None
             if ck is None:
                 return None
-            ids.append((ot, ck, off, w, getattr(v, '_bytes', None)))
+            ids.append((ot, ck, off, w, getattr(v, '_bytes', getattr(o, '_bytes', None))))
         if len(set(ids)) != 1:
             return None
         return ids[0]
     except Exception:
         return None
+
+
+def same_value(a, b):
+    """Only carry a predecessor's hidden state when all inputs agree on it."""
+    if a is b:
+        return True
+    if (a is None or b is None or a.text != b.text or a.kind != b.kind or a.ty != b.ty or
+            a.recv is not b.recv or a._unk != b._unk or a._stack_offset != b._stack_offset or a._mi != b._mi or
+            a._usg_idx != b._usg_idx or a._ifm != b._ifm or a._vslot != b._vslot or a._arr_klass != b._arr_klass or
+            a._array_addr != b._array_addr or a._matrix != b._matrix or
+            a._prec != b._prec or getattr(a, '_low_bool', None) is not getattr(b, '_low_bool', None) or
+            _merge_arr_proof(a) != _merge_arr_proof(b) or a._alloc or b._alloc):
+        return False
+    # A binding belongs to its own definition. A matching expression
+    # computed on a sibling edge cannot use that edge's local.
+    if (a._defpos and b._defpos and a._defpos[0] is not b._defpos[0] and
+            not (a.kind == 'klass' and a.text.startswith('typeof(') and a.text.endswith(')'))):
+        return False
+    for proof in ('_td', '_field', '_usage_slot', '_sign_of', '_mask_step', '_zero_width', '_index_terms', '_array_delta', '_byval_addr', '_bytes', '_parts'):
+        if getattr(a, proof, None) != getattr(b, proof, None):
+            return False
+    return a._slice is b._slice or _tile_proof_for((a, b), tuple) is not None
 
 
 def e_const(v, ty=None, kind='int'):
@@ -168,6 +176,9 @@ def _mentions(text, name):
     `this.num2` or `mythis.num`."""
     if not name or not text or len(name) > len(text):
         return False
+    if name not in text:
+        return False
+    text = mask_literals(text, False)[0]
     n = len(name)
     i = text.find(name)
     while i != -1:
@@ -197,6 +208,7 @@ def _bind_replace(text, old, new):
     out = []
     i = 0
     n = len(old)
+    masked = mask_literals(text, False)[0]
     while True:
         j = text.find(old, i)
         if j == -1:
@@ -204,7 +216,7 @@ def _bind_replace(text, old, new):
             break
         before = text[j - 1] if j > 0 else ''
         after = text[j + n] if j + n < len(text) else ''
-        if (before and (before in _WORDCH or before in '.>')) \
+        if masked[j] == '\0' or (before and (before in _WORDCH or before in '.>')) \
                 or (after and after in _WORDCH):
             out.append(text[i:j + 1])
             i = j + 1
@@ -241,7 +253,7 @@ def _recv_shaped(t: str) -> bool:
 
 
 # fix 137b: accessor sugar travels the pipeline call-shaped. Every text
-# purity test (dataflow._impure, CSE's _IMPURE, kill-on-write) keys on
+# purity test (dataflow._impure, kill-on-write) keys on
 # `ident(`; a bare `R.X` / `R[i]` getter reads as a pure load and was
 # DCE'd when unused or re-evaluated into a loop head (AppendFormatHelper's
 # `format.get_Chars(i)` -- a call that can throw -- vanished). The lifter
@@ -299,18 +311,19 @@ def unwrap_accessor_markers(ln: str) -> str:
     if '__acc' not in ln:
         return ln
     while True:
-        k = max(ln.rfind(_ACC_GET), ln.rfind(_ACC_SET))
+        masked = mask_literals(ln, False)[0]
+        k = max(masked.rfind(_ACC_GET), masked.rfind(_ACC_SET))
         if k < 0:
             return ln
         a = k + len(_ACC_GET)
-        e = _acc_close(ln, a)
+        e = _acc_close(masked, a)
         if e < 0:
             return ln
         inner = ln[a:e]
         if ln.startswith(_ACC_SET, k):
             if e + 1 >= len(ln) or ln[e + 1] != '(':
                 return ln
-            e2 = _acc_close(ln, e + 2)
+            e2 = _acc_close(masked, e + 2)
             if e2 < 0:
                 return ln
             rep, end = '%s = %s' % (inner, ln[e + 2:e2]), e2 + 1
@@ -331,7 +344,7 @@ _REFARG_RX = re.compile(
     r'(?:\[[^\[\]]*\])?$')
 
 
-def _byref_arg_render(at, is_byref, is_byval_struct, trust):
+def _byref_arg_render(at, is_byref, is_byval_struct, trust, *, modifier='ref '):
     """fix 54 (batch 48): how a `&X` call argument should render given
     what the callee DECLARES at that position. Returns the replacement
     text, or None to keep the raw `&` untouched.
@@ -345,11 +358,7 @@ def _byref_arg_render(at, is_byref, is_byval_struct, trust):
     VALUE) and `lea r8,[rsp+60h]` (out RaycastHit) -- three identical
     leas, and only the byref bit tells them apart.
 
-      byref param            -> `ref X`   (metadata carries no
-                                ParamAttributes in v31, so `out` is not
-                                separable from `ref`; the DECLARATION
-                                side spells both `ref ` too, so the
-                                tree stays self-consistent)
+      byref param            -> `ref X` or `out X` by declaration
       non-byref value type   -> `X`       (the & is ABI noise)
       anything else          -> None
 
@@ -365,7 +374,7 @@ def _byref_arg_render(at, is_byref, is_byval_struct, trust):
     if not _REFARG_RX.match(inner):
         return None
     if is_byref:
-        return 'ref ' + inner
+        return modifier + inner
     if is_byval_struct:
         return inner
     return None

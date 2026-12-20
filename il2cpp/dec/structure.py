@@ -1,29 +1,22 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.cfg import LBL
+from il2cpp.cfg import _match_brace
+from il2cpp.common import reachable
+from il2cpp.text import mask_literals, sub_code
 from il2cpp.terminator import RET, first_terminator
 
 class _StructureMixin:
     def _structure(self, blocks, bmap, m) -> List[str]:
         # reachable blocks only (dead chunks after ret/jmp poison dominators);
-        # switch targets are already wired by _prewire_switches.
-        self.ip2bid = {b.insns[0].ip: b.bid for b in blocks if b.insns}
+        self.ip2bid = bmap
         self._forward_empty(blocks)
-        reach = set()
-        stack = [0]
-        while stack:
-            x = stack.pop()
-            if x in reach:
-                continue
-            reach.add(x)
-            for sx in blocks[x].succs:
-                if sx >= 0 and sx not in reach:
-                    stack.append(sx)
+        reach = reachable({b.bid: b.succs for b in blocks}, [0])
         self.reach = reach
-        rblocks = [blocks[i] for i in sorted(reach)]
         rrpo = [b for b in self.rpo if b in reach]
         dom = self._dominators(blocks, rrpo, reach)
-        pdom = self._postdominators(blocks, rrpo, reach)
-        self.pdom = {k: v for k, v in pdom.items()}
+        effects = getattr(self.L, '_init_effects', None)
+        if effects and not self._pad_bids:
+            self._dedupe_initializers(blocks, rrpo, dom, effects)
+        self.pdom = self._postdominators(blocks, rrpo, reach)
         self.loop_of_hdr = self._loops(blocks, dom, reach)
         self._sw_depth = 0
         self._seh_regions = []
@@ -31,27 +24,20 @@ class _StructureMixin:
         self._bstack = []
         self._pclose = []
         if getattr(self, 'eh', None) and self.eh.get('pads'):
-            self._seh_prepare(blocks, bmap, dom, reach)
+            self._seh_prepare(blocks, bmap, reach)
         raw: List[str] = []
+        self._edge(-1, 0, raw)
         self._seq(blocks, 0, set(), set(), raw, 0)
-        # any goto target that never got inlined gets its body appended
-        for _round in range(64):
-            have = set()
-            want = set()
-            for st in raw:
-                if st.startswith(LBL) and st.endswith(':'):
-                    have.add(st[len(LBL):-1])
-                elif 'goto L_' in st:
-                    want.update(re.findall(r'goto (L_[0-9a-f]+);', st))
-            todo = []
-            for lab in sorted(want - have):
+        # An out-of-line target may itself jump to another omitted block.
+        # Visit each requested body once and scan only what was appended.
+        pending = self._used_labels(raw)
+        seen = set()
+        while pending:
+            seen.update(pending)
+            first = len(raw)
+            for lab in sorted(pending):
                 bid = self.ip2bid.get(int(lab[2:], 16), -1)
-                if bid >= 0 and not blocks[bid].consumed:
-                    todo.append(bid)
-            if not todo:
-                break
-            for bid in todo:
-                if blocks[bid].consumed:
+                if bid < 0 or blocks[bid].consumed:
                     continue
                 sub: List[str] = []
                 self._seq(blocks, bid, set(), set(), sub, 0)
@@ -59,6 +45,7 @@ class _StructureMixin:
                 if sub:
                     raw.append('')
                     raw.extend(sub)
+            pending = self._used_labels(raw[first:]) - seen
         if self._seh_regions:
             # the walk may have abandoned one or more regions without
             # reaching their close point (early returns inside loops/
@@ -71,7 +58,7 @@ class _StructureMixin:
                               key=lambda s: s['try_idx'], reverse=True)
             for seh in orphans:
                 ti = seh['try_idx']
-                if ti < len(raw) and raw[ti] == 'try' and raw[ti + 1] == '{':
+                if ti + 1 < len(raw) and raw[ti] == 'try' and raw[ti + 1] == '{':
                     raw = raw[:ti] + raw[ti + 2:]
                     seh['closed'] = True
                     seh.setdefault('orphaned', True)
@@ -82,29 +69,21 @@ class _StructureMixin:
                 lst = seh.get('try_out') or raw
                 if not seh.get('clause_end'):
                     self._seh_emit_clause(blocks, lst, 0, seh)
-            if any(s.get('clause_end') for s in self._seh_regions):
-                raw = self._seh_dedupe(raw)
         if self.phi_alias:
             al = self.phi_alias
-            raw = [self._TOKRX.sub(lambda mm: al.get(mm.group(1), mm.group(1)), s)
+            raw = [sub_code(self._TOKRX, lambda m: al.get(m[1], m[1]), s)
                    for s in raw]
         raw = self._resolve_labels(raw)
         raw = self._tidy_gotos(raw)
-        raw = self._drop_redundant_gotos(raw)
         raw = self._resolve_labels(raw)
         raw = self._hoist_shared_tails(raw)
         raw = self._resolve_labels(raw)
+        raw = self._open_jump_scopes(raw)
         raw = self._drop_dead_copies(raw)
         raw = self._drop_dead_temps(raw)
         raw = [self._fold_consts(x) for x in raw]
         raw = self._for_sugar(raw)
         raw = self._foreach_sugar(raw)
-        # fix 50: a for-head cond re-rendering a call a preceding
-        # decl holds folds to the token (probe_b41_forhead.py proved
-        # the native loop does not re-call); after _foreach_sugar so
-        # the foreach matcher sees the input it always did
-        raw = self._forhead_call_fold(raw)
-        raw = self._switch_to_if(raw)
         raw = self._rename_locals(raw, m)
         raw = self._phi_decl_hoist(raw)
         raw = self._bool_sugar(raw, m)
@@ -114,20 +93,8 @@ class _StructureMixin:
         raw = self._null_conditional(raw)
         raw = self._null_ternary_sugar(raw)
         raw = self._redundant_else(raw)
-        raw = self._lock_sugar(raw)
-        raw = self._using_sugar(raw)
-        raw = self._is_sugar(raw)
-        raw = self._image_table_fold(raw)
-        raw = self._sfblob_dedupe(raw)
-        raw = self._class_init_strip(raw)
+        raw = self._resource_blocks(raw)
         raw = self._member_fold(raw)
-        # fix 72c: again, after the fold -- the byte-cast store twin
-        # and the named spelling _fold_static_addrs just minted only
-        # coexist from here on (at the call above neither exists).
-        raw = self._sfblob_dedupe(raw)
-        # after _member_fold so the RHS reads the folded `.Instance`, not
-        # the raw `.<Instance>k__BackingField` -- see _singleton_cse.
-        raw = self._singleton_cse(raw)
         raw = self._value_cse(raw)
         raw = self._subexpr_cse(raw)
         raw = self._copy_prop(raw)
@@ -159,23 +126,16 @@ class _StructureMixin:
         # fix 72e: the flat chains the flattener just produced are
         # the switch-synthesis input; nothing after this point
         # restructures them
-        raw = self._switch_synth(raw)
+        # Confirm string cases before the numeric fold hides their hash tests.
         raw = self._hash_string_switch(raw)
-        # fix 55: LAST -- `_drop_dead_locals` (flow-insensitive) and
-        # `_copy_prop`'s sweep (blocked by any later goto) both run
-        # before the late `_hoist_shared_tails` mints more dead
-        # last-defs, and neither can drop a store whose destination is
-        # read only EARLIER in the method. This one can, when no
-        # backward flow reaches that earlier read.
+        raw = self._switch_synth(raw)
+        # Tail hoisting and synthesized switches can leave dead assignments.
         raw = self._drop_dead_lastdef(raw)
-        # fix 75b: the cached-delegate backer triple folds to
-        # the ?? spelling (the cctor artifact, the shared-ctor
-        # call and the phi copies go with it)
-        raw = self._delegate_cache_fold(raw)
-        raw = self._fence_void_calls(raw, m)
-        raw = self._shared_equality_ops(raw, m)
-        raw = self._shared_stub_casts(raw, m)
-        raw = self._shared_conv_resolve(raw, m)
+        if any('sub_' in line for line in raw):
+            raw = self._fence_void_calls(raw, m)
+            raw = self._shared_equality_ops(raw, m)
+            raw = self._shared_stub_casts(raw, m)
+            raw = self._shared_conv_resolve(raw, m)
         raw = self._escape_keywords(raw)
         raw = self._fresh_array_brackets(raw)
         if getattr(self, '_checked_selects', None):
@@ -202,6 +162,24 @@ class _StructureMixin:
                 self._semantic_local_names(rendered, m)), m)
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _dedupe_initializers(blocks, order, dominators, effects):
+        """A completed static initializer is idempotent along every dominated normal path."""
+        seen = {}
+        for bid in order:
+            if bid not in effects:
+                continue
+            kept = []
+            for stmt in blocks[bid].stmts:
+                owner = effects[bid].get(stmt)
+                if owner is not None:
+                    mask = seen.get(owner, 0)
+                    if mask & dominators[bid]:
+                        continue
+                    seen[owner] = mask | (1 << bid)
+                kept.append(stmt)
+            blocks[bid].stmts = kept
+
     # ------------------------------------------------------------------
     # witness counts over this binary's 4,526 pad-bearing methods are
     # strongly bimodal -- 3269, 304, 181, 177, 39, 11, then 6, 5, 4, 3 --
@@ -216,16 +194,6 @@ class _StructureMixin:
     # a role decided 13:12 is a coin flip, and the two roles render
     # differently (`throw;` vs `throw x;`), so require a decisive margin
     _EH_HELPER_MIN_DOMINANCE = 4
-
-    @staticmethod
-    def _phi_match_brace(lines, open_idx):
-        """Index of the line closing the brace opened at open_idx, or None."""
-        d = 0
-        for k in range(open_idx, len(lines)):
-            d += lines[k].count('{') - lines[k].count('}')
-            if k > open_idx and d <= 0:
-                return k
-        return None
 
     @staticmethod
     def _phi_tail_decl(s):
@@ -261,7 +229,7 @@ class _StructureMixin:
             return None
         return typ, m.group(2), rhs
 
-    def _phi_decl_match(self, lines, i, allow_non_tail=False):
+    def _phi_decl_match(self, lines, i, references, allow_non_tail=False):
         """Full hoist match at i, or None: `if (c) { ..; T x = a; } else
         { ..; T x = b; }` with x read after the join. Returns (indent,
         tok, typ, tc, ec, a1, a2, rhs1, rhs2) with absolute assignment indices.
@@ -277,14 +245,14 @@ class _StructureMixin:
             return None
         if i + 1 >= n or lines[i + 1].strip() != '{':
             return None
-        tc = self._phi_match_brace(lines, i + 1)
-        if tc is None or tc + 2 >= n:
+        tc = _match_brace(lines, i + 1)
+        if tc < 0 or tc + 2 >= n:
             return None
         if lines[tc].strip() != '}' or lines[tc + 1].strip() != 'else' \
                 or lines[tc + 2].strip() != '{':
             return None
-        ec = self._phi_match_brace(lines, tc + 2)
-        if ec is None:
+        ec = _match_brace(lines, tc + 2)
+        if ec < 0:
             return None
         then = lines[i + 2:tc]
         els = lines[tc + 3:ec]
@@ -323,32 +291,27 @@ class _StructureMixin:
                     return None
         a1 = i + 2 + k1
         a2 = tc + 3 + k2
-        for k in list(range(i + 2, a1)) + list(range(a1 + 1, tc)):
-            if rx.search(lines[k]):
-                return None
-        for k in list(range(tc + 3, a2)) + list(range(a2 + 1, ec)):
-            if rx.search(lines[k]):
-                return None
-        if rx.search(rhs1) or rx.search(rhs2):
+        if any(rx.search(mask_literals(rhs, False)[0]) for rhs in (rhs1, rhs2)):
             return None
         addr = re.compile(r'(?<!&)&(?!&)\s*%s\b|\b(?:ref|out|in)\s+%s\b'
                           % (re.escape(tok), re.escape(tok)))
-        if any(addr.search(b) for b in lines):
-            return None
         decl = re.compile(r'(?<![\w.])%s(?![\w])\s*(=(?![=>])|;)'
                           % re.escape(tok))
         tdecl = re.compile(
             r'[A-Za-z_@][\w@.<>,\[\]*?]*\s+%s(?![\w])'
             r'(?=\s*(?:=(?![=])|;|\bin\b|\)))' % re.escape(tok))
-        for k in range(i):
-            if decl.search(lines[k]) or tdecl.search(lines[k]):
-                return None
         read = False
-        for k in range(ec + 1, n):
-            if tdecl.search(lines[k]):
+        for k, code in references(tok):
+            if addr.search(code):
                 return None
-            if rx.search(lines[k]):
-                read = True
+            if k < i and (decl.search(code) or tdecl.search(code)):
+                return None
+            if k > ec:
+                if not code.lstrip().startswith(('return ', 'throw ', 'yield return ')) and tdecl.search(code):
+                    return None
+                read |= bool(rx.search(code))
+            elif (i + 2 <= k < tc or tc + 3 <= k < ec) and k not in (a1, a2) and rx.search(code):
+                return None
         if not read:
             return None
         indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
@@ -365,13 +328,26 @@ class _StructureMixin:
         so a temp matching twice declines everywhere. Runs between
         `_rename_locals` (decl spellings exist) and `_bool_sugar` (which
         is flag-only and never sees the hoisted bare decl)."""
+        # One index per round, built only if two arms actually share a declaration.
+        occurrences = {}
+        def references(tok):
+            if not occurrences:
+                comment = False
+                for k, line in enumerate(lines):
+                    code, comment = mask_literals(line, comment)
+                    for name in set(re.findall(r'@?\w+', code)):
+                        occurrences.setdefault(name, []).append((k, code))
+            return occurrences.get(tok, ())
+
         n = len(lines)
         found = []
         for q in range(n):
-            prior_decl = (q > 0 and re.match(
+            if not lines[q].lstrip().startswith('if ('):
+                continue
+            prior_decl = (_round and q > 0 and re.match(
                 r'^\s*[A-Za-z_@][\w@.<>,\[\]*? ]+\s+[A-Za-z_@]\w*\s*;$',
                 lines[q - 1]))
-            hit = self._phi_decl_match(lines, q, _round > 0 and prior_decl)
+            hit = self._phi_decl_match(lines, q, references, _round > 0 and prior_decl)
             if hit is not None:
                 found.append((q, hit))
         counts = {}
@@ -396,8 +372,7 @@ class _StructureMixin:
             out.append('%s%s %s;' % (indent, typ, tok))
             out.extend(lines[i:a1])
             out.append('%s%s = %s;' % (ind1, tok, rhs1))
-            out.extend(lines[a1 + 1:tc + 3])
-            out.extend(lines[tc + 3:a2])
+            out.extend(lines[a1 + 1:a2])
             out.append('%s%s = %s;' % (ind2, tok, rhs2))
             out.extend(lines[a2 + 1:ec + 1])
             i = ec + 1
@@ -419,8 +394,8 @@ class _StructureMixin:
             arms, heads = [], []
             head = i
             while head + 1 < n and lines[head + 1].strip() == '{':
-                close = self._phi_match_brace(lines, head + 1)
-                if close is None:
+                close = _match_brace(lines, head + 1)
+                if close < 0:
                     break
                 arms.append((head + 2, close))
                 heads.append(head)
@@ -432,8 +407,8 @@ class _StructureMixin:
                     head = nxt
                     continue
                 if s == 'else' and lines[nxt + 1].strip() == '{':
-                    ec = self._phi_match_brace(lines, nxt + 1)
-                    if ec is not None:
+                    ec = _match_brace(lines, nxt + 1)
+                    if ec >= 0:
                         arms.append((nxt + 2, ec))
                     break
                 break
@@ -458,7 +433,7 @@ class _StructureMixin:
             if any(t[1][:2] != (typ, tok) for t in tails):
                 continue
             rx = re.compile(r'(?<![\w.])%s(?!\w)' % re.escape(tok))
-            if any(rx.search(lines[k]) for h in heads[1:] for k in (h,)):
+            if any(rx.search(lines[h]) for h in heads[1:]):
                 continue
             if any(rx.search(lines[k]) for (start, _), (tail, _, _) in zip(arms, tails)
                    for k in range(start, tail)):
@@ -549,10 +524,12 @@ class _StructureMixin:
         if meta is None or not hasattr(il, 'eh_regions'):
             return
         votes = {'rethrow_va': {}, 'raise_va': {}}
+        seen = set()
         for m in getattr(meta, 'methods', ()) or ():
             addr = getattr(m, 'addr', 0)
-            if not addr:
+            if not addr or addr in seen:
                 continue
+            seen.add(addr)
             try:
                 eh = il.eh_regions(addr)
             except Exception:
@@ -560,17 +537,14 @@ class _StructureMixin:
             if not eh or not (eh.get('pads') or ()):
                 continue
             try:
-                self.eh = eh
                 insns, skip = self._decode(m)
                 if not insns:
                     continue
                 self.skip_ips = skip
                 self.entry_ip = insns[0].ip
                 self.last_ip = insns[-1].next_ip
-                self._flat_insns = insns
-                self._flat_ip_idx = {ins.ip: i for i, ins in enumerate(insns)}
                 blocks, bmap = self._make_blocks(
-                    insns, skip, self._scan_jump_table_leaders(insns))
+                    insns, skip, self._scan_jump_table_leaders())
                 if not blocks or len(blocks) > 3000:
                     continue
                 self._pad_bids = set()
@@ -643,13 +617,15 @@ class _StructureMixin:
         # lifter can name the target, a structural guess must not relabel
         # it. -- fix 91
         L = self.L
+        if hasattr(L, '_runtime_checked'):
+            L._identify_runtime(va)
         names = getattr(L, 'rt_names', None) or {}
         if va in names:
             return False
         for attr in ('rt_init_meta', 'rt_alloc', 'rt_value_box', 'rt_sqrt'):
             if va == getattr(L, attr, None):
                 return False
-        for attr in ('rt_arrnew', 'rt_wbarrier'):
+        for attr in ('rt_arrnew', 'rt_wbarrier', '_sqrt_helpers', 'rt_iface', 'rt_isinst', 'rt_interlocked', 'rt_exceptions'):
             if va in (getattr(L, attr, None) or ()):
                 return False
         twin = getattr(L, '_is_class_init_twin', None)
@@ -665,10 +641,7 @@ class _StructureMixin:
                 t = final(va)
             except Exception:
                 t = None
-            # _thunk_final also walks `sub rsp,N; call T` noreturn
-            # forwarders, and genuine throw helpers are shaped exactly like
-            # that, so only a resolution the lifter can NAME disqualifies
-            # the candidate -- never the mere fact that it resolves
+            # A direct jump to a known runtime helper inherits that identity.
             if t is not None and t != va:
                 if t in names or t == getattr(L, 'rt_init_meta', None):
                     return False
@@ -758,20 +731,3 @@ class _StructureMixin:
                                 continue
                             L.raise_va = w.near_branch_target
                             return
-
-    _GETCLASS_RX = re.compile(r'^\s*(?:[A-Za-z_][\w.]*\s+)?(\w+) = ([\w.]+)\.getClass\(\);')
-    _DEPTH_RX = re.compile(
-        r'(\w+)\.typeHierarchyDepth < ((?:typeof\([^)]*\))|\w+)\.typeHierarchyDepth')
-    _HIER_RX = re.compile(
-        # fix 61c gave a 16-bit zero-extension its own mask spelling;
-        # accept both so a source-width change cannot silently stop
-        # this batch-16 pattern from matching
-        # fix 68c: _bool_sugar's balanced-paren walk (fix 68) now
-        # strips this mask's own wrapper along with it -- nothing
-        # needs those parens once the mask is gone -- so they can no
-        # longer be assumed present either.
-        r'\*\((\w+)\.typeHierarchy \+ \(?((?:typeof\([^)]*\))|\w+)\.typeHierarchyDepth(?: & 0xFF(?:FF)?/\*z\*/)?\)?\*8 - 0x8\) != (\2|\w+)')
-
-    _IMG_TABLE_RX = re.compile(
-        r'\*\(&data_180000000 \+ ((?:(?!&data_180000000).)+?) \+ (0x[0-9a-f]+)\)'
-        r' \+ &data_180000000\b')

@@ -14,7 +14,7 @@ from il2cpp.text import sdisp
 from il2cpp.x64 import VOLATILE
 
 if HAVE_ICED:
-    from iced_x86 import InstructionInfoFactory,MemorySizeExt,Mnemonic as M,OpAccess as A,OpKind as K,Register as R,RegisterExt as RX
+    from iced_x86 import InstructionInfoFactory, Mnemonic as M, OpAccess as A, OpKind as K, Register as R, RegisterExt as RX
     _INFO=InstructionInfoFactory();_WR={A.WRITE,A.COND_WRITE,A.READ_WRITE,A.READ_COND_WRITE}
 
 

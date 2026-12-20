@@ -51,7 +51,7 @@ def checked_elements(lift,method,td,blocks,pads):
         truth=_unique(il,call);m=_unique(il,seq[action])
         if not m or m.is_static or m.flags&0x40 or m.generic_container!=-1 or not 0<=m.return_type<len(il.types):continue
         if _null_pair(il,truth) or truth_owner(il,truth) and il._closed_type_key(il.types[m.return_type])==(2,0):
-            prop=lift._accessor_prop(m.index);last=seq[action]
+            prop=lift._accessor_prop(m.index)
             if (not prop or prop[0]!='get' or prop[2] or m.param_count or il._closed_type_key(il.types[m.return_type])!=(2,0) or
                     action+2>=len(seq) or seq[action+1].mnemonic!=M.TEST or seq[action+1].op0_register!=seq[action+1].op1_register or
                     seq[action+1].op0_register!=R.AL or seq[action+2].mnemonic!=M.JNE or seq[action+2].next_ip!=branch.near_branch_target):continue

@@ -1,9 +1,10 @@
 """A managed reference saved from RAX before a class guard or an addressed
 stack home. Capture the already resolved call at its instruction, so later
 register/stack renders cannot execute the producer again."""
+from il2cpp.initguard import class_flag
 from il2cpp.equivalent_binary import _amd64
 from il2cpp.prelude import HAVE_ICED
-from il2cpp.x64 import KLASS_INITIALIZED, KLASS_VTABLE
+from il2cpp.x64 import KLASS_VTABLE
 
 if HAVE_ICED:
     from iced_x86 import FlowControl as F, InstructionInfoFactory, Mnemonic as M, OpAccess, OpKind as K, Register as R, RegisterExt
@@ -57,7 +58,7 @@ def saved_references(lift,blocks):
             if a.op0_kind==K.MEMORY and a.memory_base==R.RSP and a.op1_register==R.RAX:
                 if b2.mnemonic!=M.LEA or not RegisterExt.is_gpr64(b2.op0_register) or b2.memory_base!=R.RSP or b2.memory_displacement!=a.memory_displacement:continue
             elif (a.op0_register==R.RCX and a.memory_base==R.RIP and b2.mnemonic==M.MOV and b2.op1_register==R.RAX and b2.op0_register in _SAVED and
-                  j+3<len(seq) and seq[j+3].mnemonic==M.CMP and seq[j+3].memory_base==R.RCX and seq[j+3].memory_displacement==KLASS_INITIALIZED):
+                  j+3<len(seq) and class_flag(il, seq[j+3])):
                 if (il.decode_slot(a.ip_rel_memory_address) or {}).get('kind')!=1:continue
             else:continue
             if call.op0_kind==K.NEAR_BRANCH64:
@@ -127,7 +128,8 @@ def capture_saved_reference(lift,ins,mi,recv,result,dispatch):
     il=lift.il;m=il.meta.methods[mi];key=il._closed_type_key;rt=result.ty
     if (not rt or m.generic_container!=-1 or not 0<=m.return_type<len(il.types) or key(il.types[m.return_type])!=key(rt) or
             m.flags&0x800 and fact[0]!='getter' or not 0<=m.declaring<len(il.meta.typedefs) or il.meta.typedefs[m.declaring].generic_container!=-1):return False
-    if not reference_vector(il,rt) and (key(rt)!=(0x12,rt[0],0) or not 0<=rt[0]<len(il.meta.typedefs) or il.meta.typedefs[rt[0]].generic_container!=-1):return False
+    array = reference_vector(il, rt)
+    if not array and (key(rt)!=(0x12,rt[0],0) or not 0<=rt[0]<len(il.meta.typedefs) or il.meta.typedefs[rt[0]].generic_container!=-1):return False
     if fact[0] in ('method','getter'):
         if (fact[1]!=mi or m.addr!=ins.near_branch_target or
                 m.flags&0x40 and not (m.flags&0x20 or il.meta.typedefs[m.declaring].flags&0x100)):return False
@@ -155,25 +157,10 @@ def capture_saved_reference(lift,ins,mi,recv,result,dispatch):
         while local in taken:local=lift.new_var()
     lift._var_types[local]=rt;lift._type_hints[local]=rt
     lift.emit(ins.ip,'var %s = %s;'%(local,result.text if result.text.startswith('__accget(') else acc_get(result.text)),None)
-    value=Expr(local,rt,'arr' if fact[0]=='getter' and reference_vector(il,rt) else 'obj');lift.regs['RAX']=value
-    if fact[0]=='getter':lift._parked_getter_values.add(value)
-    if reference_vector(il,rt):lift._captured_arrays[ins.ip]=value
+    value = Expr(local, rt, result.kind)
+    lift.regs['RAX'] = value
+    if fact[0] == 'getter':
+        lift._parked_getter_values.add(value)
+    if array:
+        lift._captured_arrays[ins.ip] = value
     return True
-
-
-def tested_string_operator(lift,ins,mi,args,regs):
-    """An immediately tested comparison of a returned string with a literal.
-    Both operands are typed, and no pending discarded comparison is emitted."""
-    il=lift.il;m=il.meta.methods[mi]
-    if (not m.is_static or m.param_count!=2 or len(args)!=2 or m.addr!=ins.near_branch_target or
-            not m.flags&0x800 or m.flags&7!=6 or il.addr_candidates.get(m.addr)!=[('method',mi)] or
-            il.meta.typedefs[m.declaring].namespace!='System' or il.meta.typedefs[m.declaring].name!='String' or
-            getattr(getattr(lift,'_current_method',None),'index',mi)==mi or not 0<=m.return_type<len(il.types) or
-            il._closed_type_key(il.types[m.return_type])!=(2,0)):return None
-    ps=il.meta.method_params(m)
-    if len(ps)!=2 or any(not 0<=p.type<len(il.types) or il._closed_type_key(il.types[p.type])!=(14,0) for p in ps):return None
-    a,b=regs[:2]
-    if (not a or a._unk or il._closed_type_key(a.ty)!=(14,0) or not b or b._unk or b.kind!='str' or
-            not b.text.startswith('"') or not b.text.endswith('"') or a is b or
-            il.bin.read(ins.next_ip,3) not in (b'\x84\xc0\x74',b'\x84\xc0\x75') and il.bin.read(ins.next_ip,4) not in (b'\x84\xc0\x0f\x84',b'\x84\xc0\x0f\x85')):return None
-    return '((%s) %s (%s))'%(args[0],'==' if m.name=='op_Equality' else '!=',args[1])

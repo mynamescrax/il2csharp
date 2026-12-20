@@ -275,3 +275,19 @@ def test_worker_caches_the_plan_per_image(monkeypatch):
     _worker_emit_chunk('big.dll', 0, 1, 4)
     _worker_emit_chunk('big.dll', 1, 2, 4)
     assert calls == ['big.dll']
+
+
+def test_one_image_still_splits_at_file_boundaries(pool, monkeypatch):
+    em = _stub()
+    _setup(monkeypatch, em)
+    stats = _emit_assemblies(IMAGES[:1], em, _args(), 'gmd', 'bp')
+    assert stats['errors'] == []
+    assert len(pool.submitted)==3 and len(em.emitted)==4
+
+
+@pytest.mark.parametrize('lo,hi', [(-1,2), (1,1), (3,2), (2,5)])
+def test_invalid_chunk_ranges_cannot_write_only_part_of_a_slice(monkeypatch, lo, hi):
+    em = _stub()
+    _setup(monkeypatch, em)
+    result = _worker_emit_chunk('big.dll', lo, hi, 4)
+    assert result['error'] and not result['files'] and not em.emitted

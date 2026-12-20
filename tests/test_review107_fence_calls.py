@@ -19,7 +19,7 @@ def state_stub(code_at=None, cands=None, exports=None, exec_ok=True):
     lift.bin = NS(is_exec_va=lambda va: exec_ok and va in (code_at or {}),
                   read=lambda va, n: (code_at or {}).get(va, b"")[:n],
                   exports=exports or {})
-    lift.il = NS(addr_candidates=cands or {})
+    lift.il = NS(addr_candidates=cands or {}, addr_to_method={})
     return lift
 
 FENCE = 0x6000
@@ -93,6 +93,10 @@ def test_fence_body_declines():
     assert mk(bytes((0xF0, 0x83, 0x03, 0xC3, 0x90, 0x90)))._is_fence_body(FENCE) is False
     # displacement
     assert mk(bytes((0xF0, 0x83, 0x4C, 0x24, 0x08, 0x00, 0xC3)))._is_fence_body(FENCE) is False
+    # An indexed or segment-relative memory operation is not the top of stack.
+    assert not mk(bytes.fromhex('f0 83 0c 0c 00 c3'))._is_fence_body(FENCE)
+    assert not mk(b'\x65' + FENCE_CODE)._is_fence_body(FENCE)
+    assert not mk(FENCE_CODE[:-1] + bytes.fromhex('c2 08 00'))._is_fence_body(FENCE)
     # no lock prefix
     assert mk(bytes((0x83, 0x0C, 0x24, 0x00, 0xC3, 0x90)))._is_fence_body(FENCE) is False
     # call instead of ret
@@ -113,6 +117,19 @@ def test_fence_target_follow():
     assert s._fence_target(FENCE) == FENCE
     assert s._fence_target(PLAIN) is None
     assert s._fence_target(None) is None
+    assert state_stub(THUNK_BIN, cands={THUNK: [('method', 1)]})._fence_target(THUNK) is None
+    assert state_stub(THUNK_BIN, exports={THUNK: 'Other'})._fence_target(THUNK) is None
+
+
+def test_runtime_identity_stops_at_an_intermediate_named_thunk():
+    from synth_x64 import Asm
+    first = THUNK - 0x100
+    code = {first: Asm(first).jmp(THUNK).assemble(), **THUNK_BIN}
+    for named in (False, True):
+        s = state_stub(code, cands={THUNK: [('method', 1)]} if named else {})
+        s._thunk_cache = {}
+        assert s._native_entry(first) == (None if named else FENCE)
+        assert s._fence_target(first) == (None if named else FENCE)
 
 
 # --- argument triviality ---------------------------------------------------------

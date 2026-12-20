@@ -32,6 +32,15 @@ UINT = (0, 0x09 << 16)
     ('0xdd', 221),
     ('0x2d', 45),
     ('-0x10', -16),
+    ('0X80DUL', 2061),
+    ('-752L', -752),
+    ('0xFFu', 255),
+    ('24uL', 24),
+    ('1UU', None),
+    ('18dd', None),
+    ('0x3dfL', 991),
+    ('3fD', None),
+    ('num1', None),
     # decimal text may still carry a float suffix, and `_fold_bin`'s
     # identity rules depend on `0f`/`0d` staying parseable
     ('0f', 0),

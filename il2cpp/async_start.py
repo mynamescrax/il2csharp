@@ -4,6 +4,7 @@ The shared Start address is not an identity. Its closed MethodRef, the two
 addresses passed by reference, and the Create result copied between them
 must all agree with the generated state machine's metadata layout.
 """
+from il2cpp.initguard import class_flag
 from il2cpp.awaiter import _spec_entry
 from il2cpp.binary import PE
 from il2cpp.metadata import source_params
@@ -11,7 +12,6 @@ from il2cpp.names import safe_ident
 from il2cpp.prelude import HAVE_ICED
 from il2cpp.sret_copy import _own_field
 from il2cpp.text import sdisp
-from il2cpp.x64 import KLASS_INITIALIZED
 
 if HAVE_ICED:
     from iced_x86 import Decoder, MemorySizeExt, Mnemonic as M, OpKind as K, Register as R, RegisterExt
@@ -62,7 +62,7 @@ def _frame(pro,epi):
     return size,saved
 
 
-def _start_binding(il,method,td,slot,start):
+def _start_binding(il,td,slot,start):
     usage=il.decode_slot(slot) or {}; si=usage.get('idx',-1)
     if usage.get('kind')!=6 or not 0<=si<len(il.method_specs):return None
     mi,ci,gi=il.method_specs[si];actual=il._method_spec_type_args(gi)
@@ -82,8 +82,8 @@ def _start_binding(il,method,td,slot,start):
     return sm,ty,bt,ci
 
 
-def _closed_start(il,method,td,slot,start,create):
-    binding=_start_binding(il,method,td,slot,start)
+def _closed_start(il,td,slot,start,create):
+    binding=_start_binding(il,td,slot,start)
     if not binding:return None
     sm,ty,bt,ci=binding; key=il._closed_type_key
     if ci!=-1 or bt.generic_container!=-1 or il.typedef_full(bt.index)!='System.Runtime.CompilerServices.AsyncVoidMethodBuilder':return None
@@ -325,7 +325,7 @@ def async_task_start(lift,method,td,seq,eh,*,identity=False):
     inits=[seq[k-1] for k in calls[:ninit]]
     if (any(i.mnemonic!=M.LEA or i.op0_register!=R.RCX or i.memory_base!=R.RIP for i in inits) or
             {i.ip_rel_memory_address for i in inits}!=set(slots)):return None
-    binding=_start_binding(il,method,td,start_slot,seq[start])
+    binding=_start_binding(il,td,start_slot,seq[start])
     if not binding:return None
     sm,ty,bt,ci=binding
     u=il.decode_slot(klass_slot) or {};rt=u.get('type');bk=key(rt)
@@ -341,7 +341,7 @@ def async_task_start(lift,method,td,seq,eh,*,identity=False):
                 not _task_member(il,create_slot,seq[create],bt,ci,'Create',bk) or not _task_member(il,get_slot,seq[get],bt,ci,'get_Task',rk)):return None
         get_spec=il.decode_slot(get_slot)['idx']
         if lift._accessor_prop(il.method_specs[get_spec][0])!=('get','Task',0):return None
-    if (guard.mnemonic!=M.CMP or guard.memory_base!=R.RCX or guard.memory_displacement!=KLASS_INITIALIZED or hot.mnemonic!=M.JNE or hot.near_branch_target!=seq[cl+1].ip or
+    if (not class_flag(il, guard) or hot.mnemonic!=M.JNE or hot.near_branch_target!=seq[cl+1].ip or
             il.bin.exports.get(seq[cl].near_branch_target)!='il2cpp_runtime_class_init'):return None
 
     machine,builder=seq[cap+2:cap+4];state=seq[start-1];source=seq[create-1];after=seq[get-1]
@@ -397,7 +397,7 @@ def async_void_start(lift,method,td,seq,eh):
             branch.near_branch_target!=seq[init+2].ip or load.mnemonic!=M.LEA or load.op0_register!=R.RCX or load.memory_base!=R.RIP or
             ready.mnemonic!=M.MOV or ready.memory_base!=R.RIP or ready.op1_kind!=K.IMMEDIATE8 or ready.immediate8!=1 or
             cmp.ip_rel_memory_address!=ready.ip_rel_memory_address):return None
-    proof=_closed_start(il,method,td,slot,seq[start],seq[create])
+    proof=_closed_start(il,td,slot,seq[start],seq[create])
     if not proof:return None
     sm,ty,bt,rt=proof; width=il.value_type_size(sm.index)
     # Parameter names/types describe entry slots only. Track actual full-width

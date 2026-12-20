@@ -13,57 +13,37 @@ import argparse
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from corpus_common import load
+if __package__:
+    from .corpus_common import load, select_images
+else:
+    from corpus_common import load, select_images
 
 
 def nest_parent(meta):
-    """Child typedef index -> parent typedef index, from nested_types ranges.
-
-    Mirrors emit_type (il2cpp/emitter.py), which nests structure solely
-    through this table; the declaring field is consulted for visibility
-    only and disagrees here (ProbabilisticMap: declaring unresolvable,
-    table says child of String). Built once per dump run.
-    """
-    try:
-        parent = {}
-        for ti, td in enumerate(meta.typedefs):
-            try:
-                ns, nc = td.nested_start, td.nested_count
-            except Exception:
-                continue
-            for k in range(nc or 0):
-                try:
-                    ni = meta.nested_types[ns + k]
-                except Exception:
-                    continue
-                if isinstance(ni, int) and 0 <= ni < len(meta.typedefs):
-                    parent.setdefault(ni, ti)
-        return parent
-    except Exception:
-        return {}
+    """Reuse validated ownership, with a fallback for older --source revisions."""
+    if hasattr(meta, 'nested_owners'):
+        return meta.nested_owners
+    owners = {}
+    for ti, td in enumerate(meta.typedefs):
+        for pos in range(td.nested_start, td.nested_start + td.nested_count):
+            child = meta.nested_types[pos]
+            if child in owners or not 0 <= child < len(meta.typedefs):
+                raise ValueError('invalid nested type owner')
+            owners[child] = ti
+    return owners
 
 
 def owner_path(meta, nest, td, idx):
-    try:
-        chain = [td.name or "?"]
-        seen = {idx}
-        cur = idx
-        depth = 0
-        while depth < 8:
-            p = nest.get(cur)
-            if p is None or p in seen or not (0 <= p < len(meta.typedefs)):
-                break
-            seen.add(p)
-            chain.append(meta.typedefs[p].name or "?")
-            cur = p
-            depth += 1
-        chain.reverse()
-        outer = meta.typedefs[cur] if 0 <= cur < len(meta.typedefs) else td
-        ns = outer.namespace or ""
-        return (ns + "." if ns else "") + "+".join(chain)
-    except Exception:
-        return (td.namespace + "." if td.namespace else "") + (td.name or "?")
+    chain = [td.name or "?"]
+    seen = {idx}
+    while idx in nest:
+        idx = nest[idx]
+        if idx in seen or not 0 <= idx < len(meta.typedefs):
+            raise ValueError('invalid nested type chain')
+        seen.add(idx)
+        td = meta.typedefs[idx]
+        chain.append(td.name or "?")
+    return (td.namespace + "." if td.namespace else "") + "+".join(reversed(chain))
 
 
 def type_name(il, ty):
@@ -212,6 +192,7 @@ def dump_image(il, meta, img, nest):
     for ti, td in tds:
         if (td.name or "") in ("<Module>",):
             continue
+        owner = owner_path(meta, nest, td, ti)
         tkind = type_kind(il, meta, td)
         try:
             base = None
@@ -236,7 +217,7 @@ def dump_image(il, meta, img, nest):
                 pass
             eb = enum_ebase(il, td)
             out.append("T %s kind=%s base=%s ebase=%s ifaces=%s" % (
-                owner_path(meta, nest, td, ti), tkind,
+                owner, tkind,
                 base if base else "-",
                 eb if eb else "-",
                 ",".join(ifaces) if ifaces else "-"))
@@ -274,7 +255,7 @@ def dump_image(il, meta, img, nest):
             except Exception:
                 rt = None
             rows.append("M %s.%s s=%d g=%d f=0x%x (%s)->%s" % (
-                owner_path(meta, nest, td, ti), m.name,
+                owner, m.name,
                 1 if m.is_static else 0, generic_arity(meta, m),
                 m.flags, ",".join(pns), type_name(il, rt)))
         rows.sort()
@@ -309,7 +290,7 @@ def dump_image(il, meta, img, nest):
             except Exception:
                 _fst = 0
             frows.append("F %s.%s s=%d %s" % (
-                owner_path(meta, nest, td, ti), fn, _fst, type_name(il, ft)))
+                owner, fn, _fst, type_name(il, ft)))
         frows.sort()
         out.extend(frows)
         try:
@@ -358,7 +339,7 @@ def dump_image(il, meta, img, nest):
             except Exception:
                 st = 0
             prows.append("P %s.%s s=%d get=%d set=%d %s" % (
-                owner_path(meta, nest, td, ti), nm, st,
+                owner, nm, st,
                 1 if g is not None else 0, 1 if s is not None else 0, pty))
         prows.sort()
         out.extend(prows)
@@ -388,7 +369,7 @@ def dump_image(il, meta, img, nest):
             except Exception:
                 st = 0
             erows.append("E %s.%s s=%d add=1 rem=1 %s" % (
-                owner_path(meta, nest, td, ti), raw, st, ety))
+                owner, raw, st, ety))
         erows.sort()
         out.extend(erows)
     return out
@@ -403,23 +384,23 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--source", default=None)
     args = ap.parse_args()
-    import os as _os
-    if _os.environ.get("PYTHONHASHSEED") != "0":
+    if os.environ.get("PYTHONHASHSEED") != "0":
         raise SystemExit("Run with PYTHONHASHSEED=0.")
     root = args.source or os.path.dirname(
         os.path.dirname(os.path.abspath(__file__)))
     il = load(root, args.metadata, args.binary)
     meta = il.meta
     nest = nest_parent(meta)
-    only = [s.strip().casefold() for s in (args.only or "").split(",") if s.strip()]
+    try:
+        images = select_images(meta.images, args.only)
+    except ValueError as ex:
+        ap.error(str(ex))
     lines = []
-    for img in meta.images:
-        if only and not any(s in img.name.casefold() for s in only):
-            continue
+    for img in images:
         lines.extend(dump_image(il, meta, img, nest))
     text = "\n".join(lines) + "\n"
     if args.out:
-        with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+        with open(args.out, "x", encoding="utf-8", newline="\n") as f:
             f.write(text)
         print("wrote %d lines to %s" % (len(lines), args.out))
     else:

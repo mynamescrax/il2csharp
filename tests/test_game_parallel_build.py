@@ -4,8 +4,7 @@ The portable tests in `test_parallel_build.py` cover the arithmetic and the
 declines with stubs; this one runs the real CLI over the fixture twice --
 once serially, once across a process pool -- and requires the two output
 trees to hash the same, file for file, with the same `bodies lifted` total in
-the log. Two tiny images are enough: `_worker_count` keeps a single image
-serial, so a one-image fixture would never engage the pool.
+the log. Two images also exercise per-image aggregation of worker results.
 
 The images are deliberately trivial (`--only` on two 1-4 type modules) so
 this stays a determinism test rather than a second full build.

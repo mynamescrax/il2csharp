@@ -2,6 +2,7 @@
 component lookup, a position sample, a readonly struct and a null callback.
 Verify the hidden stack argument independently of the visible null.
 """
+from il2cpp.initguard import class_flag
 from il2cpp.array_origin import _graph,_SAVED
 from il2cpp.closed_factory import _frame,_class_init,_usage_guards,_alias
 from il2cpp.closed_lookup import spec_lookup
@@ -14,9 +15,9 @@ from il2cpp.prelude import HAVE_ICED
 from il2cpp.static_getter import alias_for_slot
 from il2cpp.sret_copy import _own_field
 from il2cpp.text import sdisp
-from il2cpp.x64 import KLASS_INITIALIZED,KLASS_STATIC_FIELDS
+from il2cpp.x64 import KLASS_STATIC_FIELDS
 if HAVE_ICED:
-    from iced_x86 import Mnemonic as M,Register as R,RegisterExt as RX,OpKind as K,MemorySizeExt as MS
+    from iced_x86 import Mnemonic as M, Register as R, RegisterExt as RX, OpKind as K
 
 
 def _load(i,r,base,off,op=None):return i.mnemonic==(op or M.MOV) and i.op0_register==r and i.op1_kind==K.MEMORY and i.memory_base==base and i.memory_displacement==off
@@ -45,7 +46,7 @@ def singleton_factory(l,m,td,s,eh):
     mg=None;rest=ops[8:]
     for a,c,b,q in (ops[:4],ops[4:8]):
         slot=_slot(a,R.RCX,M.MOV)
-        if (not slot or mg not in (None,slot) or c.mnemonic!=M.CMP or c.memory_base!=R.RCX or c.memory_displacement!=KLASS_INITIALIZED or c.op1_kind!=K.IMMEDIATE8TO32 or c.immediate8to32 or
+        if (not slot or mg not in (None,slot) or not class_flag(il, c) or c.op1_kind!=K.IMMEDIATE8TO32 or c.immediate8to32 or
                 b.mnemonic!=M.JNE or b.near_branch_target!=q.next_ip or not q.is_call_near or not _class_init(il,q.near_branch_target)):return None
         mg=slot
     km,static,ref,fobj,t0,j0,spec,c0,trans,park,t1,j1,zinfo,h,c1=rest

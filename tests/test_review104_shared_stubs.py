@@ -239,7 +239,10 @@ def test_stub_collect_boundaries():
     assert e._stub_collect("x = my_sub_1a2b(a);") == set()
     assert e._stub_collect("x = obj.sub_1a2b(a);") == set()
     assert e._stub_collect("x = sub_1a2bx(a);") == set()
-    assert e._stub_collect("// sub_1a2b(a);") == {"1a2b"}
+    assert e._stub_collect("// sub_1a2b(a);") == set()
+    assert e._stub_collect('Log("sub_1234()"); /* sub_111()\\n */ sub_abc/* shared */(x);') == {"abc"}
+    assert e._stub_collect('// sub_1234()\n/* sub_abc()\nsub_456(); */ sub_789();') == {"789"}
+    assert e._stub_collect('int sub_1000 = 3; obj . sub_beef();') == set()
     assert e._stub_collect("") == set()
 
 

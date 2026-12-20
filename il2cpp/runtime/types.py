@@ -1,9 +1,26 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.common import compressed_int, csharp_type_name, i32, read_compressed_uint, u32, u64
-from il2cpp.csharp import FA_LITERAL, FA_STATIC, field_attrs
-from il2cpp.names import emit_ident, sanitize_qualifier
+from il2cpp.metadata import nested_owners
+from il2cpp.csharp import FA_LITERAL, FA_STATIC, field_attrs, source_field_name
+from il2cpp.names import method_ident, safe_ident, type_ident
 
-_SYNTH_NEXT_VA = [0x70000000]
+
+def array_name(element, dimensions):
+    """C# writes the outer rank first, including for mixed jagged and rectangular arrays."""
+    suffix = re.search(r'(?:\[,*\])+$', element)
+    split = suffix.start() if suffix else len(element)
+    return element[:split] + '[' + dimensions + ']' + element[split:]
+
+
+def nested_chain(il, index):
+    """Type first, then its owners. The metadata nesting forest is validated at load."""
+    chain = [index]
+    parent = getattr(il, '_nested_owner', None)
+    if parent:
+        while (outer := parent(chain[-1])) is not None:
+            if outer in chain:
+                raise ValueError('cycle in nested types')
+            chain.append(outer)
+    return chain
 
 
 class _TypesMixin:
@@ -14,16 +31,10 @@ class _TypesMixin:
         `nested_types` table (inverted once per instance)."""
         rev = self.__dict__.get('_nested_owner_cache')
         if rev is None:
-            rev = {}
-            for oi, ot in enumerate(self.meta.typedefs):
-                ns, nc = getattr(ot, 'nested_start', -1), getattr(ot, 'nested_count', 0)
-                if nc > 0:
-                    try:
-                        for ni in self.meta.nested_types[ns:ns + nc]:
-                            rev.setdefault(ni, oi)
-                    except Exception:
-                        pass
-            self.__dict__['_nested_owner_cache'] = rev
+            rev = getattr(self.meta, 'nested_owners', None)
+            if rev is None:
+                rev = nested_owners(self.meta.typedefs, getattr(self.meta, 'nested_types', ()))
+            self._nested_owner_cache = rev
         return rev.get(ti)
 
     def typedef_full(self, ti: int) -> str:
@@ -31,33 +42,41 @@ class _TypesMixin:
             return '?'
         td = self.meta.typedefs[ti]
         parts = [td.name]
-        seen = 0
-        # the namespace lives on the outermost owner; nested rows carry
-        # none of their own (emitting the inner one's yields an unrooted
-        # path no using can import).
         ns = td.namespace
-        d = self._nested_owner(ti)
-        while d is not None and seen < 8:
-            dt = self.meta.typedefs[d]
-            parts.append(dt.name)
-            seen += 1
-            if getattr(dt, 'namespace', ''):
-                ns = dt.namespace
-            d = self._nested_owner(d)
+        for owner in nested_chain(self, ti)[1:]:
+            outer = self.meta.typedefs[owner]
+            parts.append(outer.name)
+            ns = outer.namespace or ns
         base = '.'.join(reversed(parts))
         return (ns + '.' + base) if ns else base
 
     def type_from_ptr(self, ptr) -> Optional[Tuple[int, int]]:
         """Parse an Il2CppType struct at a native VA."""
-        t = self._type_by_ptr.get(ptr)
-        if t is not None:
-            return t
-        o = self.bin.va2off(ptr)
-        if o is None:
+        if not ptr:
             return None
-        t = (u64(self.bin.d, o), u32(self.bin.d, o + 8))
-        self._type_by_ptr[ptr] = t
-        return t
+        if ptr not in self._type_by_ptr:
+            off = self.bin.va2off(ptr, 12)
+            ty = None
+            if off is not None:
+                data, bits = struct.unpack_from('<QI', self.bin.d, off)
+                if getattr(self, '_legacy_type_bits', getattr(getattr(self, 'meta', None), 'version', 31) < 27):
+                    # Older headers allocate six modifier bits. Normalize their
+                    # byref/pinned bits once, before any signature or ABI checks.
+                    bits = (bits & 0x1fffffff) | ((bits >> 1) & 0x60000000)
+                ty = data, bits
+            self._type_by_ptr[ptr] = ty
+        return self._type_by_ptr[ptr]
+
+    def _array_element_rank(self, data):
+        # Il2CppArrayType starts with an Il2CppType pointer and a rank byte.
+        off = self.bin.va2off(data, 9) if data else None
+        if off is None:
+            return None, 0
+        ptr, rank = struct.unpack_from('<QB', self.bin.d, off)
+        if not ptr or not 1 <= rank <= 32:
+            return None, 0
+        element = self.type_from_ptr(ptr)
+        return (element, rank) if element else (None, 0)
 
     def type_name(self, type_tuple, depth=0) -> str:
         """C# name for an Il2CppType tuple (data, bits)."""
@@ -65,7 +84,6 @@ class _TypesMixin:
             return 'object'
         data, bits = type_tuple
         te = (bits >> 16) & 0xFF
-        byref = (bits >> 29) & 1
         cache = self.__dict__.setdefault('_tn_cache', {})
         name = cache.get((data, bits, depth))
         if name:
@@ -73,27 +91,11 @@ class _TypesMixin:
         if te in self.PRIM and te != 0x12:
             nm = self.PRIM[te]
         elif te in (0x11, 0x12):  # valuetype / class
-            if te == 0x12 and data == 0 and not byref:
+            td = self.meta.typedefs[data] if 0 <= data < len(self.meta.typedefs) else None
+            if td is None or td.name == '<Module>':
                 nm = 'object'
             else:
-                td = self.meta.typedefs[data] if 0 <= data < len(self.meta.typedefs) else None
-                if td is None:
-                    nm = 'object'
-                else:
-                    # sanitize each path segment exactly like declarations
-                    # do: a nested owner such as
-                    # `<PrivateImplementationDetails>{guid}` must spell the
-                    # same identifier its declaration does, or references
-                    # never bind to it.
-                    nm = sanitize_qualifier(csharp_type_name(self.typedef_full(data)))
-                # IL2CPP spells these compiler-generated size types with
-                # `=N` (and Mono `$ArrayType=N`); the decls are emitted
-                # sanitized as `_N`, so match. Blob structs nest under
-                # <PrivateImplementationDetails>, so the terminal segment
-                # matches — never the string start, which an owner prefix
-                # would defeat (leaving an unparseable `=`).
-                nm = re.sub(r'__StaticArrayInitTypeSize=(\d+)', r'__StaticArrayInitTypeSize_\1', nm)
-                nm = re.sub(r'\$ArrayType=(\d+)', r'_ArrayType_\1', nm)
+                nm = type_ident(self.typedef_full(data))
         elif te == 0x0f:  # ptr
             inner = self.type_from_ptr(data)
             nm = self.type_name(inner, depth + 1) + '*'
@@ -102,15 +104,15 @@ class _TypesMixin:
             nm = 'ref ' + self.type_name(inner, depth + 1)
         elif te == 0x1d:  # szarray
             inner = self.type_from_ptr(data)
-            nm = self.type_name(inner, depth + 1) + '[]'
+            nm = array_name(self.type_name(inner, depth + 1), '')
         elif te == 0x15:  # genericinst
             nm = self._generic_inst_name(data, depth)
         elif te in (0x13, 0x1e):  # var / mvar
             gp = self.meta.generic_parameters[data] if 0 <= data < len(self.meta.generic_parameters) else None
-            nm = gp[1] if gp else ('T' if te == 0x13 else 'TArg')
+            nm = safe_ident(gp[1]) if gp else ('T' if te == 0x13 else 'TArg')
         elif te == 0x14:  # multidim array
-            inner = self.type_from_ptr(data)
-            nm = self.type_name(inner, depth + 1) + '[,]'
+            inner, rank = self._array_element_rank(data)
+            nm = array_name(self.type_name(inner, depth + 1), ',' * (rank - 1)) if rank else 'System.Array'
         else:
             nm = 'object'
         nm = nm.replace('@', '_')
@@ -121,60 +123,52 @@ class _TypesMixin:
     def _type_enum(t):
         return (t[1] >> 16) & 0xFF if t else 0
 
-    def _generic_inst_name(self, gc_ptr, depth) -> str:
-        b = self.bin
+    def _inst_record(self, ptr):
+        # Il2CppGenericInst has a 32-bit count followed by pointer alignment.
+        off = self.bin.va2off(ptr, 16) if ptr else None
+        return struct.unpack_from('<I4xQ', self.bin.d, off) if off is not None else None
+
+    def _generic_parts(self, gc_ptr):
+        """Base type and the complete class argument list, native or synthetic."""
         synth = self.__dict__.get('_synthetic_insts', {}).get(gc_ptr)
         if synth is not None:
-            base_tup, arg_tups = synth
-            te = self._type_enum(base_tup)
-            dd = base_tup[0] if base_tup else 0
-            full = None
-            if te in (0x11, 0x12) and 0 <= dd < len(self.meta.typedefs):
-                full = sanitize_qualifier(csharp_type_name(self.typedef_full(dd)))
-                if full.startswith('__StaticArrayInitTypeSize='):
-                    full = '__StaticArrayInitTypeSize_' + full[len('__StaticArrayInitTypeSize='):]
-                base = full
+            return synth
+        cache = self.__dict__.setdefault('_generic_parts_cache', {})
+        if gc_ptr not in cache:
+            off = self.bin.va2off(gc_ptr, 16) if gc_ptr else None
+            if off is None:
+                return None, None
+            base_ptr, inst_ptr = struct.unpack_from('<QQ', self.bin.d, off)
+            if getattr(self.meta, 'version', 31) < 27:
+                # The first word holds a signed TypeDef index and four padding bytes.
+                index = base_ptr & 0xffffffff
+                if index >= len(self.meta.typedefs):
+                    return None, None
+                td = self.meta.typedefs[index]
+                base = self.types[td.byval] if 0 <= td.byval < len(self.types) else None
+                if (not base or base[0] != index or base[1] & (1 << 29) or
+                        self._type_enum(base) != (0x11 if td.is_valuetype else 0x12)):
+                    return None, None
             else:
-                base = 'object'
-            sargs = [self.type_name(a, depth + 1) for a in arg_tups]
-            if full is not None:
-                dist = self._distribute_nested_args(dd, full, sargs)
-                if dist is not None:
-                    return dist
-            return '%s<%s>' % (base, ', '.join(sargs))
-        o = b.va2off(gc_ptr)
-        if o is None:
+                base = self.type_from_ptr(base_ptr)
+            row = self._inst_record(inst_ptr)
+            args = self._argv_type_tuples(*row) if row else None
+            cache[gc_ptr] = base, args or None
+        return cache[gc_ptr]
+
+    def _generic_inst_args(self, ty):
+        return self._generic_parts(ty[0])[1] if self._type_enum(ty) == 0x15 else None
+
+    def _generic_inst_name(self, gc_ptr, depth) -> str:
+        base, arg_types = self._generic_parts(gc_ptr)
+        if self._type_enum(base) not in (0x11, 0x12) or not 0 <= base[0] < len(self.meta.typedefs):
             return 'object'
-        type_ptr = u64(b.d, o)
-        class_inst = u64(b.d, o + 8)
-        t = self.type_from_ptr(type_ptr)
-        te = self._type_enum(t)
-        d = t[0] if t else 0
-        full = None
-        if te in (0x11, 0x12) and 0 <= d < len(self.meta.typedefs):
-            full = sanitize_qualifier(csharp_type_name(self.typedef_full(d)))
-            if full.startswith('__StaticArrayInitTypeSize='):
-                full = '__StaticArrayInitTypeSize_' + full[len('__StaticArrayInitTypeSize='):]
-            # Full paths at every depth: a last-segment-only generic
-            # argument (`ErrorEventArgs` for
-            # `Newtonsoft.Json.Serialization.ErrorEventArgs`) is
-            # unresolvable outside its namespace. The file boundary
-            # shortens whatever its usings make unambiguous.
-            base = full
-        else:
-            base = 'object'
-        args = self._inst_args(class_inst, depth)
-        if args is None:
-            return base
-        # distribute over the FULL owner path at every depth: the legacy
-        # last-segment form leaves nested arguments on the wrong segment
-        # (`Entry<TKey, TValue>` for non-generic `Entry`), which depth>0
-        # hits through array elements and generic arguments alike.
-        if full is not None:
-            dist = self._distribute_nested_args(d, full, args)
-            if dist is not None:
-                return dist
-        return '%s<%s>' % (base, ', '.join(args))
+        full = type_ident(self.typedef_full(base[0]))
+        if not arg_types:
+            return full
+        # Nested arguments belong on their declaring segments, even inside arrays.
+        args = [self.type_name(t, depth + 1) for t in arg_types]
+        return self._distribute_nested_args(base[0], full, args) or '%s<%s>' % (full, ', '.join(args))
 
     def _type_param_names(self, td) -> list:
         try:
@@ -185,7 +179,7 @@ class _TypesMixin:
             for k in range(gc[1]):
                 gi = gc[3] + k
                 if gi < len(self.meta.generic_parameters):
-                    out.append(self.meta.generic_parameters[gi][1])
+                    out.append(safe_ident(self.meta.generic_parameters[gi][1]))
             return out
         except Exception:
             return []
@@ -248,13 +242,7 @@ class _TypesMixin:
         try:
             if not (0 <= d < len(self.meta.typedefs)):
                 return None
-            chain = [d]
-            seen = 0
-            dd = self._nested_owner(d)
-            while dd is not None and seen < 8:
-                chain.append(dd)
-                seen += 1
-                dd = self._nested_owner(dd)
+            chain = nested_chain(self, d)
             if len(chain) < 2:
                 return None
             arities = [self._typedef_arity(self.meta.typedefs[ti]) for ti in reversed(chain)]
@@ -280,25 +268,9 @@ class _TypesMixin:
         except Exception:
             return None
 
-    def _inst_args(self, inst_ptr, depth):
-        if not inst_ptr:
-            return None
-        b = self.bin
-        o = b.va2off(inst_ptr)
-        if o is None:
-            return None
-        argc = u64(b.d, o)
-        argv = u64(b.d, o + 8)
-        return self._argv_names(argv, argc, depth)
-
     def _argv_names(self, argv, argc, depth):
-        b = self.bin
-        out = []
-        for k in range(min(argc, 8)):
-            tp = b.qword(argv + k * 8) if argv else None
-            t = self.type_from_ptr(tp) if tp else None
-            out.append(self.type_name(t, depth + 1) if t else 'object')
-        return out
+        args = self._argv_type_tuples(argc, argv)
+        return [self.type_name(t, depth + 1) for t in args] if args else None
 
     _str_slots = None
 
@@ -308,17 +280,26 @@ class _TypesMixin:
             return self._str_slots
         out = []
         nlit = len(self.meta.string_literals)
+        if getattr(self.meta, 'version', 31) < 27:
+            self._str_slots = [(va, self.meta.string_literal(q & 0x1fffffff))
+                               for va, q in sorted(getattr(self, '_legacy_slots', {}).items())
+                               if q >> 29 == 5 and (q & 0x1fffffff) < nlit]
+            return self._str_slots
         b = self.bin
         for sec in b.sections:
-            if not sec.is_data or not sec.rawsize:
+            if not sec.is_data or sec.is_exec or not sec.rawsize or not nlit:
                 continue
-            o, n = sec.offset, sec.rawsize // 8
-            for j in range(n):
-                q = u64(b.d, o + j * 8)
-                if (q & 1) and 0 < q < 0x20000000 and ((q >> 29) & 7) == 5:
+            start = -sec.addr & 7
+            available = min(sec.size or sec.rawsize, sec.rawsize) - start
+            if available < 8:
+                continue
+            off = sec.offset + start
+            slot_data = memoryview(b.d)[off:off + available // 8 * 8]
+            for j, (q,) in enumerate(struct.iter_unpack('<Q', slot_data)):
+                if q >> 29 == 5 and q & 1:
                     idx = (q & 0x1FFFFFFE) >> 1
-                    if 0 <= idx < nlit:
-                        out.append((sec.addr + j * 8, self.meta.string_literal(idx)))
+                    if idx < nlit:
+                        out.append((sec.addr + start + j * 8, self.meta.string_literal(idx)))
         self._str_slots = out
         return out
 
@@ -337,27 +318,21 @@ class _TypesMixin:
         method is the unique instance method of the type or an
         ancestor whose metadata `slot` equals it (1,523 fixture rows:
         1,020 own-type, 503 ancestor, 0 ambiguous)."""
+        if not 0 <= td_index < len(self.meta.typedefs):
+            return None
         td = self.meta.typedefs[td_index]
-        if 0 <= slot < td.vtable_count:
-            v = self.meta.vtable_methods[td.vtable_start + slot]
-            idx = (v & 0x1FFFFFFE) >> 1
-            if (v >> 29) == 6:
-                return self._vt_method_ref(idx)
-            if idx == 0:
-                ab = self._abstract_slot_method(td_index, slot)
-                if ab is not None:
-                    return ab
-                # rows carrying no method bits (raw 0x0/0x1) are empty
-                # entries, not a reference to method row 0: XmlNameTable
-                # slots 4-6 read 0x1 while its abstract Add/Get live
-                # elsewhere, and a static method can never occupy a
-                # virtual slot. Decline so callers keep the honest
-                # indirect render instead of naming mi 0.
-                m0 = self.meta.methods[0] if self.meta.methods else None
-                if m0 is None or m0.is_static:
-                    return None
-            if idx < len(self.meta.methods):
-                return idx
+        row = td.vtable_start + slot
+        if not 0 <= slot < td.vtable_count or not 0 <= row < len(self.meta.vtable_methods):
+            return None
+        v = self.meta.vtable_methods[row]
+        legacy = getattr(self.meta, 'version', 31) < 27
+        idx = (v & 0x1fffffff) if legacy else (v & 0x1ffffffe) >> 1
+        if (legacy and not idx) or (not legacy and v in (0, 1)):
+            return self._abstract_slot_method(td_index, slot)
+        if v >> 29 == 6:
+            return self._vt_method_ref(idx)
+        if v >> 29 in (0, 3) and idx < len(self.meta.methods):
+            return idx
         return None
 
     def _vt_method_ref(self, spec_idx) -> Optional[int]:
@@ -393,73 +368,33 @@ class _TypesMixin:
         return None
 
     def enum_members(self, td_idx):
-        """value -> 'Member' name map for an enum typedef, or None when
-        td_idx is not an enum. Detection is structural: an enum is a
-        valuetype whose field list carries the `value__` instance slot;
-        members are its static-literal fields, whose constants live in
-        the fieldDefaultValues table and its shared data blob. The blob
-        entry is decoded through the enum's OWN underlying type
-        (`td.element`), exactly as `parse_default` does, because v29+
-        metadata stores i4/u4 constants WriteCompressedUInt32-encoded."""
-        cache = getattr(self, '_enum_members_cache', None)
-        if cache is None:
-            cache = self._enum_members_cache = {}
+        """Map decoded enum values to their emitted C# names. Keep the first alias."""
+        cache = self.__dict__.setdefault('_enum_members_cache', {})
         if td_idx in cache:
             return cache[td_idx]
-        cache[td_idx] = None   # pessimistic; survives malformed rows
-        td = self.meta.typedefs[td_idx]
-        if not td.is_valuetype:
+        cache[td_idx] = None
+        if not 0 <= td_idx < len(self.meta.typedefs):
             return None
-        fidx = self.meta.type_fields(td)
-        rows = [self.meta.fields[i] for i in fidx]
-        if not any(r.name == 'value__' for r in rows):
+        td = self.meta.typedefs[td_idx]
+        if not td.is_valuetype or not 0 <= td.element < len(self.types):
+            return None
+        te = self._type_enum(self.types[td.element])
+        fields = self.meta.type_fields(td)
+        if not 4 <= te <= 11 or not any(self.meta.fields[i].name == 'value__' for i in fields):
             return None
         out = {}
-        d = self.meta.d
-        v29 = self.meta.version >= 29
-        te_u = None
-        if 0 <= td.element < len(self.types):
-            te_u = self._type_enum(self.types[td.element])
-        for i2, r in zip(fidx, rows):
-            a = field_attrs(self, r)
-            if not (a & FA_STATIC and a & FA_LITERAL):
+        for i in fields:
+            field = self.meta.fields[i]
+            attrs = field_attrs(self, field)
+            dv = self.meta.field_default_values.get(i)
+            if not (attrs & FA_STATIC and attrs & FA_LITERAL and dv):
                 continue
-            dv = self.meta.field_default_values.get(i2)
-            if dv is None:
-                continue
-            off = self.meta.dv_off + dv[1]
-            if off < 0 or off + 8 > len(self.meta.d):
-                continue
-            # fix 86: decode with the SAME authority `parse_default` uses.
-            # The old code read the blob raw at four widths and kept every
-            # result. That is wrong twice over on v29+ metadata: i4/u4
-            # constants are WriteCompressedUInt32-encoded, so a raw read
-            # returns the zigzag image (FileMode.Open=3 read as 6,
-            # DateTimeKind.Utc=1 read as 2), and the extra widths invent
-            # keys no member ever had. Non-zero members therefore never
-            # matched, and worse, a literal could collide with another
-            # member's zigzag image and fold to the WRONG name -- a bare
-            # 2 naming FileMode.CreateNew when 2 means Create. Only 0 was
-            # ever safe, because zigzag(0) == 0. An underlying type this
-            # decoder does not know declines instead of guessing.
             try:
-                if te_u == 0x08:
-                    v = compressed_int(d, off)[0] if v29 else i32(d, off)
-                elif te_u == 0x09:
-                    v = read_compressed_uint(d, off)[0] if v29 else u32(d, off)
-                elif te_u in (0x04, 0x06, 0x0a):
-                    w = {0x04: 1, 0x06: 2, 0x0a: 8}[te_u]
-                    v = int.from_bytes(d[off:off + w], 'little', signed=True)
-                elif te_u in (0x05, 0x07, 0x0b):
-                    w = {0x05: 1, 0x07: 2, 0x0b: 8}[te_u]
-                    v = int.from_bytes(d[off:off + w], 'little', signed=False)
-                else:
-                    continue
-            except Exception:
+                value = self.meta.default_value(te, dv[1])
+            except (IndexError, ValueError, struct.error):
                 continue
-            out.setdefault(v, r.name.replace('@', '_'))
-        if out:
-            cache[td_idx] = out
+            out.setdefault(value, source_field_name(self, i))
+        cache[td_idx] = out or None
         return cache[td_idx]
 
     def slot_max_arity(self, slot):
@@ -471,22 +406,10 @@ class _TypesMixin:
         cache = self.__dict__.setdefault('_slot_arity_cache', {})
         if not cache:
             mx = {}
-            vt = self.meta.vtable_methods
-            nm = len(self.meta.methods)
-            for td in self.meta.typedefs:
+            for ti, td in enumerate(self.meta.typedefs):
                 for s in range(td.vtable_count):
-                    raw = vt[td.vtable_start + s]
-                    idx = (raw & 0x1FFFFFFE) >> 1
-                    if (raw >> 29) == 6:
-                        # fix 129: MethodRef rows index methodSpecs
-                        idx = self._vt_method_ref(idx) or 0
-                    # raw 0x0/0x1 entries carry no method bits (the
-                    # same gate `vtable_method` applies): decoding them
-                    # as row 0 would inflate a slot's arity cap
-                    # whenever row 0 is an instance method.
-                    if idx == 0:
-                        continue
-                    if idx < nm:
+                    idx = self.vtable_method(ti, s)
+                    if idx is not None:
                         m = self.meta.methods[idx]
                         a = m.param_count + (0 if m.is_static else 1)
                         if a > mx.get(s, -1):
@@ -553,7 +476,7 @@ class _TypesMixin:
     def method_simple_name(self, method_index) -> str:
         m = self.meta.methods[method_index]
         td = self.meta.typedefs[m.declaring] if 0 <= m.declaring < len(self.meta.typedefs) else None
-        return emit_ident('%s.%s' % (td.name if td else '?', m.name.lstrip('.')))
+        return '%s.%s' % (safe_ident(td.name) if td else '?', method_ident(m.name))
 
     def generic_method_name(self, spec_index, short=True) -> str:
         """methodSpecs[i] = (methodDefinitionIndex, classIndexIndex, methodIndexIndex).
@@ -576,15 +499,8 @@ class _TypesMixin:
             r = 'GenericMethod#%d' % spec_index
             cache[ck] = r
             return r
-        td = self.meta.typedefs[m.declaring]
-        ns = (td.namespace + '.') if td.namespace else ''
-        # `_info_name` sanitizes the non-generic branch; this one renders the
-        # method name straight from metadata, so local-function (`|`),
-        # marshalling (`@`) and leading-dot (`.cctor`) names reached the tree
-        # unmangled -- the def side is covered by `sanitize()`, only the
-        # CALL-TARGET render came through here. Do it before `<margs>` is
-        # appended: generic args legitimately contain `<`, `>`, `.` and `,`.
-        name = emit_ident(m.name.lstrip('.').replace('|', '_').replace('@', '_'))
+        base = type_ident(self.typedef_full(m.declaring))
+        name = method_ident(m.name)
         # method instantiation.  MethodSpec stores ZERO-based GenericInst
         # indices and spells "no instantiation" as -1, never as 0: across
         # all 175736 specs the zero-based read matches the declared generic
@@ -607,12 +523,10 @@ class _TypesMixin:
             argc, argv = crow
             cargs = self._argv_names(argv, argc, 0)
         if cargs:
-            base = '%s%s<%s>' % (ns, td.name, ', '.join(cargs))
-        else:
-            base = ns + td.name
+            base = self._distribute_nested_args(m.declaring, base, cargs) or '%s<%s>' % (base, ', '.join(cargs))
         if margs:
             name += '<%s>' % ', '.join(margs)
-        r = '%s.%s' % (csharp_type_name(base), name)
+        r = '%s.%s' % (base, name)
         cache[ck] = r
         return r
 
@@ -629,15 +543,11 @@ class _TypesMixin:
             return cache[ck]
         result = None
         if isinstance(argc, int) and 0 <= argc <= 64 and (argv or argc == 0):
-            values = []
-            for k in range(argc):
-                tp = self.bin.qword(argv + k * 8)
-                ty = self.type_from_ptr(tp) if tp else None
-                if ty is None:
-                    break
-                values.append(ty)
-            else:
-                result = tuple(values)
+            ptrs = self.bin.read_qword_array(argv, argc) if argc else []
+            if len(ptrs) == argc:
+                values = tuple(self.type_from_ptr(p) for p in ptrs)
+                if None not in values:
+                    result = values
         cache[ck] = result
         return result
 
@@ -686,36 +596,15 @@ class _TypesMixin:
                 ik = walk(inner, depth + 1, seen | {marker})
                 return (te, ik, byref) if ik is not None else None
             if te == 0x14:               # Il2CppArrayType (multidim)
-                o = self.bin.va2off(data)
-                if o is None:
-                    return None
-                ep = u64(self.bin.d, o)
-                ik = walk(self.type_from_ptr(ep) if ep else None,
-                          depth + 1, seen | {marker})
-                return (te, ik, self.bin.d[o + 8], byref) \
-                    if ik is not None and o + 8 < len(self.bin.d) else None
+                inner, rank = self._array_element_rank(data)
+                ik = walk(inner, depth + 1, seen | {marker})
+                return (te, ik, rank, byref) if ik is not None else None
             if te == 0x15:               # GENERICINST
-                synth = self.__dict__.get('_synthetic_insts', {}).get(data)
-                if synth is not None:
-                    base_tup, arg_tups = synth
-                    bk = walk(base_tup, depth + 1, seen | {marker})
-                    if bk is None:
-                        return None
-                    keys = tuple(walk(a, depth + 1, seen | {marker}) for a in arg_tups)
-                    return (te, bk, keys, byref) \
-                        if all(k is not None for k in keys) else None
-                o = self.bin.va2off(data)
-                if o is None:
+                base, args = self._generic_parts(data)
+                if self._type_enum(base) not in (0x11, 0x12) or not args:
                     return None
-                basep, instp = u64(self.bin.d, o), u64(self.bin.d, o + 8)
-                bk = walk(self.type_from_ptr(basep) if basep else None,
-                          depth + 1, seen | {marker})
-                io = self.bin.va2off(instp) if instp else None
-                if bk is None or io is None:
-                    return None
-                args = self._argv_type_tuples(u64(self.bin.d, io),
-                                              u64(self.bin.d, io + 8))
-                if args is None:
+                bk = walk(base, depth + 1, seen | {marker})
+                if bk is None:
                     return None
                 keys = tuple(walk(a, depth + 1, seen | {marker}) for a in args)
                 return (te, bk, keys, byref) \
@@ -728,23 +617,14 @@ class _TypesMixin:
         cache[ty] = result
         return result
 
-    _SYNTH_BASE = 0x70000000
-
     def _synthetic_inst(self, base_tup, arg_tups, bits=(0x15 << 16)):
         """Closed GENERICINST tuple for `base_tup` applied to `arg_tups`.
 
         Some closed nested types (e.g. `Dictionary<K,V>.Enumerator` for a
         concrete `K,V`) have no row in `il.types`; without a tuple no
         consumer (names, keys, receiver proofs) can see them. The tuple's
-        data is a fake VA keying a side table on this instance -- every
-        binary-reading consumer consults the table first and keeps
-        today's behavior otherwise. Fake VAs live far below any image
-        section, are allocated monotonically process-wide (class-level
-        name caches are shared across Il2Cpp instances), and are cached
-        by (base, args, bits) so dry/real passes and repeated calls agree.
-        `type_from_ptr` stays table-ignorant on purpose (its identity
-        cache must keep meaning real addresses). Returns None unless the
-        base is a CLASS/VALUETYPE tuple and every argument is closed."""
+        data is a per-runtime key outside the uint64 native address space.
+        The base must be a CLASS/VALUETYPE and every argument closed."""
         if not isinstance(base_tup, tuple) or len(base_tup) != 2:
             return None
         if self._type_enum(base_tup) not in (0x11, 0x12):
@@ -763,14 +643,10 @@ class _TypesMixin:
         key = (base_tup, args, bits)
         va = cache.get(key)
         if va is None:
-            va = _SYNTH_NEXT_VA[0]
-            _SYNTH_NEXT_VA[0] = va + 1
+            va = (1 << 64) + len(cache)
             cache[key] = va
             self.__dict__.setdefault('_synthetic_insts', {})[va] = (base_tup, args)
         return (va, bits)
-
-    def _synthetic_lookup(self, va):
-        return self.__dict__.get('_synthetic_insts', {}).get(va)
 
     def _subst_closed(self, ty, class_args, method_args, depth=0):
         """Closed tuple for `ty` with VAR/MVAR substituted, even nested.
@@ -804,15 +680,7 @@ class _TypesMixin:
             # signature owns that bit; the argument owns enum/data.
             return (actual[0], (actual[1] & ~(1 << 29)) | (bits & (1 << 29)))
         if te == 0x15:
-            o = self.bin.va2off(data)
-            if o is None:
-                return None
-            base_tup = self.type_from_ptr(u64(self.bin.d, o))
-            instp = u64(self.bin.d, o + 8)
-            io = self.bin.va2off(instp) if instp else None
-            if io is None:
-                return None
-            open_args = self._argv_type_tuples(u64(self.bin.d, io), u64(self.bin.d, io + 8))
+            base_tup, open_args = self._generic_parts(data)
             if open_args is None:
                 return None
             closed = []
@@ -867,8 +735,9 @@ class _TypesMixin:
         if te == 0x15:
             td = self.td_of_ty(ty)
             return td is not None and not self.meta.typedefs[td].is_valuetype
-        # TypedReference and opaque runtime/modifier classes need their own
-        # ABI model.  Everything below is scalar, pointer, or managed ref.
+        if te == 0x16:
+            return self.td_of_ty(ty) is not None
+        # Everything below is scalar, pointer, or managed ref.
         return te in set(range(0x01, 0x10)) | {
             0x0f, 0x12, 0x14, 0x18, 0x19, 0x1c, 0x1d}
 
@@ -901,10 +770,3 @@ class _TypesMixin:
                 result = first_type
         cache[target] = result
         return result
-
-    # ==================================================================
-    # usage slots (v27.1+ lazy handles)
-    # ==================================================================
-
-    USG_KINDS = {1: 'TypeInfo', 2: 'Il2CppType', 3: 'MethodDef',
-                 4: 'FieldInfo', 5: 'StringLiteral', 6: 'MethodRef'}

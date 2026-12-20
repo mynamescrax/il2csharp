@@ -1,117 +1,93 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.cfg import LBL
-from il2cpp.text import imm_of, reg_name
+from il2cpp.initguard import is_class_initializer, runtime_guards
+from il2cpp.runtime.eh import catch_filter, catch_filters, rethrow_core, stored_exception
+from il2cpp.x64 import KLASS_STATIC_FIELDS, VOLATILE
+from il2cpp.text import imm_of, mask_literals, reg_name
 
 class _SehMixin:
-    def _seh_catch_type(self, pad_va):
-        """The managed filter of a typed catch compiles into the pad head as
-        the inlined IsInst fast path against a cached klass:
-
-            mov rD,[rel CELL]            ; the catch type (usage slot)
-            mov rK,[ex]                  ; ex->klass
-            movzx a, byte [rD+0x130]     ; T.typeHierarchyDepth
-            cmp [rK+0x130], a            ; ex depth < T depth -> rethrow
-            mov rT,[rK+0xC8]             ; ex->klass.typeHierarchy
-            cmp [rT + c*8 - 8], rD       ; hierarchy[T.depth-1] != T -> rethrow
-
-        Returns the type name when the sequence resolves, else None. The
-        tight triple (depth load + depth compare + scaled hierarchy compare
-        against the same klass register) never matches the using-statement
-        dispose guards, which only run one IsInst."""
-        L = self.L
-        b = L.il.bin
-        off = b.va2off(pad_va)
-        if off is None:
+    def _stack_rethrow(self, handler, blocks, bmap):
+        """Recover a typed rethrow only for one matched, private exception slot."""
+        if len(blocks) != 4 or bmap.get(handler['continuations'][0]) != 2:
             return None
-        dec = Decoder(64, b.d[off:off + 280], ip=pad_va)
-        insns = []
-        for ins in dec:
-            insns.append(ins)
-            if len(insns) >= 30:
-                break
-        kreg = kcell = None
-        kreg_i = -99
-        for i, ins in enumerate(insns):
-            if ins.mnemonic == Mnemonic.MOV and ins.op0_kind == OpKind.REGISTER \
-                    and ins.op1_kind == OpKind.MEMORY and ins.memory_base == IReg.RIP:
-                u = L.il.decode_slot(ins.ip_rel_memory_address)
-                if u is not None and str(u.get('text') or '').startswith('typeof('):
-                    kreg, kcell, kreg_i = reg_name(ins.op0_register), u, i
-            elif kreg is not None and i - kreg_i <= 12 \
-                    and ins.mnemonic == Mnemonic.MOVZX \
-                    and ins.op0_kind == OpKind.REGISTER and ins.op1_kind == OpKind.MEMORY \
-                    and reg_name(ins.memory_base) == kreg and ins.memory_displacement == 0x130:
-                depth_reg = reg_name(ins.op0_register)
-                # the filter is pure register/branch code: any call inside the
-                # window means the IsInst belongs to handler body logic
-                if any(w.mnemonic == Mnemonic.CALL for w in insns[kreg_i:i + 1]):
-                    continue
-                for j in range(i + 1, min(i + 5, len(insns))):
-                    w = insns[j]
-                    if w.mnemonic == Mnemonic.CMP and w.op0_kind == OpKind.MEMORY \
-                            and w.memory_displacement == 0x130 \
-                            and w.op1_kind == OpKind.REGISTER \
-                            and reg_name(w.op1_register) == depth_reg \
-                            and reg_name(w.memory_base) != kreg:
-                        # the depth mismatch must branch; both mismatch branches
-                        # share the rethrow target in a genuine filter
-                        nxt = insns[j + 1] if j + 1 < len(insns) else None
-                        if nxt is None or nxt.flow_control not in (
-                                FlowControl.CONDITIONAL_BRANCH,):
-                            continue
-                        depth_tgt = nxt.near_branch_target
-                        for k in range(j + 2, min(j + 8, len(insns))):
-                            x = insns[k]
-                            if x.mnemonic != Mnemonic.CMP or x.op0_kind != OpKind.MEMORY \
-                                    or x.memory_index == IReg.NONE or x.memory_index_scale != 8 \
-                                    or x.op1_kind != OpKind.REGISTER \
-                                    or reg_name(x.op1_register) != kreg:
-                                continue
-                            if any(y.mnemonic == Mnemonic.CALL for y in insns[j + 1:k + 1]):
-                                continue
-                            d = x.memory_displacement
-                            if d < 0:
-                                d += 1 << 64
-                            if d != (1 << 64) - 8:
-                                continue
-                            nxt2 = insns[k + 1] if k + 1 < len(insns) else None
-                            if nxt2 is None or nxt2.flow_control != FlowControl.CONDITIONAL_BRANCH \
-                                    or nxt2.near_branch_target != depth_tgt:
-                                continue
-                            return kcell['text'][7:-1]
-        return None
+        entry, body, pad, fail = blocks
+        if (entry.preds or entry.term != ('fall', 1) or body.preds != [0] or body.term != ('ret',) or
+                len(body.insns) < 3 or pad.preds or pad.term != ('fall', 3) or
+                fail.preds != [2] or fail.term != ('abort',) or len(fail.insns) != 2 or fail.stmts != ['throw;'] or
+                not pad.stmts or len(pad.insns) < 3 or len(entry.insns) < 3):
+            return None
+        address, pop, move = pad.insns[-3:]
+        throw, trap = fail.insns
+        slot = address.memory_displacement
+        target = self.L._native_entry(pop.near_branch_target) if pop.is_call_near else None
+        if (address.mnemonic != Mnemonic.LEA or address.op0_register != IReg.RCX or
+                address.memory_base != IReg.RSP or address.memory_index or address.has_segment_prefix or
+                slot < 32 or slot % 8 or not target or
+                self.L.bin.read(target, 16) != bytes.fromhex('48635108 8d42ff 894108 488b44d1f8 c3') or
+                not re.fullmatch(r'var t\d+ = sub_%x\(&s_[0-9a-f]+\);' % pop.near_branch_target, pad.stmts[-1]) or
+                move.mnemonic != Mnemonic.MOV or move.op0_register != IReg.RCX or move.op1_register != IReg.RAX or
+                not throw.is_call_near or move.next_ip != throw.ip or trap.mnemonic != Mnemonic.INT3 or
+                not rethrow_core(self.L, self.L._noreturn_forwarder(throw.near_branch_target), handler['type_descriptor'])):
+            return None
+        # Fixed parent frame; only the count initialization may touch the slot.
+        frame = entry.insns[1]
+        if (self.L.bin.read(entry.insns[0].ip, 5) != bytes.fromhex('48894c2408') or
+                frame.mnemonic != Mnemonic.SUB or frame.op0_register != IReg.RSP or
+                frame.op1_kind != OpKind.IMMEDIATE8TO64 or not slot + 12 <= imm_of(frame) <= 127):
+            return None
+        restore, ret = body.insns[-2:]
+        if (restore.mnemonic != Mnemonic.ADD or restore.op0_register != IReg.RSP or
+                restore.op1_kind != frame.op1_kind or imm_of(restore) != imm_of(frame) or
+                ret.mnemonic != Mnemonic.RET or ret.op_count or handler.get('catch_object') is None or
+                not 32 <= handler['catch_object'] <= imm_of(frame) - 8):
+            return None
+        cleared = False
+        for i in entry.insns[2:] + body.insns[:-2] + pad.insns[:-3]:
+            if (i.memory_base == IReg.ESP or i.memory_base == IReg.RSP and
+                    (i.memory_index or i.has_segment_prefix or i.mnemonic in
+                     (Mnemonic.LEA, Mnemonic.BT, Mnemonic.BTC, Mnemonic.BTR, Mnemonic.BTS)) or
+                    i.mnemonic in (Mnemonic.PUSH, Mnemonic.POP, Mnemonic.LEAVE, Mnemonic.ENTER) or
+                    any(i.op_kind(j) == OpKind.REGISTER and reg_name(i.op_register(j)) == 'RSP'
+                        for j in range(i.op_count))):
+                return None
+            if i.flow_control in (FlowControl.CALL, FlowControl.INDIRECT_CALL):
+                rows = self.L.il.addr_candidates.get(i.near_branch_target) if i.is_call_near else None
+                if not rows or any(k != 'method' or self.L.meta.methods[n].param_count + 3 > slot // 8 for k, n in rows):
+                    return None
+            if i.memory_base != IReg.RSP:
+                continue
+            off = i.memory_displacement
+            if off >= slot + 12 or off + MemorySizeExt.size(i.memory_size) <= slot:
+                continue
+            if (cleared or i.ip >= body.insns[0].ip or i.mnemonic != Mnemonic.MOV or off != slot + 8 or
+                    i.memory_index or i.has_segment_prefix or i.op0_kind != OpKind.MEMORY or
+                    i.op1_kind != OpKind.IMMEDIATE32 or i.immediate32):
+                return None
+            cleared = True
+        caught = catch_filters(self.L, handler, stack_slot=slot) if cleared else None
+        if not caught:
+            return None
+        pad.stmts.pop()
+        return caught[0]
 
-    def _seh_prepare(self, blocks, bmap, dom, reach):
-        """Plan try/catch/finally emission for the __CxxFrameHandler4 pads,
-        one region per TryBlockMapEntry4 -- `self._seh_regions`, outer-to-
-        inner ordered (see Il2Cpp._eh4_regions).
-
-        The pads and the exact try span both come from the ehdata tables
-        now (Il2Cpp._eh4_parse decodes dispIPtoStateMap): `region['start']`
-        is mapped to a block via `_block_of_va`, since ehdata state
-        boundaries land wherever the compiler put them, not at our branch-
-        derived block leaders. Everything else -- the exception slot, catch
-        type, close point, and the compiled finally's normal-path duplicate
-        -- is still located structurally per region, scoped to that
-        region's own funclets so an unrelated try's pad can't be picked up
-        by the close/ex-slot scans.
-
-        A try whose own span didn't resolve exactly (multi-span: reached
-        from several switch/goto entry points, ~11% of try entries -- see
-        Il2Cpp._eh4_regions) is not given its own region: tried once
-        (scoped to just that try's own funclets, structural open-scan
-        instead of the exact VA), the structural "zero-store before the
-        pad" open-heuristic turned out to key off a wrapper slot the
-        switch's sibling cases share, not a per-case one -- three sibling
-        case bodies each got their own region, all landing on the same
-        open block and nesting three deep with the first two never
-        reaching their close. Exact-only is the safe half of the win;
-        recovering the multi-span trys needs the pad's own continuation
-        address (not decoded), not a heuristic. If no try in the method
-        resolved exactly, the whole flat pad list is treated as one
-        region, exactly as before ehdata region decoding existed."""
+    def _seh_prepare(self, blocks, bmap, reach):
+        """Use the continuation inside the method as the clause entry. The
+        external funclet decides which exception can reach that entry."""
         self._seh_starts = sorted(bmap.items())
-        regions_data = (self.eh.get('regions') or []) if self.eh else []
+        regions_data = self.eh.get('regions') or []
+        self._catch_filters = {}
+        for handler in self.eh.get('handlers', ()):
+            if len(handler['continuations']) == 1:
+                pad = handler['continuations'][0]
+                caught = None if pad in self._catch_filters else catch_filter(self.L, handler)
+                if (not caught and self.eh.get('ntry') == 1 and len(self.eh['handlers']) == 1
+                        and len(regions_data) == 1 and regions_data[0]['pads'] == [pad]
+                        and bmap.get(regions_data[0]['start']) == 1 and reach == {0, 1}):
+                    caught = self._stack_rethrow(handler, blocks, bmap)
+                self._catch_filters[pad] = caught
+        nested = self._catch_finally(blocks, bmap, reach) or self._paired_catches(blocks, bmap, reach)
+        if nested:
+            self._seh_regions = [nested]
+            return
         out_regions = []
         for rd in regions_data:
             open_bid = self._block_of_va(rd['start'], blocks)
@@ -121,33 +97,321 @@ class _SehMixin:
                                        rd.get('end'), rd.get('end1'))
             if r is not None:
                 out_regions.append(r)
-        if not out_regions:
+        if not out_regions and len(self.eh['pads']) == 1:
             r = self._seh_build_region(self.eh['pads'], blocks, bmap, reach, None)
             if r is not None:
                 out_regions.append(r)
         self._seh_regions = out_regions
 
-    def _seh_build_region(self, funclet_vas, blocks, bmap, reach, open_bid, end=None, end1=None):
-        """One region: `funclet_vas` are this try's own catch/finally
-        entries. `open_bid` is the exact try-start block if already known
-        (ehdata path), else None to fall back to the structural scan (the
-        reachable block that zero-initialises the wrapper slot the pad
-        tests -- `mov qword [rsp+K],0` / pad tail `mov rcx,[rsp+K]; test;
-        jne rethrow`). `end` is the ehdata span's exclusive end VA; the
-        close block is the block containing `end-1` -- the last protected
-        instruction -- when it resolves (else the structural pad-rejoin
-        scan below). `end1` is the FIRST span's exclusive end, which a
-        finally-shaped try uses instead (its extra spans are the
-        funclet-dedup tail in foreign code -- see Il2Cpp._eh4_regions)."""
-        seh = {'open': None, 'close': None, 'opened': False, 'closed': False,
-               'pads': [], 'kind': 'catch'}
-        pad_bids = [bmap[p] for p in funclet_vas if p in bmap]
-        if not pad_bids:
+    def _paired_catches(self, blocks, bmap, reach):
+        """One protected operation with two independent typed returns and a shared epilogue."""
+        handlers = self.eh.get('handlers', ())
+        if (self.eh.get('ntry') != 1 or len(handlers) != 1 or self.eh.get('states') != [] or
+                len(self.eh['pads']) != 2 or handlers[0]['continuations'] != self.eh['pads'] or
+                len(reach) != 2 or len(blocks[0].succs) != 1):
+            return None
+        entry = blocks[0]
+        join = entry.succs[0]
+        pads = [bmap.get(ip) for ip in self.eh['pads']]
+        if (len(set(pads)) != 2 or any(p is None or p in reach or blocks[p].preds or
+                blocks[p].term != ('ret',) and blocks[p].succs != [join] for p in pads) or
+                blocks[join].term != ('ret',) or blocks[join].stmts or
+                sum(i.mnemonic in (Mnemonic.IDIV, Mnemonic.DIV, Mnemonic.CALL) for i in entry.insns) != 1):
+            return None
+        caught = catch_filters(self.L, handlers[0])
+        if not caught:
+            return None
+        # Saved arguments are initialized before the operation that can throw.
+        prefix = []
+        while entry.stmts and re.fullmatch(r's_[0-9a-f]+ = \w+;', entry.stmts[0]):
+            prefix.append(entry.stmts.pop(0))
+        return dict(kind='catch', open=0, close=join, opened=False, closed=False, pad=pads[0],
+                    catch_type=caught[0], next_catch=(pads[1], caught[1]), prefix=prefix)
+
+    def _catch_finally(self, blocks, bmap, reach):
+        """MSVC may omit the IP range of a division but keep its filtered handler.
+        Require matching inline and outlined cleanup on all three exits.
+        """
+        ranges = self.eh.get('try_ranges') or ()
+        handlers = self.eh.get('handlers') or ()
+        if len(ranges) != 2 or len(handlers) != 2 or len(reach) < 3:
+            return None
+        inner, outer = ranges
+        if (inner[3] or len(outer[3]) != 1 or not outer[0] < inner[0] <= inner[1] < inner[2] <= outer[1]
+                or [h['try_index'] for h in handlers] != [0, 1]):
+            return None
+        start, stop = outer[3][0]
+        caught = self._catch_filters.get(start)
+        if (not caught or handlers[0]['continuations'] != [start] or len(handlers[1]['continuations']) != 1 or
+                handlers[0]['type_descriptor'] != handlers[1]['type_descriptor']):
+            return None
+        pad = handlers[1]['continuations'][0]
+        if any(ip not in bmap or bmap[ip] in reach for ip in (start, stop, pad)):
+            return None
+        catch, action, cleanup = (blocks[bmap[ip]] for ip in (start, stop, pad))
+        if (catch.term != ('fall', action.bid) or len(catch.insns) != 3 or len(action.insns) != 2 or
+                action.term[0] != 'jmp' or len(action.stmts) != 1 or len(cleanup.insns) != 5 or
+                cleanup.term[0] != 'jcc' or action.preds != [catch.bid]):
+            return None
+        join = action.term[1]
+        _, fail, resume = cleanup.term
+        if (min(join, fail, resume) < 0 or join not in reach or blocks[join].term != ('ret',) or
+                blocks[join].stmts or blocks[resume].term != ('fall', join) or len(blocks[resume].insns) != 1 or
+                blocks[fail].term != ('abort',) or len(blocks[fail].insns) != 2):
+            return None
+        value, save, arg = catch.insns
+        other, call, load, test, branch = cleanup.insns
+        throw, trap = blocks[fail].insns
+        reload = blocks[resume].insns[0]
+        if (value.mnemonic != Mnemonic.MOV or value.op1_kind != OpKind.IMMEDIATE32 or
+                save.mnemonic != Mnemonic.MOV or save.memory_base != IReg.RSP or save.op1_register != value.op0_register or
+                reload.mnemonic != Mnemonic.MOV or reload.op0_register != value.op0_register or
+                reload.memory_base != IReg.RSP or reload.memory_displacement != save.memory_displacement or
+                arg != other or arg.mnemonic != Mnemonic.LEA or arg.op0_register != IReg.RCX or
+                arg.memory_base != IReg.RSP or not call.is_call_near or action.insns[0] != call or
+                load.mnemonic != Mnemonic.MOV or load.memory_base != IReg.RSP or load.op0_register != IReg.RCX or
+                test.mnemonic != Mnemonic.TEST or test.op0_register != IReg.RCX or test.op1_register != IReg.RCX or
+                branch.mnemonic != Mnemonic.JNE or not throw.is_call_near or trap.mnemonic != Mnemonic.INT3 or
+                any(i.memory_index or i.has_segment_prefix for i in (save, arg, load, reload)) or
+                not stored_exception(self.L, handlers[1], load.memory_displacement, throw.near_branch_target)):
+            return None
+
+        path = [blocks[0]]
+        while len(path) < len(reach) and len(path[-1].succs) == 1:
+            path.append(blocks[path[-1].succs[0]])
+        if len(path) != len(reach) or path[-1].bid != join:
+            return None
+        body, normal = path[-3:-1]
+        init = None
+        if (len(path) >= 4 and len(body.insns) == 3 and len(body.stmts) == 1 and
+                body.stmts[0].startswith('System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(')):
+            init, body = body, path[-4]
+        code = [i for i in body.insns if i.ip not in self.skip_ips]
+        if (len(code) < 6 or sum(i.mnemonic in (Mnemonic.IDIV, Mnemonic.DIV) for i in code) != 1 or
+                any(i.mnemonic == Mnemonic.CALL for i in code) or
+                normal.term != ('jmp', join) or len(normal.stmts) != 2 or len(normal.insns) != 5):
+            return None
+        # Compare native operations after removing only independently proven
+        # class-init guards. A different cell, offset, update or extra effect
+        # must keep both paths separate.
+        ops = [code[-1], *(init.insns if init else ()), *normal.insns[:-1]]
+        if init:
+            arg, invoke, reload = init.insns
+            if (any(i.ip not in self.skip_ips for i in body.insns[-2:]) or
+                    arg.mnemonic != Mnemonic.MOV or arg.op0_register != IReg.RCX or
+                    arg.op1_register != code[-1].op0_register or reload != code[-1] or
+                    not invoke.is_call_near or not is_class_initializer(self.L, invoke.near_branch_target)):
+                return None
+        target = self.L._native_entry(call.near_branch_target)
+        if not target:
+            return None
+        lo, hi = self.L.il.function_extent(target)
+        if lo != target or not 0 < hi - lo <= 128:
+            return None
+        raw = self.L.bin.read(lo, hi - lo)
+        if not raw or len(raw) != hi - lo or not raw.startswith(bytes.fromhex('4883ec28')) or not raw.endswith(bytes.fromhex('4883c428 c3')):
+            return None
+        seq = list(Decoder(64, raw, ip=lo))
+        skip = runtime_guards(self.L, seq)
+        if [i for i in seq[1:-2] if i.ip not in skip] != ops:
+            return None
+        klass, blob, read, update, store = ops[-5:]
+        if (klass.mnemonic != Mnemonic.MOV or klass.memory_base != IReg.RIP or
+                blob.mnemonic != Mnemonic.MOV or blob.memory_base != klass.op0_register or
+                blob.memory_displacement != KLASS_STATIC_FIELDS or read.mnemonic != Mnemonic.MOV or
+                read.memory_base != blob.op0_register or store.mnemonic != Mnemonic.MOV or
+                store.memory_base != read.memory_base or store.memory_displacement != read.memory_displacement or
+                update.mnemonic not in (Mnemonic.INC, Mnemonic.DEC) or update.op0_register != read.op0_register or
+                store.op1_register != read.op0_register or any(i.has_segment_prefix or i.memory_index for i in ops) or
+                not re.fullmatch(r'var (t\d+) = ([\w.]+) [+-] 1; \2 = \1;', ' '.join(normal.stmts))):
+            return None
+        effect, normal.stmts, action.stmts = normal.stmts, [], []
+        if init:
+            effect, init.stmts = init.stmts + effect, []
+        return dict(open=body.bid, close=join, pad=catch.bid, opened=False, closed=False,
+                    kind='catch', catch_type=caught, finally_body=effect)
+
+    def _saved_rethrow(self, blocks, pad, slot):
+        """A handler saves its exception, tests that slot and rethrows on non-null."""
+        cleanup = blocks[pad]
+        if len(cleanup.insns) < 3 or not cleanup.term or cleanup.term[0] != 'jcc':
+            return None
+        _, fail, done = cleanup.term
+        if (min(fail, done) < 0 or len({pad, fail, done}) != 3 or cleanup.preds or
+                blocks[fail].preds != [pad] or not blocks[done].insns or
+                blocks[fail].term != ('abort',) or len(blocks[fail].insns) != 2):
+            return None
+        load, test, branch = cleanup.insns[-3:]
+        call, trap = blocks[fail].insns
+        handlers = [h for h in self.eh.get('handlers', ()) if h['continuations'] == [cleanup.insns[0].ip]]
+        if (len(handlers) != 1 or load.mnemonic != Mnemonic.MOV or load.memory_base != IReg.RSP or
+                load.memory_index or load.has_segment_prefix or load.op0_register != IReg.RCX or
+                load.memory_displacement != slot or test.mnemonic != Mnemonic.TEST or
+                test.op0_register != IReg.RCX or test.op1_register != IReg.RCX or branch.mnemonic != Mnemonic.JNE or
+                not call.is_call_near or trap.mnemonic != Mnemonic.INT3 or call.next_ip != trap.ip or
+                load.next_ip != test.ip or test.next_ip != branch.ip or
+                branch.near_branch_target != call.ip or branch.next_ip != blocks[done].insns[0].ip or
+                not stored_exception(self.L, handlers[0], slot, call.near_branch_target)):
+            return None
+        return fail, done
+
+    def _inline_finally(self, blocks, reach, pad, slot, open_bid, close_bid):
+        """Prove the cleanup on both exits of a straight-line protected operation."""
+        mapped = self.eh.get('regions') or ()
+        if (self.eh.get('ntry') != 1 or len(self.eh.get('handlers', ())) != 1 or
+                len(mapped) > 1 or bool(mapped) != (open_bid is not None)):
+            return None
+        cleanup = blocks[pad]
+        if len(cleanup.stmts) != 1 or len(cleanup.insns) not in (5, 6):
+            return None
+        exits = self._saved_rethrow(blocks, pad, slot)
+        if not exits:
+            return None
+        fail, done = exits
+        start = 0 if open_bid is None else open_bid
+        if mapped and (mapped[0]['end'] != mapped[0]['end1'] or len(mapped[0].get('spans', ())) > 1):
+            return None
+        if len(cleanup.insns) == 6 and cleanup.insns[1].mnemonic == Mnemonic.LEA:
+            # The normal path may call the very same cleanup on a stack local.
+            if not mapped or close_bid not in reach or start >= close_bid:
+                return None
+            normal = blocks[close_bid]
+            clear, addr, call = cleanup.insns[:3]
+            if (normal.term[0] not in ('jmp', 'fall') or normal.stmts != cleanup.stmts or
+                    normal.insns[:3] != cleanup.insns[:3] or len(normal.insns) != 3 + (normal.term[0] == 'jmp') or
+                    clear.mnemonic != Mnemonic.XOR or clear.op0_register != IReg.EDX or clear.op1_register != IReg.EDX or
+                    addr.mnemonic != Mnemonic.LEA or addr.op0_register != IReg.RCX or addr.memory_base != IReg.RSP or
+                    addr.has_segment_prefix or addr.memory_index or addr.memory_displacement < 32 or
+                    not call.is_call_near or call.near_branch_target != normal.insns[2].near_branch_target):
+                return None
+            candidates = self.L.il.addr_candidates.get(call.near_branch_target, ())
+            if len(candidates) != 1 or candidates[0][0] != 'method':
+                return None
+            method = self.L.meta.methods[candidates[0][1]]
+            size = self.L.il.value_type_size(method.declaring)
+            if (method.is_static or method.param_count or method.generic_container != -1 or
+                    not self.L.meta.typedefs[method.declaring].is_valuetype or not size or
+                    self.L.il._closed_type_key(self.L.il.types[method.return_type]) != (1, 0) or
+                    addr.memory_displacement < slot + 8 and slot < addr.memory_displacement + size):
+                return None
+            protected = {bid for bid in reach if start <= bid < close_bid}
+            if (not normal.preds or not set(normal.preds) <= protected or
+                    any(not blocks[k].succs or any(s not in protected and s != close_bid for s in blocks[k].succs)
+                        or k != start and not set(blocks[k].preds) <= protected for k in protected)):
+                return None
+            join = normal.term[1]
+            if join not in reach or pad in reach or fail in reach:
+                return None
+            if self.L._caller_is_void():
+                if done != join:
+                    return None
+            elif len(normal.preds) != 1 or not self._cleanup_return(
+                    blocks[normal.preds[0]].insns, blocks[done], blocks[join], slot, True):
+                return None
+            return dict(kind='finally', open=start, close=close_bid, opened=False, closed=False, pad=pad,
+                        cleanup=[normal.stmts.pop()])
+
+        body, normal = blocks[start], blocks[start]
+        if body.term and body.term[0] == 'fall' and body.term[1] == close_bid:
+            normal = blocks[close_bid]
+            if normal.preds != [start] or len(normal.insns) != 2:
+                return None
+        if not normal.term or normal.term[0] != 'jmp' or normal.term[1] < 0:
+            return None
+        join = normal.term[1]
+        if (reach != {0, start, normal.bid, join} or fail in reach or pad in reach or
+                start and blocks[0].term != ('fall', start) or start == join or
+                len(normal.insns) < 2 or blocks[join].term != ('ret',) or blocks[join].stmts):
+            return None
+        if self.L._caller_is_void():
+            if done != join or blocks[join].ret:
+                return None
+        else:
+            calls = len(cleanup.insns) == 6
+            before = body.insns
+            if normal is body:
+                before = before[:-4 if calls else -2]
+                if not calls and before and before[-1].ip in self.L._this_reloads:
+                    before = before[:-1]
+            if not self._cleanup_return(before, blocks[done], blocks[join], slot, calls):
+                return None
+        if len(blocks) != len(reach | {pad, fail, done}):
+            return None
+        if len(cleanup.insns) == 6:
+            clear, home, call = cleanup.insns[:3]
+            if (normal.insns[-4:-1] != cleanup.insns[:3] or normal.stmts[-1:] != cleanup.stmts or
+                    clear.mnemonic != Mnemonic.XOR or clear.op0_register != IReg.EDX or clear.op1_register != IReg.EDX or
+                    home.ip not in self.L._this_reloads or normal.insns[-3].ip not in self.L._this_reloads or
+                    home.op0_register != IReg.RCX or not call.is_call_near or
+                    sum(i.mnemonic == Mnemonic.CALL for i in body.insns) != 2 or
+                    not re.fullmatch(r'this\.\w+\(\);', cleanup.stmts[0])):
+                return None
+            return dict(kind='finally', open=start, close=join, opened=False, closed=False,
+                        pad=pad, cleanup=[normal.stmts.pop()])
+        if sum(i.mnemonic == Mnemonic.CALL for i in body.insns) != 1:
+            return None
+        home, update = cleanup.insns[:2]
+        last = normal.insns[-2]
+        if (home.ip not in self.L._this_reloads or home.op0_register != IReg.RCX or
+                update.mnemonic not in (Mnemonic.INC, Mnemonic.DEC) or update.memory_base != IReg.RCX or
+                MemorySizeExt.size(update.memory_size) not in (4, 8) or update.memory_index or
+                update.has_lock_prefix or update.has_segment_prefix or
+                not re.fullmatch(r'this\.(\w+) = this\.\1 [+-] 1;', cleanup.stmts[0])):
+            return None
+        same = (last.mnemonic == update.mnemonic and not last.has_lock_prefix and
+                not last.has_segment_prefix and not last.memory_index and last.op0_kind == OpKind.MEMORY and
+                last.memory_displacement == update.memory_displacement and last.memory_size == update.memory_size and
+                normal.stmts[-1:] == cleanup.stmts)
+        if not same:
+            # A distinct exceptional update runs only when the protected call throws.
+            if mapped:
+                return dict(kind='catch', open=start, close=normal.bid if normal is not body else join,
+                            opened=False, closed=False, pad=pad, cleanup=[cleanup.stmts[0], 'throw;'])
+            return None
+        return dict(kind='finally', open=start, close=join, opened=False, closed=False, pad=pad,
+                    cleanup=[normal.stmts.pop()])
+
+    @staticmethod
+    def _cleanup_return(before, reload, join, slot, calls):
+        """The normal edge already carries the value saved for the pad's resume arm."""
+        if (not before or reload.term != ('fall', join.bid) or len(reload.insns) != 1 or reload.stmts or
+                join.term != ('ret',) or not join.insns or not join.ret):
+            return False
+        load, move = reload.insns[0], join.insns[0]
+        width = MemorySizeExt.size(load.memory_size)
+        pos = load.memory_displacement
+        if (load.mnemonic != Mnemonic.MOV or load.memory_base != IReg.RSP or load.memory_index or
+                load.has_segment_prefix or width not in (4, 8) or pos < 32 or pos < slot + 8 and slot < pos + width or
+                move.mnemonic != Mnemonic.MOV or move.op0_register != (IReg.EAX if width == 4 else IReg.RAX) or
+                move.op1_register != load.op0_register):
+            return False
+        # Require the final save immediately before cleanup. A store earlier
+        # in the body may have been overwritten or may hold a different value.
+        save = before[-1]
+        reg = reg_name(load.op0_register)
+        if (reg in ('RCX', 'RSP') or calls and reg in VOLATILE or
+                save.mnemonic != Mnemonic.MOV or save.op0_kind != OpKind.MEMORY or
+                save.memory_base != IReg.RSP or save.memory_index or save.has_segment_prefix or
+                save.memory_displacement != pos or MemorySizeExt.size(save.memory_size) != width or
+                save.op1_kind != OpKind.REGISTER):
+            return False
+        if save.op1_register == load.op0_register:
+            return True
+        copy = before[-2] if len(before) >= 2 else None
+        return bool(copy and copy.mnemonic == Mnemonic.MOV and copy.next_ip == save.ip and
+                    copy.op0_register == load.op0_register and copy.op1_register == save.op1_register)
+
+    def _seh_build_region(self, pads, blocks, bmap, reach, open_bid, end=None, end1=None):
+        seh = {'opened': False, 'closed': False}
+        if len(pads) != 1 or pads[0] not in bmap:
+            return None
+        pad = bmap[pads[0]]
+        if pad in reach:
             return None
         # pad component: everything reachable from this try's own pads that
         # is not reachable from the entry
         comp = set()
-        stack = list(pad_bids)
+        stack = [pad]
         while stack:
             x = stack.pop()
             if x in comp or x in reach:
@@ -156,9 +420,7 @@ class _SehMixin:
             for s in blocks[x].succs:
                 if s >= 0:
                     stack.append(s)
-        if not comp:
-            return None
-        seh['pads'] = sorted(comp)
+        seh['pad'] = pad
         # exception slot: loaded then tested inside the pad component
         ex_slot = None
         for bi in sorted(comp):
@@ -187,10 +449,27 @@ class _SehMixin:
                         break
             if ex_slot is not None:
                 break
-        seh['ex_slot'] = ex_slot
-        seh['kind'] = 'finally' if ex_slot is not None else 'catch'
-        if seh['kind'] == 'catch' and funclet_vas:
-            seh['catch_type'] = self._seh_catch_type(funclet_vas[0])
+        external = self._catch_filters.get(pads[0])
+        if ex_slot is not None and not external:
+            region = self._inline_finally(blocks, reach, pad, ex_slot, open_bid, bmap.get(end1))
+            if region:
+                return region
+        # A tested stack local alone does not prove a finally. An exceptional
+        # continuation must not also execute on every normal exit.
+        seh['kind'] = 'catch'
+        # A class test in or after the continuation may be ordinary user
+        # code. Only the handler deciding entry can prove a catch filter.
+        seh['catch_type'] = external
+        # MSVC may omit the IP map for a single straight-line protected
+        # operation. The only other reachable block must be the shared return.
+        if (external and open_bid is None and self.eh.get('states') == [] and
+                self.eh.get('ntry') == self.eh.get('nhandlers') == 1 and len(reach) == 2 and
+                len(blocks[0].succs) == 1 and blocks[0].succs == blocks[pad].succs):
+            join = blocks[0].succs[0]
+            if (blocks[join].term == ('ret',) and not blocks[join].stmts and
+                    sum(i.mnemonic in (Mnemonic.IDIV, Mnemonic.DIV, Mnemonic.CALL)
+                        for i in blocks[0].insns) == 1):
+                open_bid = 0
         # try entry: the exact ehdata-derived block, else the reachable
         # block that zeroes the exception slot
         pad_ip = min(blocks[bi].insns[0].ip for bi in comp)
@@ -224,104 +503,32 @@ class _SehMixin:
                             open_bid = b.bid
         if open_bid is None:
             return None
-        # continuation: where the pad component rejoins normal flow; the
-        # exact ehdata close (block containing the span's last protected
-        # byte) takes priority when it resolves. A finally-shaped try uses
-        # its FIRST span's end (a later span is the funclet-dedup tail,
-        # usually inside foreign code -- see Il2Cpp._eh4_regions).
-        close_bid = None
-        if end is not None and (end1 is None or seh['kind'] != 'finally'):
-            close_bid = self._block_of_va(end - 1, blocks)
-        elif end1 is not None:
-            close_bid = self._block_of_va(end1 - 1, blocks)
-        if close_bid is None:
-            for bi in sorted(comp):
-                for s in blocks[bi].succs:
-                    if s in reach:
-                        close_bid = s
-                        break
-                if close_bid is not None:
-                    break
-        seh['ret_close'] = close_bid is None or close_bid == open_bid
-        if seh['ret_close']:
-            close_bid = None
-        if close_bid is None and not seh['ret_close']:
+        # The protected interval is half open. Closing on the block that
+        # contains end-1 would put its last (possibly throwing) call outside.
+        boundary = end1 if ex_slot is not None and not external and end1 is not None else end
+        close_bid = bmap.get(boundary)
+        joins = {s for n in comp for s in blocks[n].succs if s in reach}
+        if close_bid is None or close_bid not in reach:
+            if len(joins) > 1:
+                return None
+            close_bid = next(iter(joins), None)
+        elif external and len(joins) == 1 and any(r['start'] == boundary for r in self.eh.get('regions', ())):
+            # MSVC can start the next IP state at the call. Both the
+            # preceding try and its handler execute the argument setup.
+            join = blocks[next(iter(joins))]
+            if (open_bid < join.bid < close_bid and join.term == ('fall', close_bid) and
+                    set(join.preds) == {open_bid, pad} and blocks[open_bid].succs == blocks[pad].succs == [join.bid]
+                    and join.insns[-1].next_ip == boundary and all(
+                        i.op0_kind == OpKind.REGISTER and not i.has_segment_prefix and not i.memory_index and
+                        (i.mnemonic in (Mnemonic.MOV, Mnemonic.MOVZX, Mnemonic.MOVSX, Mnemonic.MOVSXD) or
+                         i.mnemonic == Mnemonic.XOR and i.op0_register == i.op1_register)
+                        for i in join.insns)):
+                close_bid = join.bid
+        if close_bid == open_bid:
             return None
-        # finally duplicate on the normal path: a reachable block whose
-        # statements match the pad's leading statements
-        if seh['kind'] == 'finally':
-            pad_stmts = []
-            for bi in sorted(comp):
-                pad_stmts.extend(blocks[bi].stmts)
-                if blocks[bi].stmts:
-                    break
-            norm = lambda s: re.sub(r'(?<![\w.])(?:obj|v|t|num|flag|real)\d+(?![\w])', 'X', s)
-            pad_norm = [norm(s) for s in pad_stmts]
-            if pad_norm:
-                for b in blocks:
-                    if b.bid not in reach or b.bid == open_bid or b.bid in comp:
-                        continue
-                    bn = [norm(s) for s in b.stmts]
-                    if not bn or bn != pad_norm[:len(bn)]:
-                        continue
-                    nxt = b.succs[0] if b.succs else -1
-                    b.stmts = []
-                    b.cond = None
-                    b.ret = None
-                    b.term = ('jmp', nxt) if nxt >= 0 else ('stop',)
-                    seh['dup'] = seh.get('dup', 0) + 1
-                    break
         seh['open'] = open_bid
         seh['close'] = close_bid
         return seh
-
-    _NORM_RX = re.compile(r'(?<![\w.])(?:obj|v|t|num|flag|real)\d+(?![\w])')
-
-    def _seh_dedupe_kill(self, raw, seh):
-        """The compiled finally/catch duplicates its body on the normal
-        path inside the try; the kill-index set for one region's clause,
-        against the given `raw` (all regions are measured against the SAME
-        pre-removal `raw` by the caller, so one region's kill set can't be
-        invalidated by another's). Statements are compared with temp names
-        normalised away (the pad lifts with fresh unknowns, so its argument
-        spellings differ)."""
-        body_i = seh.get('body_idx')
-        end_i = seh.get('clause_end')
-        try_i = seh.get('try_idx')
-        if body_i is None or end_i is None or try_i is None:
-            return set()
-        body = raw[body_i:end_i - 1]
-        def norm(s):
-            t = self._NORM_RX.sub('X', s.strip())
-            # the pad lifts with fresh unknown registers, so calls there
-            # carry extra untracked args the normal path trimmed
-            return re.sub(r'X(?:,\s*X)+', 'X', t)
-        wanted = [norm(s) for s in body
-                  if s.strip() and not s.startswith(LBL) and len(s.strip()) > 3]
-        kill = set()
-        for w in wanted:
-            if w in ('{', '}', 'else', 'try'):
-                continue
-            for k in range(try_i + 1, body_i - 3):
-                if k in kill:
-                    continue
-                if norm(raw[k]) == w and raw[k].strip().endswith(';'):
-                    kill.add(k)
-                    break
-        return kill
-
-    def _seh_dedupe(self, raw):
-        """Run the duplicate-normal-path detection for every region that
-        emitted a clause -- against the original `raw`, since removal
-        indices from different regions would otherwise invalidate each
-        other -- then remove the union in one pass."""
-        kill = set()
-        for seh in self._seh_regions:
-            if seh.get('clause_end'):
-                kill |= self._seh_dedupe_kill(raw, seh)
-        if not kill:
-            return raw
-        return [s for k, s in enumerate(raw) if k not in kill]
 
     def _seh_emit_clause(self, blocks, out, depth, seh):
         sub: List[str] = []
@@ -331,20 +538,26 @@ class _SehMixin:
         # of the method into the clause (ScriptableRenderer.Execute: the
         # ret-close finally's body was the entire remaining ~300 lines).
         stop = {seh['close']} | set(self.reach)
+        previous = getattr(self, '_seh_in_clause', False)
         self._seh_in_clause = True
         try:
-            self._seq(blocks, seh['pads'][0], stop, set(), sub, depth + 1)
+            if 'cleanup' in seh:
+                sub.extend(seh['cleanup'])
+            else:
+                # Two protected ranges can share a native handler. Its
+                # return belongs to both, even if their normal joins differ.
+                shared = seh['kind'] == 'catch' and any(
+                    r is not seh and r['pad'] == seh['pad'] for r in self._seh_regions)
+                if not shared or not self._return_path(blocks, seh['pad'], sub, shared_catch=True):
+                    self._seq(blocks, seh['pad'], stop, set(), sub, depth + 1)
+                if 'next_catch' in seh:
+                    pad, name = seh['next_catch']
+                    sub.extend(['}', 'catch (%s)' % name, '{'])
+                    self._seq(blocks, pad, stop, set(), sub, depth + 1)
         finally:
-            self._seh_in_clause = False
-        cleaned = []
-        for s in sub:
-            # labels stay: a goto *inside* the clause to a block the clause
-            # walk consumed is legal C#, and stripping the marker here left
-            # that goto dangling with no label anywhere in the method (1,981
-            # sites tree-wide). `_resolve_labels` drops the unused ones.
-            cleaned.append(s)
-        while cleaned and cleaned[-1].startswith('return'):
-            cleaned.pop()
+            self._seh_in_clause = previous
+        if seh['kind'] == 'finally' and sub and sub[-1] == 'return;':
+            sub.pop()
         if self._bstack:
             self._bstack.pop()
         out.append('}')
@@ -357,9 +570,10 @@ class _SehMixin:
             out.append('catch')
         out.append('{')
         self._brace_push('catch')
-        seh['body_idx'] = len(out)
-        out.extend(cleaned)
+        out.extend(sub)
         out.append('}')
+        if 'finally_body' in seh:
+            out.extend(['finally', '{', *seh['finally_body'], '}'])
         self._brace_pop(blocks, out, depth)
         seh['clause_end'] = len(out)
 
@@ -374,6 +588,7 @@ class _SehMixin:
         for seh in self._seh_regions:
             if cur == seh['open'] and not seh['opened']:
                 seh['opened'] = True
+                out.extend(seh.get('prefix', ()))
                 seh['try_idx'] = len(out)
                 seh['try_out'] = out
                 out.append('try')
@@ -495,8 +710,7 @@ class _SehMixin:
             for s in blocks[x].succs:
                 if s >= 0 and s not in seen:
                     seen.add(s)
-                    if len(seen) <= 800:
-                        stack.append(s)
+                    stack.append(s)
         return seen
 
     def _seh_close_overdue(self, blocks, out, depth, from_bid, stop=None):
@@ -518,18 +732,7 @@ class _SehMixin:
         only reachable via the header it abandoned)."""
         if not self._seh_regions:
             return
-        seen = {from_bid} if from_bid >= 0 else set()
-        if from_bid >= 0:
-            stack = [from_bid]
-            while stack:
-                x = stack.pop()
-                if stop is not None and x in stop:
-                    continue
-                for s in blocks[x].succs:
-                    if s >= 0 and s not in seen:
-                        seen.add(s)
-                        if len(seen) <= 800:
-                            stack.append(s)
+        seen = self._arm_reach(blocks, from_bid, stop or ())
         for seh in reversed(self._seh_regions):
             if seh.get('opened') and not seh.get('closed') \
                     and seh.get('try_out') is out:
@@ -589,10 +792,15 @@ class _SehMixin:
     def _forward_empty(self, blocks):
         """Route edges around blocks that carry nothing but an unconditional
         jump; they only exist to host a label nobody needs to see."""
+        boundaries = set(getattr(self, '_pad_bids', ()))
+        for region in (getattr(self, 'eh', None) or {}).get('regions') or ():
+            for edge in ('start', 'end', 'end1'):
+                boundaries.add(self.ip2bid.get(region[edge]))
+
         def skip_to(bid, seen):
             while True:
                 b = blocks[bid]
-                if b.bid in seen or b.is_entry or b.stmts or b.cond is not None \
+                if b.bid in seen or bid in boundaries or b.is_entry or b.stmts or b.cond is not None \
                         or b.ret is not None or not b.term or b.term[0] not in ('jmp', 'fall'):
                     return bid
                 nxt = b.term[1]
@@ -605,7 +813,8 @@ class _SehMixin:
 
         changed = False
         for b in blocks:
-            if not b.succs:
+            # Switch slots point at original IPs and must agree with the CFG.
+            if not b.succs or b.switch_targets:
                 continue
             new = []
             for s in b.succs:
@@ -632,6 +841,9 @@ class _SehMixin:
         # jcc with both edges collapsed to the same block is not a branch anymore
         for b in blocks:
             if b.term and b.term[0] == 'jcc' and b.term[1] == b.term[2] >= 0:
+                # Both successors coincide, but the predicate may still throw.
+                if b.cond and not self._discardable(mask_literals(b.cond, False)[0]):
+                    b.stmts.extend(['if (%s)' % b.cond, '{', '}'])
                 b.term = ('jmp', b.term[1])
                 b.cond = None
         for b in blocks:
@@ -640,5 +852,3 @@ class _SehMixin:
             for s in b.succs:
                 if 0 <= s < len(blocks):
                     blocks[s].preds.append(b.bid)
-
-    _GOTO_RX = re.compile(r'^goto (L_[0-9a-f]+);$')

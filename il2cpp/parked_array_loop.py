@@ -1,7 +1,7 @@
 """A counted array traversal keeps its pre-flag array but reads live slots.
 Capture only that reference, never a copy of the elements.
 """
-from il2cpp.array_origin import _graph,_definitions,_reachable,_SAVED
+from il2cpp.array_origin import _graph, _reachable, _SAVED
 from il2cpp.closed_lookup import _receiver
 from il2cpp.equivalent_binary import _amd64
 from il2cpp.metadata import source_params

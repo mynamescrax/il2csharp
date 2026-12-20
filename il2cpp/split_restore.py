@@ -6,7 +6,7 @@ child interval using the chained unwind record, not the register spelling.
 """
 from bisect import bisect_left
 from struct import pack
-from il2cpp.array_origin import _INFO,_WRITES,_reachable
+from il2cpp.array_origin import _INFO, _WRITES
 from il2cpp.prelude import HAVE_ICED
 from il2cpp.stack_local_frame import _epilogue,_saves,_slot_move
 from il2cpp.text import sdisp

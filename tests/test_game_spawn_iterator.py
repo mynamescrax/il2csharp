@@ -61,10 +61,10 @@ def test_iterator_constructor_requires_matching_effects(shift_runtime,monkeypatc
     from iced_x86 import Decoder
     from il2cpp import Decompiler,Lifter
     from il2cpp.dec import build
-    from il2cpp.iterator_ctor import fold_iterator_creation
+    from il2cpp.iterator_ctor import fold_inlined_constructors
 
     meta,il=shift_runtime;d=Decompiler(Lifter(il));m=meta.methods[27944];td=meta.typedefs[m.declaring]
-    monkeypatch.setattr(build,'fold_iterator_creation',lambda *args:None)
+    monkeypatch.setattr(build,'fold_inlined_constructors',lambda *args:None)
     d.lift_method(m,td);blocks=d.L._blocks
     if defect in ('different constructor field','different base target'):
         ctor=meta.methods[27967]; read=il.bin.read
@@ -81,5 +81,5 @@ def test_iterator_constructor_requires_matching_effects(shift_runtime,monkeypatc
         code=bytearray(il.bin.read(ip,b.insns[j].len));code[2 if defect=='different captured owner' else 1]^=8
         monkeypatch.setattr(b,'insns',b.insns[:j]+list(Decoder(64,bytes(code),ip=ip))+b.insns[j+1:])
     before=[(list(b.stmts),b.ret) for b in blocks]
-    fold_iterator_creation(d.L,td,blocks,d._pad_bids)
+    fold_inlined_constructors(d.L,td,blocks,d._pad_bids)
     assert before==[(b.stmts,b.ret) for b in blocks]

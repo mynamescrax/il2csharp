@@ -1,6 +1,5 @@
 """Deduplicate a terminal GC mark only when every incoming arm already
 performed the matching pointer-sized assignment to the same object field."""
-import re
 from il2cpp.array_origin import _graph
 from il2cpp.closed_lookup import _receiver
 from il2cpp.csharp import source_field_name
@@ -13,7 +12,7 @@ from il2cpp.terminal_effect import _terminal_frame
 from il2cpp.text import reg_name,sdisp
 
 if HAVE_ICED:
-    from iced_x86 import Decoder, Mnemonic as M, OpKind as K, Register as R,RegisterExt as RX,MemorySizeExt as MS
+    from iced_x86 import Mnemonic as M, OpKind as K, Register as R, MemorySizeExt as MS
 
 
 from il2cpp.gc_mark import mark_only

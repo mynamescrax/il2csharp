@@ -15,10 +15,7 @@ brake, and a per-worker cap would lift up to N times the bodies asked for.
 """
 from types import SimpleNamespace as NS
 
-import pytest
-
-from il2cpp.cli import (_auto_workers, _emit_assemblies, _weighted_order,
-                        _worker_count, _worker_emit)
+from il2cpp.cli import _auto_workers, _emit_assemblies, _worker_count
 
 
 def _args(**kw):
@@ -45,36 +42,27 @@ def test_auto_workers_is_half_the_cores_capped_at_eight(monkeypatch):
 
 
 def test_default_is_serial():
-    assert _worker_count(_args(), _images(88)) == (1, None)
+    assert _worker_count(_args()) == (1, None)
 
 
-def test_auto_workers_caps_at_twelve():
-    workers, note = _worker_count(_args(workers=0), _images(88))
+def test_zero_workers_uses_auto_size():
+    workers, note = _worker_count(_args(workers=0))
     assert note is None
     assert workers == _auto_workers()
 
 
 def test_explicit_worker_count_is_kept():
-    assert _worker_count(_args(workers=8), _images(88)) == (8, None)
-
-
-def test_a_single_image_uses_the_chunked_pool():
-    # The chunked pool slices ONE image's file plan, so a single-image
-    # filter (the 100k-body `--only Assembly-CSharp.dll` case) is
-    # parallel now; a pool is still declined when it cannot help.
-    assert _worker_count(_args(workers=8), _images(1)) == (8, None)
-    assert _worker_count(_args(workers=8), _images(2)) == (8, None)
-    assert _worker_count(_args(workers=1), _images(1)) == (1, None)
+    assert _worker_count(_args(workers=8)) == (8, None)
 
 
 def test_max_methods_forces_serial_and_says_why():
-    workers, note = _worker_count(_args(workers=8, max_methods=10), _images(88))
+    workers, note = _worker_count(_args(workers=8, max_methods=10))
     assert workers == 1
     assert '--max-methods' in note
 
 
 def test_negative_worker_count_is_reported_not_silently_clamped():
-    workers, note = _worker_count(_args(workers=-1), _images(88))
+    workers, note = _worker_count(_args(workers=-1))
     assert workers == 0
     assert '--workers' in note
 
@@ -82,102 +70,23 @@ def test_negative_worker_count_is_reported_not_silently_clamped():
 def test_bodies_forces_serial_and_says_why():
     # --bodies is written by the parent's own Emitter; a worker's bodies
     # live in another process, so a pool would write the empty dict
-    workers, note = _worker_count(_args(workers=8, bodies='bodies.json'),
-                                  _images(88))
+    workers, note = _worker_count(_args(workers=8, bodies='bodies.json'))
     assert workers == 1
     assert '--bodies' in note
 
 
-# --------------------------------------------------------- schedule order
-
-def _meta(names, weights):
-    methods = []
-    for i, w in enumerate(weights):
-        methods.extend(NS(addr=0x1000, image=i) for _ in range(w))
-    return NS(images=[NS(name=n) for n in names], methods=methods)
-
-
-def test_weighted_order_is_heaviest_first_and_stable():
-    meta = _meta(['a.dll', 'b.dll', 'c.dll'], [3, 9, 3])
-    imgs = [NS(name=n) for n in ['a.dll', 'b.dll', 'c.dll']]
-    assert [i.name for i in _weighted_order(imgs, meta)] == \
-        ['b.dll', 'a.dll', 'c.dll']
-
-
-def test_weighted_order_counts_only_native_methods():
-    meta = NS(images=[NS(name='a.dll'), NS(name='b.dll')],
-              methods=[NS(addr=0, image=0), NS(addr=0x1000, image=1)])
-    imgs = [NS(name=n) for n in ['a.dll', 'b.dll']]
-    assert [i.name for i in _weighted_order(imgs, meta)] == ['b.dll', 'a.dll']
-
-
-def test_weighted_order_handles_an_only_filtered_subset():
-    # --only filters the list; weights still key by image NAME, never by
-    # the filtered position
-    meta = _meta(['a.dll', 'b.dll', 'c.dll'], [1, 5, 3])
-    imgs = [NS(name='c.dll'), NS(name='a.dll')]
-    assert [i.name for i in _weighted_order(imgs, meta)] == ['c.dll', 'a.dll']
-
-
-def test_weighted_order_without_metadata_keeps_the_order():
-    imgs = [NS(name=n) for n in ['a.dll', 'b.dll']]
-    assert [i.name for i in _weighted_order(imgs, None)] == ['a.dll', 'b.dll']
-    assert [i.name for i in _weighted_order(imgs, NS())] == ['a.dll', 'b.dll']
-
-
-# ------------------------------------------------------------ worker deltas
-
 class _StubEmitter:
     """Stands in for the per-process Emitter: counts like the real one."""
 
-    def __init__(self, files=3, lift=10, fail=0, boom=None):
+    def __init__(self, files=3, lift=10, fail=0):
         self.files, self.lift, self.fail = files, lift, fail
-        self.boom = boom
         self.lifted = self.failed = self.fallbacks = self.emit_failed = 0
         self.lifter = object()
-        self.seen = []
 
     def write_assembly_split(self, img):
-        if self.boom is not None:
-            raise self.boom
-        self.seen.append(img.name)
         self.lifted += self.lift
         self.failed += self.fail
         return self.files
-
-
-def _worker(em, images, monkeypatch):
-    import il2cpp.cli as cli
-    monkeypatch.setattr(cli, '_W', {'em': em, 'meta': NS(images=images)},
-                        raising=False)
-    return cli
-
-
-def test_worker_reports_deltas_not_cumulative_totals(monkeypatch):
-    em = _StubEmitter(lift=7)
-    cli = _worker(em, [NS(name='a.dll')], monkeypatch)
-    first = cli._worker_emit('a.dll')
-    assert (first['files'], first['lifted']) == (3, 7)
-    assert first['error'] is None and first['lifter'] is True
-    second = cli._worker_emit('a.dll')
-    # the same Emitter now holds a total; the delta is this image only
-    assert second['lifted'] == 7
-
-
-def test_worker_reports_an_image_it_cannot_find(monkeypatch):
-    em = _StubEmitter()
-    cli = _worker(em, [NS(name='a.dll')], monkeypatch)
-    r = cli._worker_emit('missing.dll')
-    assert r['files'] == 0 and r['error']
-    assert em.seen == []
-
-
-def test_worker_captures_an_emission_failure(monkeypatch):
-    em = _StubEmitter(boom=ValueError('boom'))
-    cli = _worker(em, [NS(name='a.dll')], monkeypatch)
-    r = cli._worker_emit('a.dll')
-    assert r['files'] == 0
-    assert 'ValueError' in r['error'] and 'boom' in r['error']
 
 
 # ------------------------------------------------------------ serial totals

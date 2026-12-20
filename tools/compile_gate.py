@@ -11,128 +11,80 @@ Usage: python compile_gate.py --tree <imgdir> [--assembly NAME]
 Exit: 0 iff zero syntax errors, 1 on syntax errors, 2 on usage errors.
 """
 import argparse
-import glob
+import json
 import os
-import re
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 
-ERR_RX = re.compile(
-    r"^(.*)\((\d+)(?:,(\d+))?\):\s+(error|warning)\s+(CS\d+)\s*:\s*(.*)$")
+if __package__:
+    from .compile_corpus import dotnet_env, roslyn_toolchain
+else:
+    from compile_corpus import dotnet_env, roslyn_toolchain
 
 
 def find_csc(explicit=None):
-    """Locate csc.dll (SDK Roslyn) or a csc executable, else None."""
-    if explicit:
-        return explicit if os.path.isfile(explicit) else None
-    roots = []
     try:
-        dr = os.environ.get("DOTNET_ROOT", r"C:\Program Files\dotnet")
-        sdk = os.path.join(dr, "sdk")
-        if os.path.isdir(sdk):
-            for v in sorted(os.listdir(sdk), reverse=True):
-                cand = os.path.join(sdk, v, "Roslyn", "bincore", "csc.dll")
-                if os.path.isfile(cand):
-                    return cand
-    except Exception:
-        pass
-    try:
-        import shutil
-        for name in ("csc", "csc.exe", "dotnet"):
-            hit = shutil.which(name)
-            if hit:
-                return hit
-    except Exception:
-        pass
+        compiler = Path(explicit).resolve() if explicit else roslyn_toolchain()[1]
+    except RuntimeError:
+        return None
+    if compiler.name.casefold() == "csc.dll" and compiler.is_file():
+        return compiler
     return None
 
 
 def iter_sources(root):
-    out = []
-    for dp, _, fns in os.walk(root):
-        for fn in fns:
-            if fn.endswith(".cs"):
-                out.append(os.path.join(dp, fn))
-    return sorted(out)
+    return sorted(str(p) for p in Path(root).resolve().rglob('*.cs') if p.is_file())
 
 
-def classify(output):
-    """(syntax, binding, top) from csc output text.
-
-    Syntax = CS1xxx (parse/declaration level); everything else with
-    a CS code counts as binding. Lines that do not parse as csc
-    diagnostics are ignored. top lists (code, count) most common.
-    """
-    syntax = 0
-    binding = 0
-    counts = {}
-    for ln in (output or "").splitlines():
-        m = ERR_RX.match(ln.strip())
-        if not m or m.group(4) != "error":
-            continue
-        try:
-            num = int(m.group(5)[2:])
-        except Exception:
-            continue
-        counts[m.group(5)] = counts.get(m.group(5), 0) + 1
-        if 1000 <= num < 2000:
-            syntax += 1
-        else:
-            binding += 1
-    top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
-    return syntax, binding, top
+def _diagnostics(compiler, sources, timeout):
+    dotnet, _, refs = roslyn_toolchain()
+    env = dotnet_env()
+    roslyn = compiler.parent
+    with tempfile.TemporaryDirectory(prefix='il2csharp_gate_') as directory:
+        tmp = Path(directory)
+        files, gate = tmp / 'files.txt', tmp / 'gate.dll'
+        files.write_text(''.join(p + '\n' for p in sources), encoding='utf-8')
+        libraries = sorted(refs.glob('*.dll'))
+        for name in ('Microsoft.CodeAnalysis.dll', 'Microsoft.CodeAnalysis.CSharp.dll'):
+            shutil.copyfile(roslyn / name, tmp / name)
+            libraries.append(tmp / name)
+        rsp = tmp / 'gate.rsp'
+        rsp.write_text(''.join(f'/reference:"{p}"\n' for p in libraries), encoding='utf-8')
+        commands = ([dotnet, compiler, '/nologo', '/target:exe', '/out:' + str(gate),
+                     '@' + str(rsp), Path(__file__).with_name('roslyn_gate.cs')],
+                    [dotnet, 'exec', '--runtimeconfig', compiler.with_suffix('.runtimeconfig.json'),
+                     gate, files])
+        for command in commands:
+            result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=timeout)
+            if result.returncode:
+                raise RuntimeError(f'Roslyn exited {result.returncode}: '
+                                   + (result.stderr or result.stdout).strip()[:500])
+        return json.loads(result.stdout)
 
 
 def run_gate(tree, csc_dll=None, timeout=600):
-    """Compile every .cs under tree; return dict report. Never raises."""
-    rep = {"files": 0, "syntax": 0, "binding": 0, "top": [],
-           "tool_error": None}
+    """Gate on parser errors, reporting binding errors separately."""
+    rep = {"files": 0, "syntax": 0, "binding": 0, "top": [], "tool_error": None}
     try:
         sources = iter_sources(tree)
-    except Exception as e:
-        rep["tool_error"] = "walk: %r" % (e,)
-        return rep
-    rep["files"] = len(sources)
-    if not sources:
-        rep["tool_error"] = "no .cs files"
-        return rep
-    csc = find_csc(csc_dll)
-    if csc is None:
-        rep["tool_error"] = "no compiler found"
-        return rep
-    rsp = None
-    out_dll = None
-    try:
-        fd, rsp = tempfile.mkstemp(prefix="gateresp_", suffix=".rsp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            for s in sources:
-                f.write('"%s"\n' % s)
-        fd2, out_dll = tempfile.mkstemp(prefix="gateout_", suffix=".dll")
-        os.close(fd2)
-        if csc.lower().endswith("csc.dll"):
-            cmd = ["dotnet", csc, "/t:library", "/nologo", "/unsafe",
-                   "/langversion:latest", "/out:" + out_dll, "@" + rsp]
-        else:
-            cmd = [csc, "/t:library", "/nologo", "/unsafe",
-                   "/langversion:latest", "/out:" + out_dll, "@" + rsp]
-        pr = subprocess.run(cmd, capture_output=True, text=True,
-                            timeout=timeout)
-        text = (pr.stdout or "") + "\n" + (pr.stderr or "")
-        s, b, top = classify(text)
-        rep["syntax"], rep["binding"], rep["top"] = s, b, top
-        rep["returncode"] = pr.returncode
+        rep["files"] = len(sources)
+        if not sources:
+            raise ValueError("no .cs files")
+        compiler = find_csc(csc_dll)
+        if compiler is None:
+            raise ValueError("no compiler found")
+        data = _diagnostics(compiler, sources, timeout)
+        if data["files"] != len(sources) or sum(data["counts"].values()) != data["syntax"] + data["binding"]:
+            raise ValueError('incomplete Roslyn diagnostics')
+        rep.update(syntax=data["syntax"], binding=data["binding"], returncode=0,
+                   top=sorted(data["counts"].items(), key=lambda kv: (-kv[1], kv[0]))[:10])
     except subprocess.TimeoutExpired:
         rep["tool_error"] = "compiler timeout"
-    except Exception as e:
-        rep["tool_error"] = "run: %r" % (e,)
-    finally:
-        for p in (rsp, out_dll):
-            try:
-                if p and os.path.isfile(p):
-                    os.remove(p)
-            except Exception:
-                pass
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as ex:
+        rep["tool_error"] = str(ex)
     return rep
 
 

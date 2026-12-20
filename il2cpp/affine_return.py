@@ -1,5 +1,6 @@
 """An integral affine return driven by one virtual double sample. Preserve
 the pre-call integer snapshot, post-call reads and the scalar SSE rounding."""
+from il2cpp.initguard import class_flag
 from il2cpp.async_start import _frame,_rr
 from il2cpp.equivalent_binary import _amd64,_extent,_writable
 from il2cpp.inline_task import _kickoff_frame
@@ -10,16 +11,16 @@ from il2cpp.shared_action import _init_arm
 from il2cpp.sret_copy import _own_field
 from il2cpp.static_getter import guarded_reference_property
 from il2cpp.text import sdisp
-from il2cpp.x64 import KLASS_INITIALIZED,KLASS_STATIC_FIELDS,KLASS_VTABLE
+from il2cpp.x64 import KLASS_STATIC_FIELDS,KLASS_VTABLE
 
 if HAVE_ICED:
     from iced_x86 import Mnemonic as M, OpKind as K, Register as R, RegisterExt
 
 
-def _init(seq,slot):
+def _init(il,seq,slot):
     k,cmp,jump,call=seq
     return (k.mnemonic==M.MOV and k.op0_register==R.RCX and k.memory_base==R.RIP and k.ip_rel_memory_address==slot and
-            cmp.mnemonic==M.CMP and cmp.memory_base==R.RCX and cmp.memory_displacement==KLASS_INITIALIZED and cmp.op1_kind==K.IMMEDIATE8TO32 and not cmp.immediate8to32 and
+            class_flag(il, cmp) and cmp.op1_kind==K.IMMEDIATE8TO32 and not cmp.immediate8to32 and
             jump.mnemonic==M.JNE and jump.op0_kind==K.NEAR_BRANCH64 and jump.near_branch_target==call.next_ip and call.mnemonic==M.CALL and call.op0_kind==K.NEAR_BRANCH64)
 
 
@@ -43,7 +44,7 @@ def affine_return(lift,m,td,seq,eh):
     j,park,slots=g;slot=next(iter(slots));pre=seq[j:-21]
     if len(pre)!=19:return None
     k,base,cmp,branch,ci,flag,hot,lea,init,ready,k2,cmp2,br2,ci2,t,b,ref,test,null=pre
-    if (not _init((k,cmp,branch,ci),slot) or not _init((k2,cmp2,br2,ci2),slot) or
+    if (not _init(il,(k,cmp,branch,ci),slot) or not _init(il,(k2,cmp2,br2,ci2),slot) or
             il.bin.exports.get(ci.near_branch_target)!='il2cpp_runtime_class_init' or ci2.near_branch_target!=ci.near_branch_target or
             flag.mnemonic!=M.CMP or flag.memory_base!=R.RIP or flag.op1_kind!=K.IMMEDIATE8 or flag.immediate8 or hot.mnemonic!=M.JNE or
             hot.near_branch_target!=k2.ip or not _init_arm([lea,init,ready],lift.rt_init_meta,flag.ip_rel_memory_address) or lea.ip_rel_memory_address!=slot):return None

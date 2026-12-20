@@ -91,19 +91,18 @@ def test_render_question_addr_code_still_elides():
 
 
 def test_concat_name_in_string_untouched():
-    assert (Decompiler._fold_concat('s = "use System.String.Concat(a, b) ok";')
+    assert (render1('s = "use System.String.Concat(a, b) ok";')
             == 's = "use System.String.Concat(a, b) ok";')
 
 
-def test_concat_code_still_fires():
-    assert (Decompiler._fold_concat('x = System.String.Concat(a, b);')
-            == 'x = (a + b);')
+def test_concat_preserves_unknown_argument_types():
+    line = 'x = System.String.Concat(a, b);'
+    assert render1(line) == line
 
 
 def test_format_name_in_string_untouched():
-    d = Decompiler.__new__(Decompiler)
-    assert (d._format_interp('s = "use System.String.Format("{0}", x) ok";')
-            == 's = "use System.String.Format("{0}", x) ok";')
+    line = r's = "use System.String.Format(\"{0}\", x) ok";'
+    assert render1(line) == line
 
 
 def test_foreach_string_counter_declines():

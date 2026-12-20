@@ -1,6 +1,7 @@
 """Recover the boxed logging argument and public singleton reads on a proved cleanup tail."""
 import re
 
+from il2cpp.initguard import class_flag
 from il2cpp.expr import acc_get
 from il2cpp.metadata import source_params
 from il2cpp.names import safe_ident
@@ -57,7 +58,7 @@ def _public_snapshots(lift,blocks):
         else:
             k,cmp,skip=b.insns[3:]
             if (dest!=R.RBX or k.mnemonic!=M.MOV or k.op0_register!=R.RCX or k.memory_base!=R.RIP or
-                    cmp.mnemonic!=M.CMP or cmp.memory_base!=R.RCX or cmp.memory_displacement!=0xe4 or skip.mnemonic!=M.JNE): continue
+                    not class_flag(lift.il, cmp) or cmp.op1_kind!=K.IMMEDIATE8TO32 or cmp.immediate8to32 or skip.mnemonic!=M.JNE): continue
         prop=alias_for_slot(lift.il,klass.ip_rel_memory_address,lift.rt_init_meta); obj=(b.end_state or {}).get(reg_name(dest))
         if (not prop or not obj or obj._unk or lift.il._closed_type_key(obj.ty)!=lift.il._closed_type_key(prop[1]) or
                 not re.fullmatch(r't\d+',obj.text) or not re.fullmatch(r'var '+obj.text+r' = [\w.<>]+;',b.stmts[0])): continue

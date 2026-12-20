@@ -63,4 +63,5 @@ def test_unproved_packed_conversion_is_not_generalized():
                    "XMM1": Expr("stale", DOUBLE, "float")})
     lift._sqrt_low_sites = {"convert": set(), "root": set(), "narrow": set()}
     execute(lift, "0f5ac8")
-    assert lift.regs["XMM1"].text == "stale"
+    assert lift.regs["XMM1"]._unk
+    assert lift.regs["XMM0"].text == "value"

@@ -30,6 +30,8 @@ The result is a tuple of four entries, each '' (dead), 'g' or 'x'
 (read), or 'gx' (both read: not a plain Win64 signature; callers
 decline). None = no proof; the caller keeps today's spelling.
 """
+from bisect import bisect_left
+from functools import lru_cache
 from il2cpp.prelude import *  # noqa: F401,F403
 
 try:
@@ -60,6 +62,7 @@ class _Decline(Exception):
     pass
 
 
+@lru_cache(maxsize=256)
 def _norm(reg):
     """Full arg-tracking register for `reg`, or None."""
     if RegisterExt.is_xmm(reg) or RegisterExt.is_ymm(reg) or RegisterExt.is_zmm(reg):
@@ -210,7 +213,10 @@ def _walk(il, target, depth):
             if fc == FlowControl.RETURN:
                 break
             if fc == FlowControl.CALL:
-                live.update(callee(ins.near_branch_target, u, False))
+                # A prior call already killed every incoming volatile slot.
+                # Tail transfers still need the callee's stack-argument proof.
+                if u:
+                    live.update(callee(ins.near_branch_target, u, False))
                 u -= _VOL
                 ip, undef = nxt, frozenset(u)
                 continue
@@ -265,9 +271,11 @@ def _track_sp(ins, used, delta, rbp):
             raise _Decline()
         return rbp - 8, None
     if mn == Mnemonic.PUSH:
-        delta += 8
+        delta -= ins.stack_pointer_increment
     elif mn == Mnemonic.POP:
-        delta -= 8
+        if reg0 in (IReg.RSP, IReg.SP):
+            raise _Decline()
+        delta -= ins.stack_pointer_increment
         if reg0 == IReg.RBP:
             rbp = None
         return delta, rbp
@@ -305,6 +313,27 @@ def _track_sp(ins, used, delta, rbp):
     elif writes_rbp:
         rbp = None
     return delta, rbp
+
+
+def native_tail_entry(il, target):
+    """A separate leaf wrapper must start at its own .pdata entry and agree
+    with the unwind record, including its 40-byte shadow space and alignment."""
+    begins = getattr(il, '_eh4_begins', ())
+    if not begins:
+        return False
+    b = il.bin
+    rva = target - b.image_base
+    idx = bisect_left(begins, rva)
+    if idx == len(begins) or begins[idx] != rva:
+        return False
+    _, end, unwind = il._eh4_entries[idx]
+    if (idx and il._eh4_entries[idx - 1][1] > rva or idx + 1 < len(begins) and begins[idx + 1] < end or
+            not 8 <= end - rva <= MAX_EXTENT or b.va2off(target, end - rva) is None or
+            b.read(b.image_base + unwind, 6) != bytes.fromhex('01040100 0442') or
+            b.read(target, 4) != bytes.fromhex('4883ec28')):
+        return False
+    sig = entry_live_args(il, target)
+    return sig is not None and 'gx' not in sig
 
 
 def entry_live_args(il, target):
@@ -363,10 +392,6 @@ def _width_tables():
     return _WIDTH
 
 
-def _is_x0(r):
-    return (RegisterExt.is_xmm(r) or RegisterExt.is_ymm(r) or RegisterExt.is_zmm(r))         and RegisterExt.number(r) == 0
-
-
 # whole-register copies carry the result without typing it
 _COPY_NAMES = ('MOVAPS', 'MOVUPS', 'MOVAPD', 'MOVUPD', 'MOVDQA', 'MOVDQU')
 # packed ops type their XMM source lanes
@@ -397,8 +422,8 @@ def _xnum(r):
 
 def xmm0_result_width(binary, ip, window=24):
     """Fix 132b: 4 (float) / 8 (double) when the code right after a call
-    at `ip` reads the call's XMM0 result as a typed value before touching
-    RAX; None otherwise. XMM0 is volatile, so a read of it right after a
+    at `ip` reads the call's XMM0 result without reading the call's
+    RAX value; None otherwise. XMM0 is volatile, so a read of it right after a
     call only means the call's result.
 
     The result set starts as {XMM0}. A whole-register copy (`movaps
@@ -406,7 +431,7 @@ def xmm0_result_width(binary, ip, window=24):
     it; a later direct call drops the volatile members (XMM0-5) and makes
     RAX that call's own result. The first typed read of a member decides
     the width: a scalar SS/SD source, or a packed PS/PD source. A RAX
-    touch before any later call, a type-agnostic read (xorps/andps, a
+    read before a full overwrite, a type-agnostic read (xorps/andps, a
     copy to memory), an implicit XMM use, a branch, an indirect call or a
     return declines. Never raises.
     """
@@ -427,10 +452,14 @@ def xmm0_result_width(binary, ip, window=24):
                 return None
             info = _FAC.info(ins)
             used = info.used_registers()
-            if rax_live and any(RegisterExt.is_gpr(ur.register)
-                                and RegisterExt.full_register(ur.register) == IReg.RAX
-                                for ur in used):
-                return None
+            if rax_live:
+                # Writing EAX/RAX kills the integer result. Check *all* the
+                # operands: mov rax,[rax] also reads the incoming value.
+                for ur in used:
+                    if RegisterExt.is_gpr(ur.register) and RegisterExt.full_register(ur.register) == IReg.RAX:
+                        if ur.access != OpAccess.WRITE or not _defines(ur.register):
+                            return None
+                        rax_live = False
             ops = [(j, _xnum(ins.op_register(j))) for j in range(ins.op_count)
                    if ins.op_kind(j) == OpKind.REGISTER
                    and _xnum(ins.op_register(j)) is not None]

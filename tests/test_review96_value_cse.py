@@ -1,4 +1,4 @@
-"""Fix 96: `_value_cse` must never fold `new` allocations.
+r"""Fix 96: `_value_cse` must never fold `new` allocations.
 
 A `new` mints a fresh object identity on every execution -- it is not a
 pure load. But parameterless `new T()` slipped past `_IMPURE`

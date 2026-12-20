@@ -16,7 +16,7 @@ from il2cpp.text import reg_name
 
 if HAVE_ICED:
     from iced_x86 import Mnemonic as M,Register as R,RegisterExt as RX,OpKind as K,MemorySizeExt as MS,OpAccess as A
-    from il2cpp.array_origin import _INFO,_WRITES
+    from il2cpp.array_origin import _INFO
     _ARG=(R.RCX,R.RDX,R.R8,R.R9)
 
 

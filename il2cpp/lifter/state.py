@@ -1,20 +1,30 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.expr import Expr, _BINDABLE_KINDS, _RegState, _USE_BIND_MIN, _bind_replace, _is_unresolved_gp, _mentions
-from il2cpp.initguard import metadata_init_guards
+from il2cpp.expr import Expr, next_value_name, _BINDABLE_KINDS, _RegState, _USE_BIND_MIN, _bind_replace, _is_unresolved_gp, _mentions
+from il2cpp.binary import body_backend_error
+from il2cpp.gc_mark import barrier_entries
 from il2cpp.metadata import MethodDef, TypeDef, source_params
 from il2cpp.names import safe_ident
 from il2cpp.runtime.core import Il2Cpp
-from il2cpp.text import imm_of, reg_name, sdisp, strip_outer
-from il2cpp.x64 import ARG_REGS, ARG_XMM, GPRS, GPR_ALIAS, VOLATILE
+from il2cpp.runtime.eh import rethrow_core
+from il2cpp.runtime.helpers import (array_new_wrapper, exception_factory, invalid_cast_raise, isinst_layout,
+                                    isinst_targets, named_raise, object_new_core, raise_core, raises_exception, relative32)
+from il2cpp.text import reg_name, sdisp, strip_outer
+from il2cpp.x64 import ARG_REGS, ARG_XMM, GPRS, GPR_ALIAS, VOLATILE, direct_entry
 
 class _StateMixin:
     """Lift one native method body to pseudo-C# statements."""
 
     def __init__(self, il2: Il2Cpp, asm_comments=False):
+        reason = body_backend_error(il2.bin)
+        if reason:
+            raise ValueError(reason)
         self.il = il2
         self.bin = il2.bin
         self.meta = il2.meta
         self.asm_comments = asm_comments
+        if not hasattr(il2, 'class_init_twins'):
+            from il2cpp.initguard import discover_class_init
+            discover_class_init(il2)
         self.dry = False       # decompiler pass 1 suppresses use-binding
         self._cur_ip = 0
         self._copying = False  # a reg-reg move re-homes a value; not a use
@@ -27,6 +37,10 @@ class _StateMixin:
     RT_ARITY = {
         'il2cpp_codegen_initialize_runtime_metadata': 1,
         'il2cpp_object_new': 1,
+        'il2cpp_array_new': 2,
+        'il2cpp_array_new_specific': 2,
+        'il2cpp_array_new_full': 3,
+        'il2cpp_codegen_array_new': 2,
         'il2cpp_codegen_write_barrier': 2,
         'il2cpp_runtime_class_init': 1,
         'il2cpp_interface_get_method': 3,
@@ -49,6 +63,10 @@ class _StateMixin:
                 return 'XMM0'
         return 'RAX'
 
+    def _unregistered(self, target):
+        return (target not in self.bin.exports and target not in getattr(self.il, 'addr_to_method', {}) and
+                not self.il.addr_candidates.get(target))
+
     def _is_scalar_sqrt_helper(self, target):
         """Recognize the unregistered double sqrt/domain wrapper by proof.
 
@@ -60,15 +78,13 @@ class _StateMixin:
         different runtime stays unrecognized and therefore keeps the honest
         fallback.
         """
-        if not HAVE_ICED or not target or not self.bin.is_exec_va(target):
-            return False
-        if self.il.addr_candidates.get(target) or target in self.bin.exports:
+        if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return False
         start, finish = self.il.function_extent(target)
         if start != target or finish is None or not 0 < finish - target <= 0x400:
             return False
         code = self.bin.read(target, finish - target)
-        if not code:
+        if not code or len(code) != finish - target:
             return False
         try:
             dec = Decoder(64, code, DecoderOptions.NONE)
@@ -78,6 +94,8 @@ class _StateMixin:
             return False
         spilled = rooted = named = returned = loaded = False
         for ins in insns:
+            if ins.is_invalid:
+                return False
             if (ins.mnemonic == Mnemonic.MOVSD
                     and ins.op0_kind == OpKind.MEMORY
                     and ins.memory_base == IReg.RSP
@@ -100,7 +118,23 @@ class _StateMixin:
                 loaded = True
             elif ins.mnemonic == Mnemonic.RET:
                 returned = True
-        return spilled and rooted and named and loaded and returned
+        if not (spilled and rooted and named and returned):
+            return False
+        if loaded:
+            return True
+        # Newer CRTs save XMM0 in XMM2, restore its low double, and test
+        # exponent bits before the finite-input sign test and SQRTSD.
+        prefix = bytes.fromhex('4883ec58 0f28d0 48b9000000000000f07f 0f57c0 f20f10c2 '
+                               '66480f7ec2 488bc2 4823c1 483bc1')
+        finite = bytes.fromhex('48b8ffffffffffffff7f 4885d0 0f95c1 480fbae23f 0f92c0 84c8')
+        if not code.startswith(prefix) or len(insns) < 21 or insns[9].mnemonic != Mnemonic.JNE:
+            return False
+        fast = insns[9].near_branch_target
+        error = insns[-4]
+        return (target < fast < error.ip and code[fast-target:error.ip-target] == finite and
+                error.mnemonic == Mnemonic.JNE and target < error.near_branch_target < fast and
+                code[error.next_ip-target:] == bytes.fromhex('f20f51c0 4883c458 c3') and
+                bytes.fromhex('49b8000000000000f8ff f20f11542430') in code[error.near_branch_target-target:fast-target])
 
     def _iface_dispatch_arity(self, target):
         """Recognize an interface-offset dispatcher; return its managed
@@ -121,15 +155,13 @@ class _StateMixin:
         means the helper forwards one managed argument. A different
         runtime keeps the honest `sub_` fallback.
         """
-        if not HAVE_ICED or not target or not self.bin.is_exec_va(target):
-            return None
-        if self.il.addr_candidates.get(target) or target in self.bin.exports:
+        if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return None
         start, finish = self.il.function_extent(target)
         if start != target or finish is None or not 0x20 < finish - target <= 0x400:
             return None
         code = self.bin.read(target, finish - target)
-        if not code:
+        if not code or len(code) != finish - target:
             return None
         try:
             dec = Decoder(64, code, DecoderOptions.NONE)
@@ -140,6 +172,8 @@ class _StateMixin:
         n_count = n_table = n_add = n_shl = n_tail = n_call = 0
         r9_first = None
         for ins in insns:
+            if ins.is_invalid:
+                return None
             if ins.mnemonic == Mnemonic.MOVZX \
                     and ins.op1_kind == OpKind.MEMORY \
                     and ins.memory_displacement == 0x12E:
@@ -182,89 +216,34 @@ class _StateMixin:
 
     @staticmethod
     def _r9_touch(ins):
-        """'read' / 'write' / None for R9's role in one instruction.
-
-        Memory base/index registers are always read, even in a store.
-        CMP/TEST read both sides; JMP/CALL/PUSH/XCHG read their
-        register operand; every other R9 destination writes. Never
-        raises (an unreadable instruction is no touch).
-        """
-        try:
-            R9 = IReg.R9
-            if getattr(ins, 'memory_base', None) == R9 \
-                    or getattr(ins, 'memory_index', None) == R9:
-                return 'read'
-            o0 = ins.op0_kind == OpKind.REGISTER and ins.op0_register == R9
-            o1 = ins.op1_kind == OpKind.REGISTER and ins.op1_register == R9
-            if o0 and o1:
-                # same-register both sides: zeroing idioms (`xor
-                # r9,r9`) manufacture the value, identities read it.
-                if ins.mnemonic in (Mnemonic.XOR, Mnemonic.SUB):
-                    return 'write'
-                return 'read'
-            if o0 and ins.mnemonic in (Mnemonic.CMP, Mnemonic.TEST,
-                                        Mnemonic.JMP, Mnemonic.CALL,
-                                        Mnemonic.PUSH, Mnemonic.XCHG):
-                return 'read'
-            if o1:
-                return 'read'
-            if o0:
-                return 'write'
-        except Exception:
-            pass
-        return None
+        """A conditional or partial write still depends on the incoming lane."""
+        from iced_x86 import OpAccess, RegisterExt
+        from il2cpp.array_origin import _INFO
+        touch = None
+        for use in _INFO.info(ins).used_registers():
+            if RegisterExt.full_register(use.register) == IReg.R9:
+                if use.access != OpAccess.WRITE or use.register != IReg.R9:
+                    return 'read'
+                touch = 'write'
+        return touch
 
     def _iface_arity(self, target):
-        """Memoized interface-dispatcher arity (the rt_iface proof on demand).
-
-        The eager sample behind `_init_runtime_ids` is
-        Assembly-CSharp-only, so parameterized family members never
-        land in `rt_iface`. Callers consult this choke instead of the
-        raw dict: cached members answer identically, new members are
-        proved structurally once per instance (VAs are binary-local).
-        Never raises.
-        """
-        try:
-            if target is None:
-                return None
-            d = self.__dict__.setdefault('rt_iface', {})
-            if target in d:
-                return d[target]
-            ar = self._iface_dispatch_arity(target)
-            if ar is not None:
-                d[target] = ar
-            return ar
-        except Exception:
+        if target is None:
             return None
+        arities = self.__dict__.setdefault('rt_iface', {})
+        if (target not in arities and target not in getattr(self, '_runtime_checked', ())
+                and hasattr(self.il, 'function_extent')):
+            arity = self._iface_dispatch_arity(target)
+            if arity is not None:
+                arities[target] = arity
+        return arities.get(target)
 
     def _is_isinst_helper(self, target):
-        """Recognize the IsInst helper `(obj, klass) -> obj-or-null`.
-
-        The fixture's hot thunk 0x180434690 forwards to 0x180479f80, but the
-        address is never the proof: the body must have the fixed prologue
-        (klass in RDX, object in RCX, null check), the `call` to
-        Class::IsAssignableFrom, exactly one indirect `call qword [rax+10h]`
-        on the interface fallback, the System.Object short-circuit
-        `cmp rbx,[rip]; cmove rax,rdi`, and return. A different runtime keeps
-        the honest `sub_` fallback.
-        """
-        if not HAVE_ICED or not target or not self.bin.is_exec_va(target):
+        """Check the complete instruction layout before resolving address operands."""
+        if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return False
-        if self.il.addr_candidates.get(target) or target in self.bin.exports:
-            return False
-        start, finish = self.il.function_extent(target)
-        if start != target or finish is None or not 0x40 < finish - target <= 0x400:
-            return False
-        code = self.bin.read(target, finish - target)
-        if not code:
-            return False
-        if not code.startswith(bytes.fromhex(
-                '48895c24104889742418574883ec20488bda488bf94885c9')):
-            return False
-        return (code.count(bytes.fromhex('483b1d')) >= 1
-                and code.count(bytes.fromhex('480f44c7')) == 1
-                and code.count(bytes.fromhex('ff5010')) == 1
-                and code.rstrip(b'\xcc').endswith(b'\xc3'))
+        return (self.il.function_extent(target) == (target, target + 275) and
+                isinst_layout(self.bin.read(target, 275) or b''))
 
     def _is_interlocked_helper(self, target):
         """Recognize the Interlocked.CompareExchange helper.
@@ -274,9 +253,7 @@ class _StateMixin:
         GC write barrier for reference stores), and the old value in RAX.
         Only the write-barrier call displacement varies.
         """
-        if not HAVE_ICED or not target or not self.bin.is_exec_va(target):
-            return False
-        if self.il.addr_candidates.get(target) or target in self.bin.exports:
+        if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return False
         prefix = bytes.fromhex('40534883ec20498bd8498bc0f0480fb111480f45d8e8')
         suffix = bytes.fromhex('488bc34883c4205bc3')
@@ -293,9 +270,7 @@ class _StateMixin:
         vary; naming the target `il2cpp_runtime_class_init` lets the
         existing one-argument class-init trim apply.
         """
-        if not HAVE_ICED or not target or not self.bin.is_exec_va(target):
-            return False
-        if self.il.addr_candidates.get(target) or target in self.bin.exports:
+        if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return False
         code = self.bin.read(target, 0x38)
         if code is None:
@@ -329,15 +304,13 @@ class _StateMixin:
         Naming routes through `il2cpp_interface_get_method` with arity
         3 (obj, iface, slot). A different runtime keeps `sub_`.
         """
-        if not HAVE_ICED or not target or not self.bin.is_exec_va(target):
-            return False
-        if self.il.addr_candidates.get(target) or target in self.bin.exports:
+        if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return False
         start, finish = self.il.function_extent(target)
         if start != target or finish is None or not 0x40 < finish - target <= 0x400:
             return False
         code = self.bin.read(target, finish - target)
-        if not code:
+        if not code or len(code) != finish - target:
             return False
         if not code.startswith(bytes.fromhex(
                 '48895c240848896c24104889742418574883ec20488b39488bd9488bcf410fb7f0')):
@@ -364,15 +337,13 @@ class _StateMixin:
         Only the stride varies semantically; anything else keeps the
         honest `sub_`. Never hardcodes an address.
         """
-        if not HAVE_ICED or not target or not self.bin.is_exec_va(target):
-            return None
-        if self.il.addr_candidates.get(target) or target in self.bin.exports:
+        if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return None
         start, finish = self.il.function_extent(target)
         if start != target or finish is None or finish - target not in (34, 35):
             return None
         code = self.bin.read(target, finish - target)
-        if not code or len(code) not in (34, 35):
+        if not code or len(code) != finish - target:
             return None
         if code[0:7] != bytes.fromhex('4883ec283b5118') or code[7] != 0x73:
             return None
@@ -401,38 +372,6 @@ class _StateMixin:
         if not 0 < stride < 0x100000:
             return None
         return stride
-
-    def _array_addr_name(self, target):
-        """Memoized lazy name for the element-address helper.
-
-        The hot-target sample behind `_init_runtime_ids` is
-        Assembly-CSharp-only, but these helpers serve TextMeshPro /
-        TextCore -- so `_call_name` consults this on every otherwise
-        unresolved target (the class-init-twin precedent): one
-        structural proof per address, cached per instance (VAs are
-        binary-local). Never raises.
-        """
-        try:
-            cache = self.__dict__.setdefault('_array_addr_cache', {})
-            if target in cache:
-                return cache[target]
-            name = None
-            try:
-                if target and self.bin.is_exec_va(target) \
-                        and not (getattr(self.il, 'addr_candidates', None) or {}).get(target) \
-                        and target not in (getattr(self.bin, 'exports', None) or {}) \
-                        and target not in (getattr(self, 'rt_names', None) or {}):
-                    _st = self._is_array_addr_helper(target)
-                    if _st:
-                        self.rt_names[target] = 'il2cpp_array_addr'
-                        self.__dict__.setdefault('rt_array_addr', {})[target] = _st
-                        name = 'il2cpp_array_addr'
-            except Exception:
-                name = None
-            cache[target] = name
-            return name
-        except Exception:
-            return None
 
     # ---- unregistered pure-FP32-unary leaves ---------------------------
     # Ground truth: 0x1804cdb00, the CRT log10f behind AudioVolumeSliders'
@@ -661,9 +600,7 @@ class _StateMixin:
         """
         if not HAVE_ICED or not target or not self.bin.is_exec_va(target):
             return None
-        if self.il.addr_candidates.get(target) \
-                or target in self.il.addr_to_method \
-                or target in self.bin.exports:
+        if not self._unregistered(target):
             return None
         if depth >= 2:
             return frozenset()
@@ -1018,448 +955,239 @@ class _StateMixin:
         return False
 
     def _is_fence_body(self, target):
-        """Recognize the unregistered full-fence helper by proof. -- fix 107
-
-        Exactly `lock or dword ptr [rsp],0; ret`: a locked RMW of its own
-        stack slot (the full barrier MSVC emits where the source calls
-        `Thread.MemoryBarrier`) then return. The store preserves the
-        slot (`x|0 == x`), no register is read or written, and the
-        immediate must be zero (anything else would corrupt the return
-        address slot it touches); `ret` terminates the extent, so no
-        bounds analysis is needed. Registered/exported owners decline,
-        as does anything unreadable. Ground truth:
-        `System.Threading.Thread.MemoryBarrier`'s own recovered body is
-        one call to 0x1804429c0 (RVA 0x1D1F380). Results are memoized;
-        never hardcode an address.
-        """
-        cache = getattr(self, "_fence_cache", None)
-        if cache is None:
-            cache = self._fence_cache = {}
+        """Only a locked, zero OR on the stack top followed by a plain RET."""
+        from il2cpp.initguard import _is_barrier
+        if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
+            return False
+        cache = self.__dict__.setdefault('_fence_cache', {})
         if target in cache:
             return cache[target]
-        res = self._is_fence_body_inner(target)
-        cache[target] = res
-        return res
-
-    def _is_fence_body_inner(self, target):
-        try:
-            if not HAVE_ICED or not target:
-                return False
-            if self.il.addr_candidates.get(target):
-                return False
-            if target in self.bin.exports:
-                return False
-            if not self.bin.is_exec_va(target):
-                return False
-            code = self.bin.read(target, 16)
-            if not code:
-                return False
-            dec = Decoder(64, code, DecoderOptions.NONE)
-            dec.ip = target
-            ii = [next(iter(dec)) for _ in range(2)]
-        except Exception:
+        code = self.bin.read(target, 16) or self.bin.read(target, 9) or self.bin.read(target, 6)
+        if not code:
             return False
-        try:
-            i0 = ii[0]
-            if i0.mnemonic != Mnemonic.OR or not i0.has_lock_prefix:
-                return False
-            if i0.op0_kind != OpKind.MEMORY or i0.memory_base != IReg.RSP:
-                return False
-            if i0.memory_displacement != 0:
-                return False
-            if MemorySizeExt.size(i0.memory_size) != 4:
-                return False
-            if i0.op1_kind in (OpKind.IMMEDIATE8,
-                               OpKind.IMMEDIATE8TO32):
-                if getattr(i0, "immediate8", 1) != 0:
-                    return False
-            elif i0.op1_kind == OpKind.IMMEDIATE32:
-                if getattr(i0, "immediate32", 1) != 0:
-                    return False
-            else:
-                return False
-            return ii[1].mnemonic == Mnemonic.RET
-        except Exception:
-            return False
+        decoder = Decoder(64, code, ip=target)
+        op, ret = decoder.decode(), decoder.decode()
+        cache[target] = (_is_barrier(op) and ret.mnemonic == Mnemonic.RET and not ret.op_count and
+                         ret.stack_pointer_increment == 8)
+        return cache[target]
 
     def _fence_target(self, va):
-        """Fence VA reached from `va` (itself or <=3 jmp hops), else None."""
-        try:
-            if not va:
-                return None
-            if self._is_fence_body(va):
-                return va
-            cur = va
-            for _ in range(3):
-                if not self.bin.is_exec_va(cur):
-                    return None
-                code = self.bin.read(cur, 8)
-                if not code:
-                    return None
-                try:
-                    dec = Decoder(64, code, DecoderOptions.NONE)
-                    dec.ip = cur
-                    ins = next(iter(dec))
-                except Exception:
-                    return None
-                if ins.mnemonic != Mnemonic.JMP \
-                        or ins.op0_kind != OpKind.NEAR_BRANCH64 \
-                        or ins.len > 6:
-                    return None
-                cur = ins.near_branch_target
-                if self._is_fence_body(cur):
-                    return cur
+        """Follow at most three direct thunks. Named entries keep their declared ABI."""
+        core = direct_entry(self.bin, va, allowed=self._unregistered, max_hops=3)
+        return core if core and self._is_fence_body(core) else None
+
+    def _runtime_targets(self):
+        """Sample each native body once, bounded by its own method and unwind range."""
+        from il2cpp.dec import Decompiler
+        from il2cpp.initguard import _entries, metadata_initializers
+
+        dec = Decompiler(self)
+        targets, initializers, seen = set(), set(), set()
+        images = self.meta.images
+        if images:
+            image = next((im for im in images if im.name == 'Assembly-CSharp.dll'), images[0])
+            for td in self.meta.typedefs[image.type_start:image.type_start + image.type_count]:
+                for mi in self.meta.type_methods(td):
+                    va = self.meta.methods[mi].addr
+                    if not va or va in seen or not self.bin.is_exec_va(va):
+                        continue
+                    if len(seen) >= 6000:
+                        return targets, initializers
+                    seen.add(va)
+                    start, end = self.il.function_extent(va)
+                    if start != va:
+                        continue
+                    bound = min(end, self.il.next_method_start(va) or end)
+                    code = self.bin.read(va, min(2048, bound - va))
+                    if not code:
+                        continue
+                    try:
+                        raw, over = dec._decode_window(va, code, bound)
+                    except IncompleteLift:
+                        continue
+                    if over:
+                        continue
+                    entries = _entries(raw, dec._scan_jump_table_leaders())
+                    initializers.update(t for t, _ in metadata_initializers(raw, self.il, entries))
+                    targets.update(i.near_branch_target for i in raw if i.is_call_near or
+                                   i.is_jmp_short_or_near and not va <= i.near_branch_target < bound)
+        return targets, initializers
+
+    def _native_entry(self, target):
+        """Every address in this runtime forwarder must be unregistered."""
+        core = direct_entry(self.bin, target, allowed=self._unregistered)
+        if not core:
             return None
-        except Exception:
+        self._thunk_cache[target] = core if core != target else None
+        return core
+
+    def _api_entry(self, name, *aliases):
+        target = self.bin.unique_export(name)
+        if not target or target in self.il.addr_to_method or self.il.addr_candidates.get(target):
             return None
+        # Identical native functions can be folded into a single address.
+        # Every name at the entry must have the same managed meaning and ABI.
+        exports = {self.bin.exports[target], *getattr(self.bin, '_export_aliases', {}).get(target, ())}
+        return target if exports <= {name, *aliases} else None
 
     def _init_runtime_ids(self):
-        """Identify il2cpp runtime helper functions by structural signature."""
-        self.rt_init_meta = None
-        b = self.bin
-        # find the dominant callee of (lea rcx,[rip] ; call) across a sample of methods
-        from collections import Counter
-        cnt = Counter()
-        img = next((i for i, im in enumerate(self.meta.images)
-                    if im.name == 'Assembly-CSharp.dll'), 0)
-        im = self.meta.images[img]
-        dec_ip_base = []
-        for ti in range(im.type_start, min(im.type_start + im.type_count, len(self.meta.typedefs))):
-            td = self.meta.typedefs[ti]
-            for mi in self.meta.type_methods(td):
-                m = self.meta.methods[mi]
-                if not m.addr:
-                    continue
-                code = b.read(m.addr, 512)
-                if not code:
-                    continue
-                dec = Decoder(64, code, DecoderOptions.NONE)
-                dec.ip = m.addr
-                last_lea = False
-                for ins in dec:
-                    if ins.mnemonic == Mnemonic.LEA and ins.op0_register == IReg.RCX \
-                            and ins.memory_base == IReg.RIP:
-                        last_lea = True
-                    elif ins.mnemonic == Mnemonic.CALL and ins.op0_kind == OpKind.NEAR_BRANCH64:
-                        if last_lea:
-                            cnt[ins.near_branch_target] += 1
-                        last_lea = False
-                    elif ins.mnemonic == Mnemonic.RET:
-                        break
-                if sum(cnt.values()) > 4000:
-                    break
-        self.rt_init_meta = cnt.most_common(1)[0][0] if cnt else None
-        # box helper: identified by export name, not hardcoded address
-        self.rt_value_box = next(
-            (va for va, nm in b.exports.items() if nm == 'il2cpp_value_box'), None)
-
-        # classify hot unknown helpers by the instruction feeding rcx at the call:
-        #   mov rcx,[slot->TypeInfo]   -> alloc family (object/array new)
-        #   lea rcx,[obj+disp]         -> GC write barrier store
-        stats = {}  # target -> [total, arg_klass, arg_addr, sample_type_name]
-        img = next((i for i, im in enumerate(self.meta.images)
-                    if im.name == 'Assembly-CSharp.dll'), 0)
-        im = self.meta.images[img]
-        budget = 6000
-        for ti in range(im.type_start, min(im.type_start + im.type_count, len(self.meta.typedefs))):
-            td = self.meta.typedefs[ti]
-            for mi in self.meta.type_methods(td):
-                m = self.meta.methods[mi]
-                if not m.addr:
-                    continue
-                code = b.read(m.addr, 512)
-                if not code:
-                    continue
-                dec = Decoder(64, code, DecoderOptions.NONE)
-                dec.ip = m.addr
-                pend = []  # (ip, kind, sample) rcx writers pending
-                for ins in dec:
-                    if (ins.mnemonic == Mnemonic.MOV or ins.mnemonic == Mnemonic.MOVZX)                             and ins.op0_kind == OpKind.REGISTER                             and reg_name(ins.op0_register) == 'RCX':
-                        if ins.op1_kind == OpKind.MEMORY and ins.memory_base == IReg.RIP:
-                            usg = self.il.decode_slot(ins.ip_rel_memory_address)
-                            if usg and usg.get('kind') in (1, 2):
-                                pend.append(('klass', usg.get('text')))
-                            else:
-                                pend.append((None, None))
-                        else:
-                            pend.append((None, None))
-                    elif ins.mnemonic == Mnemonic.LEA and ins.op0_register == IReg.RCX:
-                        pend.append(('addr' if ins.memory_base != IReg.RIP else None, None))
-                    elif ins.mnemonic == Mnemonic.CALL and ins.op0_kind == OpKind.NEAR_BRANCH64:
-                        t = ins.near_branch_target
-                        if t not in self.il.addr_to_method and t not in self.il.bin.exports:
-                            argk = pend[-1] if pend else (None, None)
-                            st = stats.setdefault(t, [0, 0, 0, argk[1]])
-                            st[0] += 1
-                            if argk[0] == 'klass':
-                                st[1] += 1
-                            elif argk[0] == 'addr':
-                                st[2] += 1
-                            if st[3] is None and argk[1]:
-                                st[3] = argk[1]
-                        pend = []
-                    elif ins.mnemonic == Mnemonic.RET:
-                        break
-                budget -= 1
-                if budget <= 0:
-                    break
-            if budget <= 0:
-                break
-        self.rt_alloc = None
-        self.rt_arrnew = set()
-        self.rt_wbarrier = set()
-        self.rt_names = {}
-        if self.rt_init_meta:
-            self.rt_names[self.rt_init_meta] = 'il2cpp_codegen_initialize_runtime_metadata'
-            # the wrapper's own callee is the same routine (and the 86k-site
-            # jmp-thunk band points at that inner address too): name it the
-            # same instead of leaving it `sub_...`.
-            code = b.read(self.rt_init_meta, 32)
-            if code:
-                try:
-                    dec4 = Decoder(64, code, DecoderOptions.NONE)
-                    dec4.ip = self.rt_init_meta
-                    for ins in dec4:
-                        if ins.mnemonic in (Mnemonic.CALL, Mnemonic.JMP) \
-                                and ins.op0_kind == OpKind.NEAR_BRANCH64:
-                            self.rt_names[ins.near_branch_target] = \
-                                'il2cpp_codegen_initialize_runtime_metadata'
-                            break
-                        if ins.ip - self.rt_init_meta > 24:
-                            break
-                except Exception:
-                    pass
-        for t, (total, nkl, naddr, sample) in sorted(stats.items(), key=lambda kv: -kv[1][0])[:40]:
-            if t == self.rt_init_meta or total < 8:
-                continue
-            if nkl >= total * 0.6:
-                if sample and '[' in sample:
-                    self.rt_arrnew.add(t)
-                    self.rt_names[t] = 'il2cpp_array_new'
-                else:
-                    if self.rt_alloc is None:
-                        self.rt_alloc = t
-                        self.rt_names[t] = 'il2cpp_object_new'
-            elif naddr >= total * 0.6:
-                self.rt_wbarrier.add(t)
-                self.rt_names[t] = 'il2cpp_codegen_write_barrier'
-        self._helper_stats = stats
-        # interface-offset dispatchers: the same slot arithmetic under a
-        # different prologue (the fixture's 0x180002210/0x180002380).
-        # Only members that never read R9 are nullary; the recognizer in
-        # `calls.py` admits exactly those structurally.
-        self.rt_iface = {}
-        for _t in sorted(set(cnt) | set(stats)):
-            _ar = self._iface_dispatch_arity(_t)
-            if _ar is not None:
-                self.rt_iface[_t] = _ar
-        sqrt_helpers = [target for target in stats
-                        if self._is_scalar_sqrt_helper(target)]
-        self.rt_sqrt = sqrt_helpers[0] if len(sqrt_helpers) == 1 else None
+        """Calls supply candidates; identify each from its ABI and native body."""
         self._thunk_cache = {}
-        self._twin_cache = {}
-        # IsInst intrinsic (obj, klass): the hot thunk 0x180434690
-        # forwards to 0x180479f80. `typeof(T)` sites render `obj as T`;
-        # opaque klass expressions keep the honest `sub_` fallback.
-        self.rt_isinst = set()
-        for _t in sorted(set(cnt) | set(stats)):
-            _fin = self._thunk_final(_t)
-            if self._is_isinst_helper(_t) or (_fin and _fin != _t
-                                              and self._is_isinst_helper(_fin)):
-                self.rt_isinst.add(_t)
-                if _fin:
-                    self.rt_isinst.add(_fin)
-        # Interlocked.CompareExchange helper (lock cmpxchg [loc],value with
-        # the comparand in R8): 21 AC sites on the fixture, events/state.
-        self.rt_interlocked = set()
-        for _t in sorted(set(cnt) | set(stats)):
-            _fin = self._thunk_final(_t)
-            if self._is_interlocked_helper(_t) or (
-                    _fin and _fin != _t and self._is_interlocked_helper(_fin)):
-                self.rt_interlocked.add(_t)
-                if _fin:
-                    self.rt_interlocked.add(_fin)
-        # Out-of-line class-init helper (861 tree-wide sites): naming it
-        # routes the site through the existing `il2cpp_runtime_class_init`
-        # arity trim (one argument).
-        for _t in sorted(set(cnt) | set(stats)):
-            _fin = self._thunk_final(_t)
-            if self._is_class_init_helper(_t) or (
-                    _fin and _fin != _t and self._is_class_init_helper(_fin)):
-                self.rt_names[_t] = 'il2cpp_runtime_class_init'
-                if _fin:
-                    self.rt_names[_fin] = 'il2cpp_runtime_class_init'
-        # Interface slow-path resolve helper (0x18043dc60, 2,446 sites):
-        # the miss-path of the inlined fast-path loop. (obj, iface,
-        # slot) in RCX/RDX/R8; R9 residue is spray. Name + arity 3
-        # drops the duplicated 4th arg. Return stays the native
-        # method-entry pair pointer (honest residual -- no `as`/dispatch
-        # fold without pair-struct provenance).
-        for _t in sorted(set(cnt) | set(stats)):
-            _fin = self._thunk_final(_t)
-            if self._is_iface_resolve_helper(_t) or (
-                    _fin and _fin != _t and self._is_iface_resolve_helper(_fin)):
-                self.rt_names[_t] = 'il2cpp_interface_get_method'
-                if _fin:
-                    self.rt_names[_fin] = 'il2cpp_interface_get_method'
-        # Bounds-checked element-address helpers (0x1803ed830/860,
-        # 745 tree-wide sites): naming routes the sites through the
-        # `il2cpp_array_addr` arity trim (array, index). The stride
-        # rides in `rt_array_addr` for the indexed render follow-up.
-        self.__dict__.setdefault('rt_array_addr', {})
-        for _t in sorted(set(cnt) | set(stats)):
-            _fin = self._thunk_final(_t)
-            for _c in (_t,) if _fin in (None, _t) else (_t, _fin):
-                try:
-                    _st = self._is_array_addr_helper(_c)
-                except Exception:
-                    _st = None
-                if _st:
-                    self.rt_names[_c] = 'il2cpp_array_addr'
-                    self.__dict__.setdefault('rt_array_addr', {})[_c] = _st
-        self._cls_init_export = next(
-            (va for va, nm0 in b.exports.items()
-             if nm0 == 'il2cpp_runtime_class_init'), None)
+        self.rt_value_box = self._api_entry('il2cpp_value_box')
+        self.rt_unbox = self._api_entry('il2cpp_object_unbox', 'mono_object_unbox_internal')
+        self._arg_null_api = self._api_entry('il2cpp_get_exception_argument_null')
+        self._api_arities = {target: n for target, n in (
+            (self.rt_value_box, 2), (self._arg_null_api, 1), (self.rt_unbox, 1),
+            (self._api_entry('il2cpp_class_get_type', 'mono_class_get_type'), 1),
+            (self._api_entry('il2cpp_object_get_class'), 1),
+            (self._api_entry('il2cpp_type_get_object'), 1)) if target}
+        self.rt_names = dict.fromkeys(self.il.class_init_twins, 'il2cpp_runtime_class_init')
+        self.rt_iface, self.rt_array_addr = {}, {}
+        self.rt_isinst, self.rt_interlocked, self.rt_class_result = set(), set(), set()
+        self.rt_alloc = None
+        self.rt_arrnew, self.rt_multidim, self.rt_wbarrier = set(), set(), set()
+        self.rt_init_value = None
+        self._allocator = object_new_core(self.bin)
+        self._raise_core = raise_core(self)
+        self._raise_targets, self.rt_exceptions = {}, {}
+        self._specific = direct_entry(self.bin, self.bin.unique_export('il2cpp_array_new_specific'))
+        self._full = direct_entry(self.bin, self.bin.unique_export('il2cpp_array_new_full'))
+        if self._specific == self._full:
+            self._specific = self._full = None
+        store, mark = barrier_entries(self.il)
+        self.rt_gc_mark = {mark} if mark else set()
+        if store:
+            self.rt_wbarrier = {store} | self.rt_gc_mark
+            self.rt_names.update(dict.fromkeys(self.rt_wbarrier, 'il2cpp_codegen_write_barrier'))
+        targets, initializers = self._runtime_targets()
+        self.rt_init_meta = None
+        self.rt_init_wrappers = set()
+        cores = {self._native_entry(t) for t in initializers}
+        if len(cores) == 1:
+            core, = cores
+            if core and core not in self.rt_names and core != self._allocator:
+                self.rt_init_meta = min(initializers)
+                self.rt_init_wrappers.add(core)
+                name = 'il2cpp_codegen_initialize_runtime_metadata'
+                self.rt_names[core] = name
+                # Only the inner operation returns the slot's value.
+                raw = self.bin.read(core, 19) or b''
+                if (raw[:5] == bytes.fromhex('4883ec28e8') and
+                        raw[9:] == bytes.fromhex('f0830c2400 4883c428 c3')):
+                    inner = self._native_entry(relative32(core, raw, 9))
+                    if inner and inner not in self.rt_names and inner != self._allocator:
+                        self.rt_init_value = inner
+                        self.rt_names[inner] = name
+        self.rt_sqrt = None
+        self._sqrt_helpers = set()
+        self._runtime_checked = set()
+        for target in sorted(targets):
+            self._identify_runtime(target)
+        if self._allocator and self.rt_names.get(self._allocator) == 'il2cpp_object_new':
+            self.rt_alloc = min((t for t in targets if t != self._allocator and
+                                 self.rt_names.get(t) == 'il2cpp_object_new'), default=self._allocator)
+        sqrt = {self._thunk_cache.get(t) or t for t in self._sqrt_helpers}
+        if len(sqrt) == 1:
+            self.rt_sqrt, = sqrt
 
-        # noreturn raiser family: MSVC thunks `sub rsp,X; call T; int3` that
-        # unconditionally build one specific managed exception (the chain
-        # lea's its class name into the exception ctor) and raise it. Name
-        # the thunk by that exception -- it is the codegen-level
-        # "throw new <Exc>()" word, parameterless by construction. Also the
-        # class-init inline twin: `cmp dword [rcx+0E4h],0; je <export>` is
-        # the out-of-line copy of the fast path the compiler usually
-        # inlines; it returns the klass itself.
-        try:
-            cls_init_export = next(
-                (va for va, nm0 in b.exports.items()
-                 if nm0 == 'il2cpp_runtime_class_init'), None)
-            for t in sorted(set(cnt) | set(stats)):
-                if t in self.rt_names or t in b.exports:
-                    continue
-                if t in self.il.addr_to_method:
-                    continue
-                if cnt.get(t, 0) < 2 and t not in stats:
-                    continue
-                code = b.read(t, 16)
-                if not code:
-                    continue
-                try:
-                    dec5 = Decoder(64, code, DecoderOptions.NONE)
-                    dec5.ip = t
-                    ins0 = next(iter(dec5))
-                    if ins0.mnemonic == Mnemonic.CMP \
-                            and ins0.op0_kind == OpKind.MEMORY \
-                            and ins0.memory_base == IReg.RCX \
-                            and ins0.memory_displacement == 0xE4 \
-                            and ins0.op1_kind in (OpKind.IMMEDIATE8,
-                                                  OpKind.IMMEDIATE8TO16,
-                                                  OpKind.IMMEDIATE8TO32,
-                                                  OpKind.IMMEDIATE8TO64,
-                                                  OpKind.IMMEDIATE16,
-                                                  OpKind.IMMEDIATE32,
-                                                  OpKind.IMMEDIATE64):
-                        ins1 = next(iter(dec5))
-                        if cls_init_export and ins1.mnemonic in (Mnemonic.JE, Mnemonic.JNE) \
-                                and ins1.op0_kind == OpKind.NEAR_BRANCH64 \
-                                and ins1.near_branch_target == cls_init_export:
-                            self.rt_names[t] = 'il2cpp_runtime_class_init'
-                            continue
-                except Exception:
-                    pass
-                exc = None
-                if t != self.rt_init_meta:
-                    hops, cur = 0, t
-                    while hops < 4:
-                        code = b.read(cur, 32)
-                        if not code:
-                            break
-                        try:
-                            dec5 = Decoder(64, code, DecoderOptions.NONE)
-                            dec5.ip = cur
-                            ii = [next(iter(dec5)) for _ in range(2)]
-                        except Exception:
-                            break
-                        if ii[0].mnemonic != Mnemonic.SUB \
-                                or ii[0].op0_kind != OpKind.REGISTER \
-                                or reg_name(ii[0].op0_register) != 'RSP' \
-                                or ii[1].mnemonic != Mnemonic.CALL \
-                                or ii[1].op0_kind != OpKind.NEAR_BRANCH64:
-                            break
-                        nxt = ii[1].near_branch_target
-                        if exc is None:
-                            exc = self._scan_exc_refs(nxt, 2)
-                        cur = nxt
-                        hops += 1
-                if exc:
-                    self.RT_ARITY = dict(self.RT_ARITY)
-                    self.rt_names[t] = 'raise_%s' % exc
-                    self.RT_ARITY['raise_%s' % exc] = 0
-        except Exception:
-            pass
+    def _is_sqrt_target(self, va):
+        return va is not None and (va == getattr(self, 'rt_sqrt', None) or va in getattr(self, '_sqrt_helpers', ()))
 
-    def _scan_exc_refs(self, va, depth):
-        """Best-effort name scan for the noreturn raise helpers: any
-        RIP-relative lea in the wrapper chain referencing a C string ending
-        in 'Exception' is the managed exception that chain raises."""
-        if depth < 0:
-            return None
-        code = self.bin.read(va, 256)
-        if not code:
-            return None
-        try:
-            dec5 = Decoder(64, code, DecoderOptions.NONE)
-            dec5.ip = va
-            found = None
-            calls = []
-            for i, ins in enumerate(dec5):
-                if i >= 40:
-                    break
-                if ins.mnemonic == Mnemonic.LEA and ins.memory_base == IReg.RIP \
-                        and ins.op0_kind == OpKind.REGISTER:
-                    o = self.bin.va2off(ins.ip_rel_memory_address)
-                    if o is not None:
-                        s = self.bin.d[o:o + 64].split(b'\x00')[0]
-                        try:
-                            s = s.decode('utf-8')
-                        except Exception:
-                            s = ''
-                        if s.endswith('Exception'):
-                            found = s
-                elif ins.mnemonic == Mnemonic.CALL and ins.op0_kind == OpKind.NEAR_BRANCH64:
-                    calls.append(ins.near_branch_target)
-                elif ins.mnemonic == Mnemonic.RET:
-                    break
-            if found:
-                return found.rsplit('.', 1)[-1]
-            for c in calls:
-                f2 = self._scan_exc_refs(c, depth - 1)
-                if f2:
-                    return f2
-        except Exception:
-            pass
-        return None
+    def _is_raise_call(self, target):
+        if target not in self._raise_targets:
+            hit = raises_exception(self, target)
+            self._raise_targets[target] = hit
+            if hit:
+                self.rt_names[target] = 'il2cpp_codegen_raise_exception'
+        return self._raise_targets[target]
+
+    def _call_stops(self, target):
+        if self._raise_core and self._is_raise_call(target):
+            return True
+        self._identify_runtime(target)
+        name = self.rt_names.get(target)
+        return name == 'il2cpp_codegen_rethrow_exception' or name in self._NAMED_RAISE_THROW
+
+    def _identify_runtime(self, target):
+        """Classify each native body once, including calls outside the initial sample."""
+        if target in self._runtime_checked:
+            return
+        core = self._native_entry(target)
+        if core and core not in self._runtime_checked and core not in self.rt_names:
+            self._classify_core(core)
+        self._runtime_checked.add(target)
+        if not core or target == core:
+            return
+        self._runtime_checked.add(core)
+        for table in (self.rt_names, self.rt_iface, self.rt_array_addr, self.rt_exceptions):
+            if core in table:
+                table[target] = table[core]
+        for group in (self.rt_init_wrappers, self.rt_arrnew, self.rt_multidim, self.rt_wbarrier, self.rt_gc_mark,
+                      self.rt_isinst, self.rt_interlocked, self.rt_class_result, self._sqrt_helpers):
+            if core in group:
+                group.add(target)
+
+    def _classify_core(self, core):
+        if core == self._allocator:
+            self.rt_names[core] = 'il2cpp_object_new'
+            return
+        array = array_new_wrapper(self.bin, core, self._specific, self._full)
+        if array:
+            self.rt_names[core] = array
+            (self.rt_arrnew if array == 'il2cpp_array_new_specific' else self.rt_multidim).add(core)
+            return
+        callee = self._noreturn_forwarder(core)
+        if callee:
+            name = named_raise(self, callee)
+            if name:
+                self.rt_names[core] = name
+            elif rethrow_core(self, callee):
+                self.rt_names[core] = 'il2cpp_codegen_rethrow_exception'
+            return
+        if self._raise_core and invalid_cast_raise(self, core):
+            self.rt_names[core] = 'raise_InvalidCastException'
+            return
+        exception = exception_factory(self, core)
+        if exception:
+            self.rt_exceptions[core] = exception
+            return
+        arity = self._iface_dispatch_arity(core)
+        if arity is not None:
+            self.rt_iface[core] = arity
+        elif self._is_scalar_sqrt_helper(core):
+            self._sqrt_helpers.add(core)
+        elif self._is_isinst_helper(core) and isinst_targets(self, core):
+            self.rt_isinst.add(core)
+        elif self._is_interlocked_helper(core):
+            barrier = relative32(core, self.bin.read(core, 26), 26)
+            if self._native_entry(barrier) in self.rt_gc_mark:
+                self.rt_interlocked.add(core)
+        elif self._is_class_init_helper(core):
+            self.rt_class_result.add(core)
+            self.rt_names[core] = 'il2cpp_runtime_class_init'
+        elif self._is_iface_resolve_helper(core):
+            self.rt_names[core] = 'il2cpp_interface_get_method'
+        else:
+            stride = self._is_array_addr_helper(core)
+            if stride:
+                self.rt_names[core] = 'il2cpp_array_addr'
+                self.rt_array_addr[core] = stride
 
     # ------------------------------------------------------------------
     def lift(self, m: MethodDef, td: TypeDef) -> List[str]:
-        b = self.bin
-        va = m.addr
-        nxt = self.il.next_method_start(va) if hasattr(self.il, 'next_method_start') else None
-        end = min(nxt or (va + 0x10000), va + 0x10000)
-        code = b.read(va, end - va)
-        if not code:
-            return ['/* no code */']
-        self.cur_va = va
-        dec = Decoder(64, code, DecoderOptions.NONE)
-        dec.ip = va
+        from il2cpp.dec import Decompiler
+        decoder = Decompiler(self)
+        insns, self.skip_ips = decoder._decode(m)
+        self.cur_va = va = m.addr
+        end = insns[-1].next_ip
         fmt = None
         if self.asm_comments:
             fmt = Formatter(FormatterSyntax.NASM)
             fmt.digit_separator = ''
 
-        self.regs = self._new_regs()
         self.dry = False   # a mid-lift_method exception can leave this set
         self._memory_rhs_loop_guard = False  # flat lift preserves native labels
-        self._entry_ref_zeros = {}  # flat decode can truncate at an early return
+        self._entry_ref_zeros = {}
         self._entry_reference_loads = {}
         self._this_reloads = {}
         self._ref_field_copies = {}
@@ -1478,170 +1206,18 @@ class _StateMixin:
         self._reparent_sites = {}
         self._array_allocation_loop_guard = False
         self._single_array_allocs, self._single_array_counts = set(), {}
-        self._cur_ip = 0
-        self.rsp_delta = 0
-        # this method established no frame pointer until it runs `mov rbp,rsp`.
-        # lift() resets its own per-method state, separate from _setup_entry,
-        # so the frame fact has to be cleared here too or it leaks into every
-        # method this Lifter touches next.
-        self._rbp_frame = False
-        self.stack_map: Dict[int, str] = {}   # slot offset from entry rsp -> var name
-        self.slot_types: Dict[str, tuple] = {}  # stack var -> il2cpp type (sret buffers)
-        self.stack_values: Dict[str, Expr] = {}  # current simple value parked in a stack slot
-        self.vt_recv_slot = None
-        self.vt_recv = None
-        self.addr_of = {}
-        self.var_n = 0
-        self.flags = None                      # (lhs, rhs, cmpop)
+        self._cur_ip = self.var_n = 0
         self.out: List[Tuple[int, str, Optional[str]]] = []  # (ip, code, asm)
         self.targets = set()
 
-        # decode everything, then find logical end: first ret / unconditional
-        # indirect jump; direct jmp-out handled at emission
-        raw = []
-        for ins in dec:
-            raw.append(ins)
-            if len(raw) >= 20000:
-                break
-        term_idx = len(raw)
-        for i, ins in enumerate(raw):
-            fc = ins.flow_control
-            if fc == FlowControl.RETURN:
-                term_idx = i + 1
-                break
-            if fc == FlowControl.UNCONDITIONAL_BRANCH and ins.op0_kind != OpKind.NEAR_BRANCH64:
-                term_idx = i + 1
-                break
-        insns = raw[:term_idx]
-        last_ip = insns[-1].next_ip if insns else va
         for ins in insns:
-            fc = ins.flow_control
-            if fc in (FlowControl.CONDITIONAL_BRANCH, FlowControl.UNCONDITIONAL_BRANCH)                     and ins.op0_kind == OpKind.NEAR_BRANCH64:
-                t = ins.near_branch_target
-                if va <= t < last_ip:
-                    self.targets.add(t)
-
-        # peephole: swallow metadata-init guards
-        #   cmp byte [rip+X],0 ; <benign movs> ; jcc T ; <lea/call init... + movs> ;
-        #   mov byte [rip+X],1 ; T:
-        # only the cmp/jcc/lea+call-init/mov-flag-store are skipped; other movs run.
-        self.skip_ips = metadata_init_guards(insns, self.rt_init_meta)
-        # peephole: swallow class-init guards
-        #   mov rA,[rip slot->TypeInfo] ; cmp dword [rA+E4],0 ; jne T ;
-        #   mov rcx,rA ; call class_init ; mov rA,[rip slot] ; T:
-        _ci_ip_idx = {x.ip: xi for xi, x in enumerate(insns)}
-        for i, ins in enumerate(insns):
-            if ins.mnemonic == Mnemonic.MOV and ins.op0_kind == OpKind.REGISTER                     and ins.op1_kind == OpKind.MEMORY and ins.memory_base == IReg.RIP:
-                usg = self.il.decode_slot(ins.ip_rel_memory_address)
-                if not (usg and usg.get('kind') in (1, 2)):
-                    continue
-                regA = reg_name(ins.op0_register)
-                k = i + 1
-                if k >= len(insns):
-                    continue
-                w = insns[k]
-                if not (w.mnemonic == Mnemonic.CMP and w.op0_kind == OpKind.MEMORY
-                        and reg_name(w.memory_base) == regA and w.memory_displacement == 0xE4):
-                    continue
-                k += 1
-                if k >= len(insns):
-                    continue
-                w = insns[k]
-                if w.flow_control != FlowControl.CONDITIONAL_BRANCH or w.op0_kind != OpKind.NEAR_BRANCH64:
-                    continue
-                T = w.near_branch_target
-                k += 1
-                # T is the guard's own merge point (the fast `jne T` path
-                # jumps straight past the call, whatever the slow path does
-                # before reaching it) -- a provable bound, unlike a fixed
-                # instruction-count lookahead, which can run past T and
-                # swallow real code when no slot-reload mov exists to stop
-                # it early (batch 21: `mov rcx,rA` direct reuse instead of
-                # a second `mov rA,[slot]`, e.g. AmbientMusicSystem.Awake).
-                t_idx = _ci_ip_idx.get(T)
-                if t_idx is None or t_idx < k:
-                    continue
-                # find the class-init call within the guard body (i+1..t_idx)
-                ok2 = False
-                for m3 in range(k, t_idx):
-                    w3 = insns[m3]
-                    if w3.mnemonic == Mnemonic.CALL and w3.op0_kind == OpKind.NEAR_BRANCH64:
-                        tgt = w3.near_branch_target
-                        nm3 = self._call_name(tgt)
-                        if 'class_init' in nm3 or 'ClassInit' in nm3 or tgt not in self.il.addr_to_method:
-                            # the whole guard body is bounded by T; nothing
-                            # in [i+1, t_idx) can be real code (see above)
-                            for q in range(i + 1, t_idx):
-                                self.skip_ips.add(insns[q].ip)
-                            ok2 = True
-                        break
-                if ok2:
-                    continue
-        # peephole: swallow icall thunk-cache guards
-        #   mov rA,[rel CELL->method] ; test rA,rA ; jne T ;
-        #   lea rcx,[rel sig] ; call helper ; mov [rel CELL],rax ; T:
-        for i, ins in enumerate(insns):
-            if ins.mnemonic == Mnemonic.MOV and ins.op0_kind == OpKind.REGISTER \
-                    and ins.op1_kind == OpKind.MEMORY and ins.memory_base == IReg.RIP:
-                usg = self.il.decode_slot(ins.ip_rel_memory_address)
-                if not (usg and usg.get('kind') == 3):
-                    continue
-                k = i + 1
-                regA = reg_name(ins.op0_register)
-                # the test may sit a few instructions out (thunk prologues
-                # park register saves between the load and the test); nothing
-                # in between may overwrite regA
-                t_idx = None
-                for k2 in range(k, min(k + 7, len(insns))):
-                    w = insns[k2]
-                    if (w.mnemonic == Mnemonic.TEST and w.op0_kind == OpKind.REGISTER
-                            and reg_name(w.op0_register) == regA):
-                        t_idx = k2
-                        break
-                    if (w.mnemonic == Mnemonic.CMP and w.op0_kind == OpKind.REGISTER
-                            and reg_name(w.op0_register) == regA and imm_of(w, 1) == 0):
-                        t_idx = k2
-                        break
-                    if w.flow_control != FlowControl.NEXT or \
-                            (w.op0_kind == OpKind.REGISTER
-                             and reg_name(w.op0_register) == regA):
-                        break
-                if t_idx is None:
-                    continue
-                k = t_idx + 1
-                if k >= len(insns):
-                    continue
-                w = insns[k]
-                if w.flow_control != FlowControl.CONDITIONAL_BRANCH or w.op0_kind != OpKind.NEAR_BRANCH64:
-                    continue
-                T = w.near_branch_target
-                range_ips = []
-                saw_store = False
-                for q in range(k, min(k + 10, len(insns))):
-                    wq = insns[q]
-                    if wq.ip >= T:
-                        break
-                    range_ips.append(wq.ip)
-                    if wq.mnemonic == Mnemonic.MOV and wq.op0_kind == OpKind.MEMORY \
-                            and wq.memory_base == IReg.RIP \
-                            and wq.ip_rel_memory_address == ins.ip_rel_memory_address:
-                        saw_store = True
-                        break
-                if saw_store:
-                    self.skip_ips.update(range_ips)
-
+            if (ins.flow_control in (FlowControl.CONDITIONAL_BRANCH, FlowControl.UNCONDITIONAL_BRANCH)
+                    and ins.op0_kind == OpKind.NEAR_BRANCH64 and va <= ins.near_branch_target < end):
+                self.targets.add(ins.near_branch_target)
         self.targets -= self.skip_ips
 
-        self._u = 0
-        for _r in GPRS + ['XMM%d' % _k for _k in range(16)]:
-            if _r == 'RSP':
-                continue
-            self._u += 1
-            _e = Expr('v%d' % self._u, None, '?')
-            _e._unk = True            # fix 58: never written yet
-            self.regs[_r] = _e
-        self._setup_entry(m, td)
-
+        self._seed_registers(m, td)
+        self.regs = self._new_regs(self.regs)
         for i, ins in enumerate(insns):
             if ins.ip in self.skip_ips:
                 continue
@@ -1651,10 +1227,36 @@ class _StateMixin:
         return self._render()
 
     # ------------------------------------------------------------------
-    def _setup_entry(self, m: MethodDef, td: TypeDef):
+    def _seed_registers(self, m, td):
+        # Entry values have no defining statement. Stamping a long parameter
+        # here would bind it to the preceding method's output block.
+        self.regs = {}
+        self._u = self.rsp_delta = 0
+        self._dynamic_rsp = False
+        self._buffer_lea = None
+        self.vt_recv_slot = self.vt_recv = None
+        self.stack_map, self.slot_types, self.addr_of = {}, {}, {}
+        self.cur_va = m.addr
+        self.flags = None
+        params = source_params(self.meta, m)
+        self._param_names = {safe_ident(p.name) for p in params}
+        for reg in GPRS + ['XMM%d' % i for i in range(16)]:
+            if reg != 'RSP':
+                self.regs[reg] = self._unknown_register()
+        self._setup_entry(m, td, params)
+
+    def _setup_entry(self, m: MethodDef, td: TypeDef, params=None):
         # Constructor call rendering needs the caller identity: `this` plus a
         # same-type target is `: this(...)`; an ancestor target is `: base(...)`.
         self._current_method = m
+        self._initializer_targets = [] if m.name == '.ctor' else None
+        self._cleared_ctor = None
+        self._methodref_stores = {}
+        self._hidden_arguments = {}
+        self._out_slots = {}
+        self._init_effects = {}
+        self._bool_conversion = None
+        self._word_swap_ip = None
         self._current_td = td
         self._module_reads = {}
         self._terminal_actions = {}
@@ -1673,19 +1275,22 @@ class _StateMixin:
         self._hierarchy_values = {}
         self._material_values = {}
         self._captured_arrays = {}
+        self._cursor_accesses = {}
+        self._byte_offsets = {}
         self._element_samples = {}
         self._element_tail_returns = {}
         self._bound_constructor_types = {}
         self._scratch_getter_lanes = None
         self._last_sret = None
         self.__dict__.pop('_copied_frame', None)
-        self._masked_single = None
+        self._masked_scalar = None
         # reset per method/pass: t-names repeat across methods and v-names
         # differ between the two analysis passes, so leftovers mis-type
         self._var_types = {}
         # this method executed `mov rbp,rsp`: a per-method FACT, so unlike
         # the register value it survives the pass-2 phi merge's Expr('?').
         self._rbp_frame = False
+        self._rbp_delta = None
         if not hasattr(self, 'stack_map'):
             self.stack_map = {}
         if not hasattr(self, 'slot_types'):
@@ -1695,8 +1300,7 @@ class _StateMixin:
         # per-method (per-pass) type evidence: token -> Il2CppType tuple,
         # gathered at calls/stores/returns and consumed live by _field_expr
         self._type_hints = {}
-        # fix 140: object text -> type proven by an inlined castclass /
-        # isinst hierarchy check (`klass.typeHierarchy[T.depth-1] == T`)
+        # Only the verified success edge may narrow its exact input object.
         self._cast_narrow = {}
         # tokens whose _bind-time type was withheld specifically because it
         # was an unresolved generic parameter (fix 21f) -- a later type hint
@@ -1717,11 +1321,9 @@ class _StateMixin:
         # faithful -- the callee overwrites the buffer. Reset per
         # method/pass with the rest: addresses repeat across methods.
         self._sret_home_buf = {}
-        self._last_tabread = None
         self.stack_values = {}
-        byval_bits = (0x12 << 16)
-        this_ty = (td.index, byval_bits)
-        args = source_params(self.meta, m)
+        self._ref_params = set()
+        args = source_params(self.meta, m) if params is None else params
         # fix 57: ONE shared Win64 positional counter, the same walk
         # _positional_args (fix 42b) and _hint_arg_types (fix 53) do on
         # the caller side -- argument N takes register slot N, as RCX/
@@ -1766,34 +1368,27 @@ class _StateMixin:
             is_float = te in (0x0c, 0x0d) and not ((bits >> 29) & 1)
             slot = base + pi
             pname = safe_ident(p.name)
+            if bits & (1 << 29):
+                self._ref_params.add(pname)
+                value = Expr('&' + pname, pt, 'byref')
+            else:
+                value = Expr(pname, pt, self._ty_kind(pt))
+                # Win64 passes the address of the caller's private copy.
+                # A spill preserves that address even if the callee changes a field.
+                if te in (0x11, 0x15, 0x16) and hasattr(self.il, '_sf_field_size'):
+                    size = self.il._sf_field_size(pt, 0)
+                    if size and size not in (1, 2, 4, 8):
+                        value._byval_addr = True
             if slot > 3:
-                # Win64 stack parameters begin above the return address and
-                # the 32-byte shadow space. Track them by their real source
-                # names/types so later [rsp+disp] reads do not degrade to
-                # anonymous `s_N` locals once rsp_delta follows frame allocs.
+                # The fifth parameter follows the return address and shadow space.
                 off = 0x28 + 8 * (slot - 4)
                 self.stack_map.setdefault(off, pname)
                 if pt is not None:
                     self.slot_types.setdefault(pname, pt)
                     self._type_hints.setdefault(pname, pt)
-                self.stack_values.setdefault(pname, Expr(pname, pt,
-                    'float' if is_float else ('arr' if te in (0x1d, 0x14)
-                    else ('obj' if te >= 0x10 else 'int'))))
-                continue
-            if is_float:
-                self.regs[ARG_XMM[slot]] = Expr(pname, pt, 'float')
+                self.stack_values.setdefault(pname, value)
             else:
-                # array-typed parameters carry kind 'arr' (the same kind
-                # new-arrays and spill reloads already produce), so
-                # [arr+0x18] folds to .Length and [arr+0x20+i*S] to
-                # elements instead of raw pointer arithmetic.
-                self.regs[ARG_REGS[slot]] = Expr(
-                    pname, pt, 'arr' if te in (0x1d, 0x14)
-                    else ('obj' if te >= 0x10 else 'int'))
-        if m.generic_container != -1:
-            self.hidden_method_info = True
-        else:
-            self.hidden_method_info = False
+                self.regs[(ARG_XMM if is_float else ARG_REGS)[slot]] = value
 
     # fix 60: `flags` records WHICH instruction wrote it. The six
     # flag-specific jumps have no comparison operator to splice, but
@@ -1810,11 +1405,10 @@ class _StateMixin:
     def flags(self, v):
         self._flags = v
         self._flags_mn = getattr(self, '_cur_mn', None) if v else None
+        self._flags_width = self._flags_inputs = None
 
     def reg(self, name) -> Optional[Expr]:
         base = GPR_ALIAS.get(name, name)
-        if base.startswith('XMM'):
-            return self.regs.get(base)
         return self.regs.get(base)
 
     def set_reg(self, name, expr):
@@ -1826,6 +1420,7 @@ class _StateMixin:
             # stores None (RSP is never tracked) and re-arms it on the next
             # line, so this only fires once RBP holds an actual value.
             self._rbp_frame = False
+            self._rbp_delta = None
         self.regs[base] = expr
 
     # ------------------------------------------------------------------
@@ -2040,7 +1635,8 @@ class _StateMixin:
         sites = e._sites
         blocks = getattr(self, '_blocks', None)
         reach = None
-        if sites and blocks is not None and dblk is not None:
+        if (sites and blocks is not None and dblk is not None and
+                any(blk is not None and blk is not dblk for blk, _ in sites)):
             reach = set()
             stk = list(dblk.succs or ())
             while stk:
@@ -2097,133 +1693,43 @@ class _StateMixin:
         e._prec = None   # the temp name is an atom
 
     # ------------------------------------------------------------------
-    def _flush_pending_calls(self, phi_copies=None):
-        """Emit ignored non-void call results as bare statements."""
-        pending = getattr(self, '_pending_calls', None)
-        self._pending_calls = []
-        if not pending or getattr(self, 'dry', False):
-            return
-        by_blk = {}
-        seen = set()
-        for e, ip, asm in pending:
-            dp = getattr(e, '_defpos', None)
-            if dp is not None and dp[0] is not None:
-                seen.update(dp[0].stmts)
-        if isinstance(self.out, list):
-            seen.update(s[1] for s in self.out if isinstance(s, tuple))
-        if phi_copies:
-            for cps in phi_copies.values():
-                seen.update(cps)
-        for e, ip, asm in pending:
-            if e is None or getattr(e, '_uses', None):
-                continue
-            # A derived copy (movzx mask, phi value) may already carry
-            # the text into a statement without counting a use on this
-            # object. Flushing again would twin the call.
-            if any(e.text in s for s in seen):
-                continue
-            dp = getattr(e, '_defpos', None)
-            if dp is None or dp[0] is None:
-                if isinstance(self.out, list):
-                    self.out.append((ip, e.text + ';', asm))
-                continue
-            by_blk.setdefault(id(dp[0]), (dp[0], []))[1].append((dp[1], e, ip, asm))
-        for blk, items in by_blk.values():
-            # stable descending by defpos; ties (which crashed the old
-            # bare-tuple sort on Expr compare) iterate in reverse
-            # discovery order so the insert-at-idx lands them in native
-            # execution order.
-            for idx, e, ip, asm in sorted(reversed(items), key=lambda t: t[0], reverse=True):
-                blk.stmts.insert(min(idx, len(blk.stmts)), e.text + ';')
-
     def emit(self, ip, code, asm):
         if getattr(self, 'dry', False):
             return
         self.out.append((ip, code, asm))
 
     def new_var(self):
-        v = 't%d' % self.var_n
+        reserved = getattr(self, '_param_names', ())
+        while f't{self.var_n}' in reserved:
+            self.var_n += 1
+        name = f't{self.var_n}'
         self.var_n += 1
-        return v
+        return name
+
+    def _unknown_register(self):
+        value = Expr(next_value_name(self), None, '?')
+        value._unk = True
+        return value
 
     def _fresh_unknowns(self):
-        """give clobbered volatile regs fresh unknown names so later reads
-        render as vN instead of '?'"""
-        if getattr(self, '_u', 0) > 200000:
-            return
         for r in VOLATILE:
-            if r in self.regs:
-                continue
-            self._u = getattr(self, '_u', 0) + 1
-            e = Expr('v%d' % self._u, None, '?')
-            e._unk = True             # fix 58: clobbered, not re-written
-            self.regs[r] = e
+            if r not in self.regs:
+                self.regs[r] = self._unknown_register()
 
     def _fp_operand(self, e):
-        """A missing register operand in an FP/SSE operation is an
-        unknown, never a fabricated `0f` zero. Only the NAME is
-        unknown; the arithmetic around it still renders."""
-        if e is not None:
-            return e
-        u = getattr(self, '_u', 0) + 1
-        self._u = u
-        e = Expr('v%d' % u, None, '?')
-        e._unk = True
-        return e
+        return e if e is not None else self._unknown_register()
 
     def _mk(self, text, ty=None, kind='?', cap=240):
         """Build an Expr, materializing oversized expressions into a temp var
         to prevent exponential text growth from self-referential folds."""
+        value = Expr(text, ty, kind)
         if len(text) > cap:
-            v = self.new_var()
-            if getattr(self, 'dry', False):
-                return Expr(v, ty, kind)
-            # fix 134: the comment is opaque to textpass, so a load-
-            # width marker (`(__w_int)`) would leak into it verbatim
-            ct = text
-            if '(__w_' in ct:
-                ct = re.sub(r'\(__w_(?:sbyte|short|ushort|int)\)', '', ct)
-            self.emit(0, 'var %s = 0; // %s' % (v, ct[:cap] + ('...' if len(ct) > cap else '')), None)
-            return Expr(v, ty, kind)
-        return Expr(text, ty, kind)
+            return Expr(self._materialize(value, limit=cap), ty, kind)
+        return value
 
     def _rbp_is_frame(self) -> bool:
-        """Whether [rbp+X] addresses a stack slot right now.
-
-        RBP is a frame pointer only when it cannot be a live scratch
-        value: unreadable (a `mov rbp,rsp` frame -- RSP is never
-        tracked), an `&s_xx` slot address (an `lea rbp,[rsp+C]` frame),
-        `?addr` from an untracked rsp-derived base (`mov rax,rsp;
-        lea rbp,[rax-C]`), or never-written (EH pads inherit the
-        dispatcher's established frame). Params, objects and composites
-        are scratch and resolve through the register value instead of
-        aliasing stack slot s_X (InventoryManager.
-        Rpc_CMD_UpdateInventoryForHost 0x180704750 keeps param 1 in
-        RBP, so [rbp+0x18] is inventoryIds_.Length). `_rbp_frame` is the
-        tracked fact "RBP is the frame pointer right now": set by
-        `mov rbp,rsp`, cleared by any other write to RBP, and deliberately
-        NOT derived from the register value, which the pass-2 merge
-        rewrites."""
-        e = self.reg('RBP')
-        if e is None:
-            return True
-        t = e.text or ''
-        if t == '?addr':
-            return True
-        if getattr(e, '_unk', False):
-            return True
-        if getattr(self, '_rbp_frame', False):
-            # RBP IS the frame pointer, tracked as a fact because the pass-2
-            # merge rewrites the register value out from under every arm
-            # above: it replaces a never-written RBP = None with Expr('?'),
-            # and _bind then rewrites that to a temp name, so the merged
-            # region matched nothing and every [rbp+N] in it fabricated
-            # pointer arithmetic on the seed (`((byte*)obj9 - 0x30)[0] =
-            # vector31` where obj9 is not a pointer). Set by `mov rbp,rsp`,
-            # cleared by any other write to RBP (see set_reg), and untouched
-            # by the merge, which writes L.regs directly.
-            return True
-        return t.startswith('&s_')
+        """Only a tracked frame survives a merge. An unknown RBP is not RSP."""
+        return getattr(self, '_rbp_frame', False)
 
     def slot_var(self, off):
         # Normalize HERE, at the single choke point, because callers hand us
@@ -2240,7 +1746,10 @@ class _StateMixin:
         key = off + self.rsp_delta
         if key not in self.stack_map:
             fmt = 's_0%x' if off in getattr(self, '_signed_module_slots', ()) else 's_%x'
-            self.stack_map[key] = fmt % abs(off)
+            name = fmt % abs(off)
+            while name in self.stack_map.values() or name in getattr(self, '_param_names', ()):
+                name = 's_0' + name[2:]
+            self.stack_map[key] = name
         return self.stack_map[key]
 
     @staticmethod
@@ -2248,9 +1757,12 @@ class _StateMixin:
         if e is None:
             return None
         c = Expr(e.text, e.ty, e.kind, e.recv)
-        for name in ('_prec', '_unk', '_usg_idx', '_mi', '_td',
+        if getattr(e, '_alloc', None):
+            c._defpos = e._defpos
+        for name in ('_prec', '_unk', '_usg_idx', '_mi', '_td', '_usage_slot', '_field',
                      '_no_bind', '_alloc', '_slice', '_stack_offset', '_bytes', '_parts',
-                     '_newarr', '_arr_klass', '_dry_proof', '_ifm'):
+                     '_newarr', '_arr_klass', '_dry_proof', '_ifm', '_vslot', '_low_bool', '_zero_width', '_array_addr', '_matrix',
+                     '_index_terms', '_array_delta', '_byval_addr'):
             val = getattr(e, name, None)
             if val is not None and not (name == '_unk' and not val):
                 setattr(c, name, val)

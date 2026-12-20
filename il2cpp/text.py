@@ -1,53 +1,49 @@
 from il2cpp.prelude import *  # noqa: F401,F403
 
-def _build_reg_canon() -> dict:
-    canon = {}
-    fams = ['RAX', 'RCX', 'RDX', 'RBX', 'RSP', 'RBP', 'RSI', 'RDI'] +            ['R%d' % i for i in range(8, 16)]
-    variants = ['%s', 'E%s', '%s', '%sB', '%sW', '%sD']  # RAX/EAX/AX/AL-style handled below
-    for fam in fams:
-        base = fam[1:] if fam[0] == 'R' and fam[1:].isdigit() else fam
-        names = []
-        if fam[0] == 'R' and fam[1:].isdigit():
-            n = fam[1:]
-            names = [fam, 'R' + n + 'D', 'R' + n + 'W', 'R' + n + 'B', 'R' + n + 'L']
+GPRS = ['RAX', 'RCX', 'RDX', 'RBX', 'RSP', 'RBP', 'RSI', 'RDI'] + [f'R{i}' for i in range(8, 16)]
+
+
+def _gpr_aliases():
+    for register in GPRS:
+        stem = register[1:]
+        if stem.isdigit():
+            for suffix in ('D', 'W', 'B', 'L'):
+                yield register + suffix, register
         else:
-            b = base[1:] if base[0] in 'RE' else base  # e.g. AX from RAX
-            if b in ('AX', 'CX', 'DX', 'BX'):
-                names = [fam, 'E' + b, b, b[0] + 'L', b[0] + 'H']   # RAX,EAX,AX,AL,AH
-            else:
-                names = [fam, 'E' + b, b, b + 'L']                  # RSI,ESI,SI,SIL
-        for nm in names:
-            v = getattr(IReg, nm, None)
-            if v is not None:
-                canon[v] = fam
-    for i in range(32):
-        for nm in ('XMM%d' % i, 'YMM%d' % i):
-            v = getattr(IReg, nm, None)
-            if v is not None:
-                canon[v] = 'XMM%d' % i
-    return canon
+            yield 'E' + stem, register
+            yield stem, register
+            if stem.endswith('X'):
+                yield stem[0] + 'H', register
+                stem = stem[0]
+            yield stem + 'L', register
 
 
-REG_CANON = _build_reg_canon() if HAVE_ICED else {}
+GPR_ALIAS = dict(_gpr_aliases())
+_SIMD = {f'{prefix}MM{i}': f'XMM{i}' for prefix in 'XYZ' for i in range(32)}
+
+
+def _build_reg_canon() -> dict:
+    if not HAVE_ICED:
+        return {}
+    names = {r: r for r in GPRS}
+    names.update(GPR_ALIAS)
+    names.update(_SIMD)
+    return {getattr(IReg, name): reg for name, reg in names.items() if hasattr(IReg, name)}
+
+
+REG_CANON = _build_reg_canon()
 
 
 def reg_name(r) -> str:
-    n = REG_CANON.get(r)
-    if n:
-        return n
-    if r is None or r == 0:
+    name = REG_CANON.get(r)
+    if name:
+        return name
+    if not r:
         return '?'
-    txt = str(r)
-    if txt.endswith('.NONE') or txt == 'Register.NONE' or txt == '0':
+    name = str(r).rpartition('.')[-1]
+    if name in ('NONE', '0'):
         return '?'
-    m = re.match(r'^(?:Register\.)?(R(?:AX|CX|DX|BX|SP|BP|SI|DI|1?[0-9]))[DWB]?$', txt)
-    if m:
-        f = m.group(1)
-        return 'R' + f if not f[0].isdigit() else f
-    m2 = re.match(r'^(?:Register\.)?(XMM\d+)', txt)
-    if m2:
-        return m2.group(1)
-    return txt.split('.')[-1]
+    return GPR_ALIAS.get(name) or _SIMD.get(name, name)
 
 
 # identifier tokens that contain IL-only characters (`<>c`, `<Foo>d__13`,
@@ -71,7 +67,7 @@ MANGLED_IDENT_RX = re.compile(
 # and has no shorter parse to backtrack into (`@"a""` stays one
 # unterminated verbatim string, not `@"a"` plus a stray quote).
 _MASK_RX = re.compile(
-    r'//.*'
+    r'//[^\r\n\x85\u2028\u2029]*'
     r'|/\*.*?\*/'
     r'|(?P<open>/\*.*)'
     r'|@"[^"]*(?:""[^"]*)*"?'
@@ -101,6 +97,8 @@ def mask_literals(line, in_block_comment):
     old loop skipped two characters there and returned a mask one NUL
     longer than the line (no such line exists in the r11 tree).
     """
+    if not in_block_comment and '"' not in line and "'" not in line and '/' not in line:
+        return line, False
     start = 0
     if in_block_comment:
         j = line.find('*/')
@@ -121,6 +119,53 @@ def mask_literals(line, in_block_comment):
     if pos < len(line):
         out.append(line[pos:])
     return ''.join(out), opened
+
+
+def masked_lines(lines):
+    """Keep source offsets and carry block comments across statement boundaries."""
+    comment = False
+    for line in lines:
+        code, comment = mask_literals(line, comment)
+        yield code
+
+
+def sub_code(rx, rep, line, masked=None):
+    """Replace matches that start in code, preserving original argument text."""
+    if isinstance(rx, str):
+        if rx not in line:
+            return line
+        rx = re.compile(re.escape(rx))
+    if masked is None:
+        masked = mask_literals(line, False)[0]
+    if '\0' not in masked:
+        return rx.sub(rep, line)
+    def replace(m):
+        if masked[m.start()] == '\0':
+            return m[0]
+        return m.expand(rep) if isinstance(rep, str) else rep(m)
+    return rx.sub(replace, line)
+
+
+_IDENTIFIER = re.compile(r'(?<![\w.])[A-Za-z_]\w*\b')
+
+
+def qualified(masked, pos):
+    """Member names can follow whitespace or comments after their separator."""
+    while pos and (masked[pos - 1].isspace() or masked[pos - 1] == '\0'):
+        pos -= 1
+    return masked.endswith(('.', '->', '::'), 0, pos)
+
+
+def rename_tokens(line, masked, names, tokens=_IDENTIFIER):
+    """Rename local references, keeping comments, literals and qualified members intact."""
+    def replace(match):
+        new = names.get(match[0])
+        if new is None:
+            return match[0]
+        if qualified(masked, match.start()):
+            return match[0]
+        return new
+    return sub_code(tokens, replace, line, masked)
 
 
 def _brace_scan(line):
@@ -263,42 +308,24 @@ def _term_up(s, mul=False):
     if _outer_parens(s):
         return s
     loose = '[|^&<>?:+-]' if mul else '[|^&<>?:]'
-    if re.search(loose, s):
+    if mul and s.startswith("new ") or re.search(loose, s):
         return '(%s)' % s
     return s
 
 
 def _int_lit(t):
-    """Parse an integer literal text (hex/decimal, optional f/d suffix)."""
-    if not t:
+    """Decode simple integer tokens and the integral 0f/1d forms used by the lifter."""
+    if not t or t[0] not in '+-0123456789':
         return None
-    # `d` and `f` are hex DIGITS, not a float suffix: stripping them from a
-    # hex literal silently truncates it (`0x3d` -> 3 instead of 61, `0x7f`
-    # -> 7 instead of 127, `0xf` -> unparseable). Only decimal-looking text
-    # can carry a float suffix -- `0f`/`1d` are the forms _fold_bin's
-    # identity rules depend on, so those must keep parsing -- fix 87
-    body = t if t.lstrip('+-')[:2].lower() == '0x' else t.rstrip('fFdD')
+    if t[-1] in 'lLuU':
+        t = t[:-2] if t[-2:].lower() in ('ul', 'lu') else t[:-1]
+    elif t[-1] in 'dDfF' and not t.lstrip('+-').startswith(('0x', '0X')):
+        # D and F are digits in a hexadecimal literal.
+        t = t[:-1]
     try:
-        return int(body, 0)
+        return int(t, 0)
     except ValueError:
         return None
-
-
-def _paren_spans_all(s):
-    """True when s starts with `(` and that paren closes on its LAST
-    character -- i.e. the parens cover the whole expression, so a bare
-    `*` prefix derefs all of it. `(a + b)` yes; `(a << 4) + c` no."""
-    if not s.startswith('('):
-        return False
-    depth = 0
-    for k, ch in enumerate(s):
-        if ch == '(':
-            depth += 1
-        elif ch == ')':
-            depth -= 1
-            if depth == 0:
-                return k == len(s) - 1
-    return False
 
 
 def _deref_spans_all(s):
@@ -385,51 +412,45 @@ def _outer_parens(t):
     if len(t) < 2 or t[0] != '(' or t[-1] != ')':
         return False
     depth = 0
-    q = None
-    for i, c in enumerate(t):
-        if q is not None:
-            if c == q:
-                q = None
-            continue
-        if c in '"\'':
-            q = c
-        elif c == '(':
+    for i, ch in enumerate(mask_literals(t, False)[0]):
+        if ch == '(':
             depth += 1
-        elif c == ')':
+        elif ch == ')':
             depth -= 1
-            if depth == 0 and i != len(t) - 1:
-                return False
-    return depth == 0
+            if not depth:
+                return i == len(t) - 1
+    return False
+
+
+_paren_spans_all = _outer_parens  # public compatibility name
 
 
 def _has_top_ternary(t):
-    """True when t has a `?`/`:` ternary pair at bracket depth 0 (`?.`/`??`
-    are member-access/null-coalesce, not this operator; strings are
-    respected the same way `_outer_parens` respects them)."""
+    if '?' not in t or ':' not in t:
+        return False
     depth = 0
-    q = None
     seen_q = False
-    n = len(t)
-    i = 0
-    while i < n:
-        c = t[i]
-        if q is not None:
-            if c == q:
-                q = None
-            i += 1
-            continue
-        if c in '"\'':
-            q = c
-        elif c in '([{':
+    for i, ch in enumerate(mask_literals(t, False)[0]):
+        if ch in '([{':
             depth += 1
-        elif c in ')]}':
+        elif ch in ')]}':
             depth -= 1
-        elif depth == 0 and c == '?' and t[i + 1:i + 2] not in ('.', '?'):
+        elif not depth and ch == '?' and t[i + 1:i + 2] not in ('.', '?', '[') and t[i-1:i] != '?':
             seen_q = True
-        elif depth == 0 and c == ':' and seen_q:
+        elif not depth and ch == ':' and seen_q:
             return True
-        i += 1
     return False
+
+
+def bit_condition(text):
+    """Extract the one predicate materialized as an integer by SETcc."""
+    suffix = ' ? 1 : 0)'
+    if not text or not text.endswith(suffix) or not _outer_parens(text):
+        return None
+    predicate = text[1:-len(suffix)]
+    if predicate and not _has_top_ternary(predicate):
+        return predicate
+    return None
 
 
 def strip_outer(t):
@@ -467,20 +488,17 @@ def _bin_txt(a_txt, ap, op, b_txt, bp):
     return '%s %s %s' % (a_txt, op, b_txt)
 
 
-def _fold_bin(a_txt, ap, op, b_txt, bp):
+def _fold_bin(a_txt, ap, op, b_txt, bp, width=8):
     """Fold what composition-time constant arithmetic allows: negative
     immediates normalise to a flipped operator (`x + -1` -> `x - 1`),
     literal-literal pairs evaluate, and the algebraic identities against
     0/1 drop out. Returns (text, prec) or None to keep the general path."""
-    flipped = False
-    if op in ('+', '-'):
-        vb0 = _int_lit(b_txt)
-        if vb0 is not None and vb0 < 0:
-            op = '-' if op == '+' else '+'
-            b_txt = str(-vb0)
-            flipped = True
-    va = _int_lit(a_txt)
-    vb = _int_lit(b_txt)
+    va, vb = _int_lit(a_txt), _int_lit(b_txt)
+    flipped = op in ('+', '-') and vb is not None and -(1 << (width * 8 - 1)) < vb < 0
+    if flipped:
+        op = '-' if op == '+' else '+'
+        vb = -vb
+        b_txt = str(vb)
     if va is not None and vb is not None:
         try:
             if op == '+':
@@ -496,18 +514,21 @@ def _fold_bin(a_txt, ap, op, b_txt, bp):
             elif op == '^':
                 r = va ^ vb
             elif op == '<<':
-                r = (va << (vb & 63)) if 0 <= vb < 64 else None
+                r = va << (vb & (63 if width == 8 else 31))
             elif op == '>>':
-                r = va >> vb if 0 <= vb < 64 else None
+                r = va >> (vb & (63 if width == 8 else 31))
             elif op in ('/', '%'):
-                r = None if vb == 0 else int(va / vb) if op == '/' else va - int(va / vb) * vb
+                if not vb:
+                    return None
+                q = (abs(va) // abs(vb)) * (-1 if (va < 0) != (vb < 0) else 1)
+                r = q if op == '/' else va - q * vb
             else:
                 r = None
         except Exception:
             r = None
         if r is not None:
-            if r > 0x7FFFFFFFFFFFFFFF:
-                r -= 1 << 64
+            sign = 1 << (width * 8 - 1)
+            r = (r + sign) % (sign * 2) - sign
             return str(r), _ATOM_PREC
     # identities: x op 0 / x op 1 / x * 0 ...
     if a_txt != b_txt:
@@ -516,7 +537,7 @@ def _fold_bin(a_txt, ap, op, b_txt, bp):
         if op in ('^', '<<', '>>') and b_txt == '0':
             return a_txt, ap
         if op == '&' and b_txt in ('0', '-1'):
-            return ('0' if b_txt == '0' else a_txt), _ATOM_PREC
+            return ('0', _ATOM_PREC) if b_txt == '0' else (a_txt, ap)
         if op == '*' and b_txt in ('1', '1f', '1d'):
             return a_txt, ap
         if op == '*' and b_txt in ('0', '0f', '0d'):

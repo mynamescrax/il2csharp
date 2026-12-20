@@ -9,13 +9,14 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 
 if __package__:
-    from .compile_corpus import roslyn_toolchain, stub_members
+    from .compile_corpus import merged_sources, roslyn_toolchain, run_compiler
+    from .corpus_common import check_destinations
 else:
-    from compile_corpus import roslyn_toolchain, stub_members
+    from compile_corpus import merged_sources, roslyn_toolchain, run_compiler
+    from corpus_common import check_destinations
 
 
 def check_boundary(base, derived, scope='.'):
@@ -24,13 +25,13 @@ def check_boundary(base, derived, scope='.'):
     selected.relative_to(derived)  # keep derived inputs within the named image
     if base.name.casefold() == derived.name.casefold():
         raise ValueError('expected distinct base and derived image names')
-    base_files = sorted(base.rglob('*.cs'))
-    derived_files = sorted(selected.rglob('*.cs'))
+    base_files = sorted(p for p in base.rglob('*.cs') if p.is_file())
+    derived_files = sorted(p for p in selected.rglob('*.cs') if p.is_file())
     if not base_files or not derived_files:
         raise ValueError('base image and selected derived scope must both contain C# sources')
-    stubs = derived / '__SharedBodyStubs.cs'
-    if stubs.exists() and stubs not in derived_files:
-        derived_files.append(stubs)
+    for helper in (derived / '__SharedBodyStubs.cs', derived / '__RawAddr.cs'):
+        if helper.is_file() and helper not in derived_files:
+            derived_files.append(helper)
     dotnet, csc, refs = roslyn_toolchain()
     # A facade in the SDK with the same name is not the recovered assembly.
     images = {(root.name + '.dll').casefold() for root in (base, derived)}
@@ -39,34 +40,12 @@ def check_boundary(base, derived, scope='.'):
         tmp = Path(d)
 
         def compile_unit(output, files, extra=()):
-            args = ['/nologo', '/target:library', '/refonly', '/unsafe+', '/langversion:latest',
-                    f'/out:"{output}"']
-            args.extend(f'/reference:"{p}"' for p in [*sdk_refs, *extra])
-            args.extend(f'"{p}"' for p in files)
-            rsp = tmp / 'compile.rsp'
-            rsp.write_text('\n'.join(args), encoding='utf-8')
-            run = subprocess.run([dotnet, str(csc), '@' + str(rsp)], capture_output=True,
-                                 text=True, timeout=180)
-            log = run.stdout + run.stderr
-            return dict(exit_code=run.returncode, source_files=len(files),
+            code, log = run_compiler(dotnet, csc, [*sdk_refs, *extra], files, output, refonly=True)
+            return dict(exit_code=code, source_files=len(files),
                         errors_by_code=dict(Counter(re.findall(r'\berror (CS\d+):', log))),
                         errors=[line for line in log.splitlines() if re.search(r'\berror CS\d+:', line)])
 
-        # Only the merged control needs a single copy of the generated stub
-        # class. Keep all ordinary source files identical in both layouts.
-        merged_files, members = [], {}
-        for p in base_files + derived_files:
-            if p.name != '__SharedBodyStubs.cs':
-                merged_files.append(p)
-                continue
-            for name, member in stub_members(p):
-                if members.setdefault(name, member) != member:
-                    raise ValueError(f'conflicting shared stub {name}')
-        if any(p.name == '__SharedBodyStubs.cs' for p in base_files + derived_files):
-            merged_stubs = tmp / '__SharedBodyStubs.cs'
-            merged_stubs.write_text('internal static class __SharedBodyStubs {\n' +
-                                    '\n'.join(members[n] for n in sorted(members)) + '\n}', encoding='utf-8')
-            merged_files.append(merged_stubs)
+        merged_files, _ = merged_sources(base_files + derived_files, tmp)
         merged = compile_unit(tmp / 'merged-control.dll', merged_files)
         base_dll = tmp / (base.name + '.dll')
         first = compile_unit(base_dll, base_files)
@@ -84,9 +63,12 @@ if __name__ == '__main__':
     ap.add_argument('--scope', default='.', help='optional source subdirectory of the derived image')
     ap.add_argument('--report', type=Path, required=True)
     args = ap.parse_args()
+    check_destinations((p for root in (args.base, args.derived) for p in Path(root).rglob('*.cs')),
+                       [args.report])
     report = check_boundary(args.base, args.derived, args.scope)
     args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    with args.report.open('x', encoding='utf-8') as stream:
+        stream.write(json.dumps(report, indent=2) + '\n')
     for phase in ('merged_control', 'base_reference', 'derived_reference'):
         stage = report[phase]
         print(phase, 'skipped' if stage is None else f"exit={stage['exit_code']} {stage['errors_by_code']}")

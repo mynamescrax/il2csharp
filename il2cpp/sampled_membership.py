@@ -3,7 +3,7 @@
 A comparer may mutate the owner's dictionary field. The miss arm reloads
 that field before allocating a value instead of adding to the queried map.
 """
-from il2cpp.array_origin import _graph,_definitions
+from il2cpp.array_origin import _graph
 from il2cpp.awaiter import _object_new_abi
 from il2cpp.closed_class_read import _class_entry
 from il2cpp.closed_lookup import _receiver
@@ -15,7 +15,7 @@ from il2cpp.string_ratio import _parameter
 from il2cpp.sret_copy import _own_field
 from il2cpp.text import sdisp
 if HAVE_ICED:
-    from iced_x86 import Mnemonic as M,Register as R,RegisterExt as RX,OpKind as K
+    from iced_x86 import Mnemonic as M, Register as R, RegisterExt as RX
     from il2cpp.array_origin import _SAVED
 
 

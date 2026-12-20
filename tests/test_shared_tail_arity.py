@@ -211,9 +211,7 @@ def _tail_lifter(regs):
     lift.dry = False
     lift.asm_comments = False
     lift.rt_names = {}
-    lift._twin_cache = {}
-    lift._cls_init_export = None
-    lift.rt_wbarrier = {}
+    lift.rt_wbarrier = set()
     lift.rt_init_meta = None
     lift.rethrow_va = None
     lift.raise_va = None

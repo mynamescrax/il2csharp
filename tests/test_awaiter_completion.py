@@ -70,7 +70,7 @@ def test_native_forwarder_reads_task_and_returns_its_bool(change):
 
 
 def builder_borrow(*, home='30', op='05', state_reg='c6', inst_awaiter=3, byref=True,
-                   target_matches=True, conflict=False, barrier_ok=True, class_ok=True):
+                   target_matches=True, conflict=False, barrier_ok=True, class_ok=True, managed=False):
     # Nonvolatile RSI has a merged name. Distinct type, method and code
     # addresses force the proof to use the actual MethodRef registration.
     ins = block('c70601000000 488b442430 48894618 488d4e18 31d2 e800010000 '
@@ -95,9 +95,12 @@ def builder_borrow(*, home='30', op='05', state_reg='c6', inst_awaiter=3, byref=
             typedef_full=lambda _: 'System.Runtime.CompilerServices.AsyncTaskMethodBuilder',
             _method_spec_type_args=lambda _: ((inst_awaiter,0x11<<16),(9,0x11<<16)),
             instance_field_chain=lambda _: {0x28:('<>u__1',0),0x18:('<>t__builder',1)})
+    if managed:
+        il.addr_candidates = {ins[9].near_branch_target: [('method', 0)]}
     base = Expr('v12',(9,0x12<<16),'?')
     lift = NS(il=il,regs={'RSI':base},_blocks=blocks,_current_td=NS(index=9,is_valuetype=True),
               rt_wbarrier={ins[5].near_branch_target} if barrier_ok else set(),
+              rt_names={ins[9].near_branch_target:'il2cpp_runtime_class_init'},
               _call_name=lambda addr:'il2cpp_runtime_class_init' if addr==ins[9].near_branch_target else '')
     got = _saved_awaiter(lift, slow, 0x30, 3)
     assert lift.regs['RSI'] is base and base.text == 'v12'
@@ -110,12 +113,13 @@ def test_type_from_registered_builder_borrow():
 
 @pytest.mark.parametrize('changes', [dict(home='38'), dict(state_reg='c7'), dict(op='04'), dict(byref=False),
                                      dict(inst_awaiter=4), dict(target_matches=False), dict(conflict=True),
-                                     dict(barrier_ok=False), dict(class_ok=False)])
+                                     dict(barrier_ok=False), dict(class_ok=False), dict(managed=True)])
 def test_builder_witness_must_describe_this_exact_borrow(changes):
     assert not builder_borrow(**changes)
 
 
-@pytest.mark.parametrize('change', ['none', 'dword store', 'other slot', 'extra predecessor', 'wrong klass', 'wrong guard'])
+@pytest.mark.parametrize('change', ['none', 'dword store', 'other slot', 'extra predecessor', 'wrong klass', 'wrong guard',
+                                    'result helper', 'name only'])
 def test_byte_home_matches_the_guarded_yield_receiver(change):
     store = '89442430' if change == 'dword store' else '88442430'
     home = '38' if change == 'other slot' else '30'
@@ -125,7 +129,10 @@ def test_byte_home_matches_the_guarded_yield_receiver(change):
     before = NS(bid=0,insns=ins[:5]); cold = NS(bid=1,insns=ins[5:6],preds=[0]);
     check = NS(bid=2,insns=ins[6:],preds=[0,1,3] if change=='extra predecessor' else [0,1])
     klass = (0x11, 8 if change == 'wrong klass' else 2, 0)
+    target = ins[5].near_branch_target
     lift = NS(_blocks=[before,cold,check],_call_name=lambda _: 'il2cpp_runtime_class_init',
+              rt_names={} if change=='name only' else {target:'il2cpp_runtime_class_init'},
+              rt_class_result={target} if change=='result helper' else set(),
               il=NS(decode_slot=lambda _: {'kind':1,'type':klass}, _closed_type_key=lambda t:t))
     got = _yield_home(lift, check, ins[-3].ip, 2)
     assert got == ((0x30,ins[-1].near_branch_target) if change=='none' else None)
@@ -236,7 +243,8 @@ def alloc_liveness(monkeypatch, *, change=None, use=''):
     before = bytes.fromhex(use + ' 488b0d00100000')
     code = before + b'\xe8' + pack('<i', alloc - (start+len(before)+5)) + bytes.fromhex('488bc8 c3')
     insts = list(Decoder(64, code, ip=start))
-    data = {alloc:b'\xe9' + pack('<i', core - (alloc+5)),
+    data = {core: b'' if change == 'missing core' else bytes.fromhex('4883ec28'),
+            alloc:b'\xe9' + pack('<i', core - (alloc+5)),
             export:bytes.fromhex('4883ec28 e8') + pack('<i', core + (change=='different core') - (export+9)) +
                    bytes.fromhex('eb02 33c0 4883c428 c3')}
     if change == 'transforms arguments':
@@ -257,7 +265,7 @@ def test_allocator_with_exported_core_defines_a_new_result(monkeypatch):
     assert alloc_liveness(monkeypatch)
 
 
-@pytest.mark.parametrize('change', ['different core','transforms arguments','not a forwarder','name only'])
+@pytest.mark.parametrize('change', ['different core','transforms arguments','not a forwarder','name only','missing core'])
 def test_allocator_label_does_not_prove_the_wrapper_abi(monkeypatch, change):
     assert not alloc_liveness(monkeypatch,change=change)
 

@@ -79,58 +79,13 @@ def _home(seq, frame, addr, store):
     return True
 
 
-def _lookup_cells(il):
-    """BSS class rows have no on-disk type token. Require an actual call to
-    the exported class lookup, with exact namespace/name RIP operands, and
-    a single direct register store to the cell in the image."""
-    cache = il.__dict__.get('_boxed_int_lookup_cells')
-    if cache is not None:
-        return cache
-    b = il.bin; accepted = set(); lookup = [v for v,n in b.exports.items() if n == 'il2cpp_class_from_name']
-    if len(lookup) == 1:
-        from bisect import bisect_right
-        from iced_x86 import Decoder, FlowControl as F
-        targets = {lookup[0]}
-        code = b.read(lookup[0],5) or b''
-        if code[:1] == b'\xe9' and len(code) == 5:
-            targets.add(lookup[0]+5+int.from_bytes(code[1:],'little',signed=True))
-        seen = set(); conflicts = set()
-        for sec in b.sections:
-            if not sec.is_exec:continue
-            data = b.read(sec.addr,min(sec.size,sec.rawsize)) or b''
-            for rex in (0x48,0x4c):
-                for reg in range(8):
-                    pat = bytes((rex,0x89,5|(reg<<3))); p = data.find(pat)
-                    while p >= 0:
-                        n = p; p = data.find(pat,p+1)
-                        if n+7>len(data):continue
-                        cell = sec.addr+n+7+int.from_bytes(data[n+3:n+7],'little',signed=True)
-                        usage = getattr(il,'bss_usage_map',{}).get(cell)
-                        if not usage or usage.get('text')!='typeof(int)' or usage.get('kind')!=2:continue
-                        if cell in seen:conflicts.add(cell);continue
-                        seen.add(cell)
-                        if (n<26 or pat!=b'\x48\x89\x05' or data[n-26:n-23]!=b'\x4c\x8d\x05' or
-                                data[n-19:n-16]!=b'\x48\x8d\x15' or data[n-12:n-9]!=b'\x48\x8b\x0d' or data[n-5]!=0xe8):continue
-                        first=sec.addr+n-26; site=sec.addr+n; idx=bisect_right(il._starts,first)-1
-                        if idx < 0:continue
-                        lo,hi=il.func_ranges[idx]
-                        if not lo<=first<site+7<=hi or hi-lo>0x8000:continue
-                        ins=list(Decoder(64,b.read(lo,hi-lo) or b'',ip=lo)); seq=[i for i in ins if first<=i.ip<=site]
-                        if len(seq)!=5 or seq[0].ip!=first or seq[-1].ip!=site or any(i.is_invalid for i in seq):continue
-                        if any(i.flow_control in (F.UNCONDITIONAL_BRANCH,F.CONDITIONAL_BRANCH) and
-                               first<i.near_branch_target<=site for i in ins):continue
-                        a,ns,_,call,store=seq
-                        if (call.near_branch_target in targets and store.ip_rel_memory_address==cell and
-                                b.cstr(a.ip_rel_memory_address,32)=='Int32' and b.cstr(ns.ip_rel_memory_address,32)=='System'):
-                            accepted.add(cell)
-        accepted.difference_update(conflicts)
-    il._boxed_int_lookup_cells = frozenset(accepted)
-    return il._boxed_int_lookup_cells
-
 def _boxed_int(il, klass):
-    if il.bin.va2off(klass.ip_rel_memory_address) is None and klass.ip_rel_memory_address not in _lookup_cells(il):return False
+    cell = klass.ip_rel_memory_address
+    if il.bin.va2off(cell) is None and (cell not in il.bss_usage_map or
+            not il.bin.unique_export('il2cpp_class_from_name')):
+        return False
     slot = il.decode_slot(klass.ip_rel_memory_address) or {};td = slot.get('td')
-    if slot.get('kind') not in (1,2) or not isinstance(td,int) or not 0 <= td < len(il.meta.typedefs):return False
+    if slot.get('kind') != 1 or not isinstance(td,int) or not 0 <= td < len(il.meta.typedefs):return False
     row = il.meta.typedefs[td]
     return ((row.namespace,row.name)==('System','Int32') and row.is_valuetype and not row.is_enum and
             il.value_type_size(td)==4 and 0 <= row.byval < len(il.types) and il._closed_type_key(il.types[row.byval])==(8,0))

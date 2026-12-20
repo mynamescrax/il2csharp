@@ -6,6 +6,7 @@ are observable; the two private copies cannot acquire a different lifetime.
 """
 from bisect import bisect_right
 from struct import pack
+from il2cpp.initguard import class_flag
 from il2cpp.array_origin import _graph
 from il2cpp.awaiter import _spec_entry
 from il2cpp.csharp import declares_member_name,source_field_name
@@ -18,7 +19,7 @@ from il2cpp.readonly_sret import static_value_alias,_static_read
 from il2cpp.shared_field import reference_field_at
 from il2cpp.stack_local_frame import _saves,_epilogue,_slot_move
 from il2cpp.text import sdisp
-from il2cpp.x64 import KLASS_STATIC_FIELDS,KLASS_INITIALIZED
+from il2cpp.x64 import KLASS_STATIC_FIELDS, direct_entry
 
 if HAVE_ICED:
     from iced_x86 import Decoder,Mnemonic as M,OpKind as K,Register as R,RegisterExt as RX,MemorySizeExt as MS
@@ -140,12 +141,9 @@ def _ref_getter(lift,call,recvty,rt):
 
 
 def _class_init(il,target):
-    b=il.bin;exports=[a for a,n in b.exports.items() if n=='il2cpp_runtime_class_init']
-    if len(exports)!=1:return False
-    def final(p):
-        raw=b.read(p,5) if b.is_exec_va(p) else None
-        return p+5+int.from_bytes(raw[1:],'little',signed=True) if raw and len(raw)==5 and raw[0]==0xe9 else p
-    return b.is_exec_va(target) and final(target)==final(exports[0])
+    b = il.bin
+    core = direct_entry(b, b.unique_export('il2cpp_runtime_class_init'))
+    return core is not None and direct_entry(b, target) == core
 
 
 def closed_factory(lift,m,td,blocks,s,pads):
@@ -209,7 +207,7 @@ def closed_factory(lift,m,td,blocks,s,pads):
                 if (not i.is_call_near or not _class_init(il,i.near_branch_target) or
                         regs.get(R.RCX)!=('klass',f.declaring,guard_slot)):return None
                 lines.append(f'global::System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(global::{decl}).TypeHandle);');clobber();class_init=True;guard_at=None;continue
-        if op==M.CMP and i.op0_kind==K.MEMORY and i.memory_base==R.RCX and off==KLASS_INITIALIZED and MS.size(i.memory_size)==4 and i.op1_kind==K.IMMEDIATE8TO32 and not i.immediate8to32:
+        if class_flag(il, i) and i.op1_kind==K.IMMEDIATE8TO32 and not i.immediate8to32:
             if not base or base[:2]!=('klass',f.declaring) or class_init or stages not in ([0,1,2],[0,3,1,2]):return None
             guard_slot=base[2];guard_at=n;continue
         if op==M.TEST and a==b==R.RAX and reg(a) and reg(a)[0]=='ref' and reg(a)[1]=='component':

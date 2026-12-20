@@ -1,24 +1,36 @@
+import operator
+
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.cfg import LBL, _ELSEIF_CMP_RX, _ITF_CALL_RX, _ITF_SLOT_RX, _ITF_TYPEOF_RX, _LOOP_HDR_RX, _can_fall, _construct_arms, _falls_to, _header_idx, _hoist_point, _match_brace, _split_args
+from il2cpp.cfg import LBL, _ends_flow, _ITF_CALL_RX, _ITF_SLOT_RX, _ITF_TYPEOF_RX, _LOOP_HDR_RX, _can_fall, _construct_arms, _falls_to, _header_idx, _hoist_point, _match_brace, _split_args
 from il2cpp.expr import _recv_fold, _recv_shaped
 from il2cpp.metadata import source_params
+from il2cpp.runtime.meta import meta_lit_repr
 from il2cpp.names import safe_ident
+from il2cpp.text import _outer_parens, mask_literals, sub_code
 
 class _FlowMixin:
-    def _resolve_labels(self, lines: List[str]) -> List[str]:
-        """Turn provisional label markers into real labels, and drop every label
-        (marker or already resolved) that nothing jumps to."""
+    _GOTO_RX = re.compile(r'^goto (L_[0-9a-fA-F]+);$')
+
+    @staticmethod
+    def _used_labels(lines):
         used = set()
+        comment = False
         for st in lines:
-            if 'goto L_' in st:
-                used.update(re.findall(r'goto (L_[0-9a-f]+);', st))
+            if comment or 'goto L_' in st or '/*' in st:
+                code, comment = mask_literals(st, comment)
+                used.update(re.findall(r'\bgoto (L_[0-9a-fA-F]+);', code))
+        return used
+
+    def _resolve_labels(self, lines: List[str]) -> List[str]:
+        """Keep only the provisional or resolved labels targeted by a jump."""
+        used = self._used_labels(lines)
         out = []
-        for i, st in enumerate(lines):
+        for st in lines:
             s = st.strip()
             lab = None
             if s.startswith(LBL) and s.endswith(':'):
                 lab = s[len(LBL):-1]
-            elif re.match(r'^L_[0-9a-f]+:$', s):
+            elif s.startswith('L_') and re.fullmatch(r'L_[0-9a-fA-F]+:', s):
                 lab = s[:-1]
             if lab is not None:
                 if lab in used:
@@ -58,7 +70,7 @@ class _FlowMixin:
                     b = self._GOTO_RX.match(st(i + 6) or '')
                     if a and b:
                         after = st(nxt_real(i + 8))
-                        if a.group(1) == b.group(1):
+                        if a.group(1) == b.group(1) and self._discardable(mask_literals(s[4:-1], False)[0]):
                             lines[i] = 'goto %s;' % a.group(1)
                             drop.update(range(i + 1, i + 8))
                             i += 8
@@ -76,7 +88,7 @@ class _FlowMixin:
                 # if (c) { goto L; } directly in front of L:
                 if s.startswith('if (') and st(i + 1) == '{' and st(i + 3) == '}':
                     a = self._GOTO_RX.match(st(i + 2) or '')
-                    if a and not self._IMPURE.search(s[4:-1]) \
+                    if a and self._discardable(mask_literals(s[4:-1], False)[0]) \
                             and st(nxt_real(i + 4)) == a.group(1) + ':':
                         drop.update(range(i, i + 4))
                         i += 4
@@ -94,43 +106,12 @@ class _FlowMixin:
             lines = [l for k, l in enumerate(lines) if k not in drop]
         return lines
 
-    def _drop_redundant_gotos(self, lines: List[str]) -> List[str]:
-        """`goto L_x;` immediately followed by `L_x:` is just fallthrough."""
-        out = []
-        for i, st in enumerate(lines):
-            m = re.match(r'^goto (L_[0-9a-f]+);$', st.strip())
-            if m:
-                j = i + 1
-                while j < len(lines) and not lines[j].strip():
-                    j += 1
-                if j < len(lines) and lines[j].strip() == m.group(1) + ':':
-                    continue
-            out.append(st)
-        return out
-
     def _elseif_flatten(self, lines: List[str]) -> List[str]:
         """Flatten a right-nested if/else compare chain into a flat
         else-if chain (todo lead 2). See this patch's module docstring
         for the two cases and why each is a pure boolean identity --
         no data-flow or CFG reasoning needed, unlike lead 1a's hoist/
         duplicate work on the same source shape."""
-        NEG = {'!=': '==', '==': '!='}
-
-        def negate(cond):
-            if cond.count('!=') + cond.count('==') == 1 \
-                    and '&&' not in cond and '||' not in cond:
-                m = _ELSEIF_CMP_RX.match(cond)
-                if m:
-                    lhs, op, rhs = m.groups()
-                    if lhs.count('(') == lhs.count(')') \
-                            and rhs.count('(') == rhs.count(')'):
-                        return '%s %s %s' % (lhs.strip(), NEG[op], rhs.strip())
-            if cond.startswith('!(') and cond.endswith(')'):
-                return cond[2:-1].strip()
-            if cond.startswith('!'):
-                return cond[1:].strip()
-            return '!(%s)' % cond
-
         def wholly_empty(lo, hi):
             """No non-blank line at all in lines[lo:hi] -- the
             shape _render's own empty-if/else collapse expects to
@@ -203,7 +184,7 @@ class _FlowMixin:
                 if true_lone and not false_lone \
                         and not wholly_empty(f_open + 1, f_close):
                     tcond_i, t_if_open, tend = true_lone
-                    newcond = negate(s[4:-1].strip())
+                    newcond = self._simplify_cond('!(%s)' % s[4:-1].strip())
                     lines = (lines[:i]
                              + ['if (%s)' % newcond, '{']
                              + lines[f_open + 1:f_close]
@@ -250,173 +231,94 @@ class _FlowMixin:
         if not last or not self._SWITCH_FLOW_RX.match(last):
             out.append(indent + '        break;')
 
-    _SWITCH_SUBJ_RX = re.compile(r'^[A-Za-z_@][\w@]*(?:\.[A-Za-z_@][\w@]*)*$')
-    _SWITCH_CONST_RX = re.compile(
-        r"^(?:-?0[xX][0-9a-fA-F]+[uUlL]*|-?\d+[uUlL]*|'(?:\\.|[^'\\])')$")
-    _SWITCH_CMP_RX = re.compile(r'^(.+?)\s*==\s*(.+)$')
-    _SWITCH_GOTO_RX = re.compile(r'(?<![\w.])goto\b')
-    _SWITCH_LBL_RX = re.compile(r'^L_[0-9a-fA-F]+:')
-    _SWITCH_BREAK_RX = re.compile(r'(?<![\w.])break\s*;')
+    _SWITCH_TEST = re.compile(
+        r"(else )?if \((@?[A-Za-z_]\w*)\s*==\s*"
+        r"(-?(?:0[xX][\da-fA-F]+|\d+)(?:[uU][lL]?|[lL][uU]?)?|'(?:\\u[\da-fA-F]{4}|\\.|[^'\\])')\)")
+    _CASE_HAZARD = re.compile(r'(?<![\w.])(?:break\s*;|goto\b)|^\s*L_[\da-fA-F]+:', re.M)
+
+    @staticmethod
+    def _skip_blanks(lines, pos):
+        while pos < len(lines) and not lines[pos].strip():
+            pos += 1
+        return pos
+
+    def _case_value(self, literal):
+        """Compare code-unit values, including differently spelled integer labels."""
+        if literal.startswith("'"):
+            char = self._hash_unescape(literal[1:-1])
+            return ord(char) if char and len(char) == 1 and ord(char) <= 0xffff else None
+        digits = literal.rstrip('uUlL')
+        if len(digits) > 24:
+            return None
+        return int(digits, 16 if 'x' in digits.lower() else 10)
+
+    def _switch_arms(self, lines, pos):
+        subject, values, arms = None, set(), []
+        while pos < len(lines):
+            head = lines[pos].strip()
+            if arms and head == 'else':
+                label = None
+            else:
+                match = self._SWITCH_TEST.fullmatch(head)
+                if not match or bool(match[1]) != bool(arms):
+                    return None
+                label = match[3]
+                key = self._case_value(label)
+                if key is None or key in values or subject and subject != match[2]:
+                    return None
+                subject = match[2]
+                values.add(key)
+            start = self._skip_blanks(lines, pos + 1)
+            if start >= len(lines) or lines[start].strip() != '{':
+                return None
+            stop = _match_brace(lines, start)
+            if stop < 0:
+                return None
+            # This includes the default arm. A loop break would bind to
+            # the new switch; a jump into a case would lose its label.
+            code, comment = mask_literals('\n'.join(lines[start+1:stop]), False)
+            if comment or self._CASE_HAZARD.search(code):
+                return None
+            arms.append((label, start + 1, stop))
+            pos = self._skip_blanks(lines, stop + 1)
+            if label is None or pos == len(lines) or not lines[pos].strip().startswith('else'):
+                break
+        return (subject, arms, pos) if len(values) >= 3 else None
 
     def _switch_synth(self, lines: List[str]) -> List[str]:
-        """Synthesize a real C# `switch` from a flat same-subject
-        ==-constant else-if chain (todo lead 2's second half, batch
-        50-sized: work/census_b50_switch.py found 314 clean chains at
-        the b71 shape, 227 of them 2-arm -- those stay if/else -- and
-        ~90 at 3+ arms). Runs right after _elseif_flatten, whose flat
-        output shape IS the input, so the census's hazards are the
-        actual hazards (new.md section 4: measure a rule against what
-        ENTERS the pass). The rewrite is a pure boolean identity:
-        the chain tests one subject against distinct constants in
-        order with a final default, which is exactly switch
-        semantics -- EXCEPT for evaluation count (switch evaluates
-        the subject once), which is why the subject must be a pure
-        dotted-identifier path (decompiled property reads render as
-        getter CALLS, so a dotted path here is a field read). A
-        `break;` in an arm would newly bind to the synthesized
-        switch (a loop's break changes meaning); goto/label in an
-        arm and duplicate case values reject the whole chain; case
-        labels must be int/hex/char literals (C# forbids float
-        switch). Nothing after this pass re-flattens switches:
-        _switch_to_if (the <=2-case inverse) ran earlier, and only
-        _drop_dead_lastdef + _render follow."""
-        n = len(lines)
-        out: List[str] = []
-        i = 0
-        while i < n:
-            s = lines[i].strip()
-            if not (s.startswith('if (') and s.endswith(')')):
-                out.append(lines[i])
-                i += 1
-                continue
-            cond = s[4:-1].strip()
-            cm = self._SWITCH_CMP_RX.match(cond)
-            if not cm:
-                out.append(lines[i])
-                i += 1
-                continue
-            subj = cm.group(1).strip()
-            c0 = cm.group(2).strip()
-            if not self._SWITCH_SUBJ_RX.match(subj) \
-                    or not self._SWITCH_CONST_RX.match(c0):
+        """A switch evaluates its subject once. Only compare bare locals and parameters."""
+        out, i = [], 0
+        while i < len(lines):
+            head = lines[i].strip()
+            chain = self._switch_arms(lines, i) if head.startswith('if (') and '==' in head else None
+            if not chain:
                 out.append(lines[i])
                 i += 1
                 continue
             indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-            j = i + 1
-            while j < n and not lines[j].strip():
-                j += 1
-            if j >= n or lines[j].strip() != '{':
-                out.append(lines[i])
-                i += 1
-                continue
-            # parse the flat chain: arms = (const, body_lo, body_hi)
-            arms = []
-            consts = set()
-            els_body = None
-            okchain = True
-            cur_const = c0
-            pos = j
-            nxt = j
-            while True:
-                close = _match_brace(lines, pos)
-                if close is None:
-                    okchain = False
-                    break
-                body = lines[pos + 1:close]
-                bad = False
-                for bl in body:
-                    t = bl.strip()
-                    if not t:
-                        continue
-                    if self._SWITCH_BREAK_RX.search(t) \
-                            or self._SWITCH_GOTO_RX.search(t) \
-                            or self._SWITCH_LBL_RX.match(t):
-                        bad = True
-                        break
-                if bad or cur_const in consts:
-                    okchain = False
-                    break
-                consts.add(cur_const)
-                arms.append((cur_const, pos + 1, close))
-                nxt = close + 1
-                while nxt < n and not lines[nxt].strip():
-                    nxt += 1
-                if nxt >= n:
-                    break
-                t = lines[nxt].strip()
-                if t == 'else':
-                    k = nxt + 1
-                    while k < n and not lines[k].strip():
-                        k += 1
-                    if k >= n or lines[k].strip() != '{':
-                        okchain = False
-                        break
-                    dclose = _match_brace(lines, k)
-                    if dclose is None:
-                        okchain = False
-                        break
-                    els_body = (k + 1, dclose)
-                    nxt = dclose + 1
-                    break
-                if t.startswith('else if (') and t.endswith(')'):
-                    cnd = t[9:-1].strip()
-                    cmm = self._SWITCH_CMP_RX.match(cnd)
-                    if not cmm:
-                        okchain = False
-                        break
-                    s2 = cmm.group(1).strip()
-                    if s2 != subj \
-                            or not self._SWITCH_CONST_RX.match(cmm.group(2).strip()):
-                        okchain = False
-                        break
-                    k = nxt + 1
-                    while k < n and not lines[k].strip():
-                        k += 1
-                    if k >= n or lines[k].strip() != '{':
-                        okchain = False
-                        break
-                    cur_const = cmm.group(2).strip()
-                    pos = k
-                    continue
-                break
-            if not okchain or len(arms) < 3:
-                out.append(lines[i])
-                i += 1
-                continue
-            out.append(indent + 'switch (%s)' % subj)
-            out.append(indent + '{')
-            for cst, lo, hi in arms:
-                out.append(indent + '    case %s:' % cst)
+            subject, arms, i = chain
+            out.extend([indent + 'switch (%s)' % subject, indent + '{'])
+            for label, lo, hi in arms:
+                out.append(indent + ('    case %s:' % label if label is not None else '    default:'))
                 out.append(indent + '    {')
                 self._emit_case_body(out, lines, lo, hi, indent)
                 out.append(indent + '    }')
-            if els_body is not None:
-                out.append(indent + '    default:')
-                out.append(indent + '    {')
-                self._emit_case_body(out, lines, els_body[0], els_body[1], indent)
-                out.append(indent + '    }')
             out.append(indent + '}')
-            i = nxt
         return out
 
-    _HASH_DEF_RX = re.compile(r'^uint (\w+) = (?:\(uint\))?(.+);$')
-    _HASH_CALL_RX = re.compile(r'^(.+)\(([^()]*)\)$')
-    _HASH_SUB_RX = re.compile(r'^[A-Za-z_]\w*$')
-    _HASH_LIT_RX = re.compile(r'^"((?:\\.|[^"\\])*)"$')
-    _HASH_ARG_RX = re.compile(r'^(\w+)\s*,\s*(.+?)\s*$')
-    _HASH_EQUALS_RX = re.compile(r'^(?:[\w.]*\.)?Equals$')
-    _HASH_OPEQ_RX = re.compile(r'^(?:[\w.]*\.)?op_Equality$')
-    _HASH_NAME_RX = re.compile(r'^(?:[\w.<>]*\.)?ComputeStringHash$')
-    _HASH_SUBVA_RX = re.compile(r'^sub_([0-9a-f]+)')
-    _HASH_IF_RX = re.compile(r'^if \((\w+)\s*(<=|<|==|!=|>=|>)\s*(\d+)\s*\)$')
-    _HASH_DECL_RX = re.compile(r'^(?:object|string) (\w+) = (.*?);$')
-    _HASH_SWITCH_RX = re.compile(r'^\s*switch\b')
+    _HASH_DEF_RX = re.compile(r'uint (\w+) = (?:\(uint\))?(.+)\(([A-Za-z_]\w*)\);')
+    _HASH_CALL_RX = re.compile(r'(.+?)\((\w+)\s*,\s*(.+?)\)')
+    _HASH_LIT_RX = re.compile(r'"((?:\\.|[^"\\])*)"')
+    _HASH_SUBVA_RX = re.compile(r'sub_([0-9a-f]+)(?:/\*shared body, \d+ candidates\*/)?')
+    _HASH_IF_RX = re.compile(r'(?:else )?if \((\w+)\s*(<=|<|==|!=|>=|>)\s*(\d{1,10})\s*\)')
+    _HASH_DECL_RX = re.compile(r'(?:object|string|bool) (\w+) = (.+);')
+    _HASH_COMPARE = {'==': operator.eq, '!=': operator.ne, '<': operator.lt,
+                     '>': operator.gt, '<=': operator.le, '>=': operator.ge}
 
     @staticmethod
     def _hash_fnv1a(s):
         h = 2166136261
-        b = s.encode('utf-16-le')
+        b = s.encode('utf-16-le', errors='surrogatepass')
         for i in range(0, len(b), 2):
             h = ((h ^ (b[i] | (b[i + 1] << 8))) * 16777619) & 0xFFFFFFFF
         return h
@@ -452,451 +354,174 @@ class _FlowMixin:
                 return None
         return ''.join(out)
 
-    @staticmethod
-    def _hash_escape(s):
-        out = []
-        for c in s:
-            o = ord(c)
-            if c == '\\':
-                out.append('\\\\')
-            elif c == '"':
-                out.append('\\"')
-            elif c == '\n':
-                out.append('\\n')
-            elif c == '\r':
-                out.append('\\r')
-            elif c == '\t':
-                out.append('\\t')
-            elif 32 <= o < 127:
-                out.append(c)
-            else:
-                out.append('\\u%04x' % o)
-        return ''.join(out)
-
-    def _hash_callee_names(self, callee):
-        """Method names for a call text, or None when unresolvable."""
-        m = self._HASH_SUBVA_RX.match(callee)
-        if m:
-            try:
-                cands = (getattr(self.L.il, 'addr_candidates', None) or {}).get(int(m.group(1), 16))
-                if not cands:
-                    return None
-                names = []
-                for kind, idx in cands:
-                    if kind != 'method':
-                        return None
-                    names.append(self.L.meta.methods[idx].name)
-                return names
-            except Exception:
-                return None
-        return [callee]
-
-    def _hash_is_hashcall(self, callee):
-        if self._HASH_NAME_RX.match(callee):
-            return True
-        if not self._HASH_SUBVA_RX.match(callee):
-            return False
-        names = self._hash_callee_names(callee)
-        return names is not None and len(names) > 0 \
-            and all(n == 'ComputeStringHash' for n in names)
-
-    def _hash_is_equalscall(self, callee):
-        if self._HASH_EQUALS_RX.match(callee) or self._HASH_OPEQ_RX.match(callee):
-            return True
-        if not self._HASH_SUBVA_RX.match(callee):
-            return False
-        names = self._hash_callee_names(callee)
-        if names is None or not names:
-            return False
-        if not all(n in ('Equals', 'op_Equality') for n in names):
-            return False
-        try:
-            tds = set()
-            for kind, idx in (getattr(self.L.il, 'addr_candidates', None) or {}).get(
-                    int(self._HASH_SUBVA_RX.match(callee).group(1), 16)) or []:
-                if kind != 'method':
-                    return False
-                tds.add(self.L.meta.methods[idx].declaring)
-            if len(tds) != 1:
+    def _hash_callee(self, callee, *, equality=False):
+        """A user-defined Equals or ComputeStringHash can have arbitrary effects."""
+        names = ('Equals', 'op_Equality') if equality else ('ComputeStringHash',)
+        owners = ('System.String', 'string') if equality else ('<PrivateImplementationDetails>',)
+        token = self._HASH_SUBVA_RX.fullmatch(callee)
+        if not token:
+            owner, _, name = callee.rpartition('.')
+            return name in names and owner in owners
+        il = getattr(self.L, 'il', None)
+        candidates = getattr(il, 'addr_candidates', {}).get(int(token[1], 16))
+        for kind, index in candidates or ():
+            if kind != 'method' or not 0 <= index < len(il.meta.methods):
                 return False
-            td = self.L.meta.typedefs[next(iter(tds))]
-            return td.name == 'String'
-        except Exception:
-            return False
+            method = il.meta.methods[index]
+            if (not method.is_static or method.name not in names or not 0 <= method.declaring < len(il.meta.typedefs)
+                    or il.typedef_full(method.declaring) not in owners
+                    or not 0 <= method.return_type < len(il.types)
+                    or il._type_enum(il.types[method.return_type]) != (2 if equality else 9)):
+                return False
+            params = il.meta.method_params(method)
+            if (len(params) != method.param_count or len(params) != (2 if equality else 1) or
+                    any(not 0 <= p.type < len(il.types) or il._closed_type_key(il.types[p.type]) != (14, 0)
+                        for p in params)):
+                return False
+        return bool(candidates)
 
-    def _hash_confirm(self, lines, lo, hi, H, S, eq, jumped):
-        """[(literal, body_lo, body_hi)] for one dispatch arm, [] for
-        an empty arm, 'nested' for a lone nested H-test, else None."""
-        idx = [i for i in range(lo, hi) if lines[i].strip()]
-        if not idx:
-            return []
-        n = len(lines)
-        fpos = None
-        felse = None
-        for p in idx:
-            t = lines[p].strip()
-            if not (t.startswith('if (') and t.endswith(')')):
-                continue
-            hm = self._HASH_IF_RX.match(t)
-            if hm and hm.group(1) == H:
-                if p == idx[0]:
-                    return 'nested'
-                return None
-            q = p + 1
-            while q < n and not lines[q].strip():
-                q += 1
-            if q >= n or lines[q].strip() != '{':
-                continue
-            bc = _match_brace(lines, q)
-            if bc < 0:
-                continue
-            e2 = bc + 1
-            while e2 < n and not lines[e2].strip():
-                e2 += 1
-            if e2 < n and lines[e2].strip() == 'else':
-                k2 = e2 + 1
-                while k2 < n and not lines[k2].strip():
-                    k2 += 1
-                if k2 >= n or lines[k2].strip() != '{':
-                    continue
-                ec2 = _match_brace(lines, k2)
-                if ec2 < 0:
-                    continue
-                if ec2 == idx[-1]:
-                    fpos = p
-                    felse = (k2 + 1, ec2)
-                    break
-            elif bc == idx[-1]:
-                fpos = p
+    def _hash_confirm(self, lines, start, end, subject, wanted):
+        """Check a literal equality and every declaration the rewrite removes."""
+        pos, defined = start, {}
+        while pos < end:
+            match = self._HASH_DECL_RX.fullmatch(lines[pos].strip())
+            if not match:
                 break
-        if fpos is None:
+            if match[1] in defined or match[1] == subject:
+                return None
+            defined[match[1]] = match[2]
+            pos = self._skip_blanks(lines, pos + 1)
+        if pos >= end:
             return None
-        defined = {}
-        for j in idx:
-            if j >= fpos:
-                break
-            tj = lines[j].strip()
-            lm2 = re.match(r'^L_([0-9a-fA-F]+):$', tj)
-            if lm2:
-                if lm2.group(1) in jumped:
-                    return None
-                continue
-            dm = self._HASH_DECL_RX.match(tj)
-            if not dm:
-                return None
-            defined[dm.group(1)] = dm.group(2).strip()
-        first = lines[fpos].strip()
-        cond = first[4:-1].strip()
-        q0 = fpos + 1
-        while q0 < n and not lines[q0].strip():
-            q0 += 1
-        fb = _match_brace(lines, q0)
-        neg = False
-        if cond.startswith('!'):
-            rest = cond[1:].strip()
-            if len(rest) >= 2 and rest.startswith('(') and rest.endswith(')'):
-                depth = 0
-                ok = True
-                for ch in rest[1:-1]:
-                    if ch == '(':
-                        depth += 1
-                    elif ch == ')':
-                        depth -= 1
-                        if depth < 0:
-                            ok = False
-                            break
-                if not ok or depth != 0:
-                    return None
-                rest = rest[1:-1].strip()
-            cond = rest
-            neg = True
-        if neg:
-            if felse is None:
-                return None
-            if any(lines[i].strip() for i in range(q0 + 1, fb)):
-                return None
-            body_span = felse
-        else:
-            if felse is not None:
-                return None
-            body_span = (q0 + 1, fb)
-        lits = set()
-        parts = cond.split('==')
-        if len(parts) == 2 and parts[0].strip() == S and fpos == idx[0]:
-            lm = self._HASH_LIT_RX.match(parts[1].strip())
-            if not lm:
-                return None
-            lit = self._hash_unescape(lm.group(1))
-            if lit is None:
-                return None
-            lits.add(lit)
-        else:
-            callrhs = None
-            fm = re.match(r'^(?:\(bool\))?(\w+)$', cond)
-            if fm and self._HASH_SUB_RX.match(fm.group(1)) and fm.group(1) != S:
-                v = fm.group(1)
-                if v not in defined:
-                    return None
-                callrhs = defined[v]
-            else:
-                dm2 = re.match(r'^(?:\(bool\))?(.+)$', cond)
-                inner = dm2.group(1).strip() if dm2 else None
-                cm0 = self._HASH_CALL_RX.match(inner) if inner else None
-                if not cm0 or not self._hash_is_equalscall(cm0.group(1)):
-                    return None
-                callrhs = inner
-            cm = self._HASH_CALL_RX.match(callrhs)
-            if not cm or not self._hash_is_equalscall(cm.group(1)):
-                return None
-            am = self._HASH_ARG_RX.match(cm.group(2))
-            if not am:
-                return None
-            a1, a2 = am.group(1), am.group(2)
-            other = a2 if a1 == S else (a1 if a2 == S else None)
-            if other is None:
-                return None
-            lm = self._HASH_LIT_RX.match(other)
-            if lm:
-                lit = self._hash_unescape(lm.group(1))
-                if lit is None:
-                    return None
-                lits.add(lit)
-            elif other in defined:
-                lm = self._HASH_LIT_RX.match(defined[other])
-                if not lm:
-                    return None
-                lit = self._hash_unescape(lm.group(1))
-                if lit is None:
-                    return None
-                lits.add(lit)
-            else:
-                return None
-            for t, rhs in defined.items():
-                lm = self._HASH_LIT_RX.match(rhs)
-                if lm:
-                    lit2 = self._hash_unescape(lm.group(1))
-                    if lit2 is None or lit2 not in lits:
-                        return None
-                    continue
-                cm2 = self._HASH_CALL_RX.match(rhs)
-                if not cm2 or not self._hash_is_equalscall(cm2.group(1)):
-                    return None
-        if eq is None or len(lits) != 1:
+        head = lines[pos].strip()
+        if not head.startswith('if (') or not head.endswith(')'):
             return None
-        lit = next(iter(lits))
-        if self._hash_fnv1a(lit) != eq:
+        cond = head[4:-1].strip()
+        op = self._skip_blanks(lines, pos + 1)
+        if op >= end or lines[op].strip() != '{':
             return None
-        blo, bhi = body_span
-        body_txt = '\n'.join(lines[blo:bhi])
-        if self._SWITCH_BREAK_RX.search(body_txt) \
-                or self._SWITCH_GOTO_RX.search(body_txt) \
-                or self._HASH_SWITCH_RX.search(body_txt):
-            return None
-        for lbl in re.findall(r'L_([0-9a-fA-F]+):', body_txt):
-            if lbl in jumped:
-                return None
-        if re.search(r'(?<![\w.])%s(?![\w])' % re.escape(H), body_txt):
-            return None
-        if re.search(r'(?<![\w.])%s(?![\w])' % re.escape(S), body_txt):
-            return None
-        if re.search(r'(?<![\w.])%s\s*=(?![=>])' % re.escape(S), '\n'.join(lines[lo:hi])):
-            return None
-        for t in defined:
-            if re.search(r'(?<![\w.])%s(?![\w])' % re.escape(t), body_txt):
-                return None
-        return [(lit, blo, bhi)]
-
-    def _hash_walk(self, lines, if_idx, H, S, jumped):
-        """(cases, end_idx) for an H-test if-tree, or (None, None)."""
-        n = len(lines)
-        while if_idx < n and not lines[if_idx].strip():
-            if_idx += 1
-        if if_idx >= n:
-            return None, None
-        s = lines[if_idx].strip()
-        if s.startswith('else '):
-            s = s[5:].strip()
-        hm = self._HASH_IF_RX.match(s)
-        if not hm or hm.group(1) != H:
-            return None, None
-        op, const = hm.group(2), int(hm.group(3))
-        b = if_idx + 1
-        while b < n and not lines[b].strip():
-            b += 1
-        if b >= n or lines[b].strip() != '{':
-            return None, None
-        close = _match_brace(lines, b)
+        close = _match_brace(lines, op)
         if close < 0:
-            return None, None
-        cases = []
-        r = self._hash_confirm(lines, b + 1, close, H, S,
-                               const if op == '==' else None, jumped)
-        if r == 'nested':
-            r2, e2 = self._hash_walk(lines, b + 1, H, S, jumped)
-            if r2 is None:
-                return None, None
-            while e2 < close and not lines[e2].strip():
-                e2 += 1
-            if e2 != close:
-                return None, None
-            cases.extend(r2)
-        elif r is None:
-            if any(lines[i].strip() for i in range(b + 1, close)):
-                return None, None
-            r = []
+            return None
+        if cond.startswith('!'):
+            # The negated confirmation has an empty true arm.
+            cond = cond[1:].strip()
+            if _outer_parens(cond):
+                cond = cond[1:-1].strip()
+            alt = self._skip_blanks(lines, close + 1)
+            if (self._skip_blanks(lines, op + 1) != close or alt >= end or lines[alt].strip() != 'else'):
+                return None
+            op = self._skip_blanks(lines, alt + 1)
+            if op >= end or lines[op].strip() != '{':
+                return None
+            close = _match_brace(lines, op)
+        if close < 0 or self._skip_blanks(lines, close + 1) != end:
+            return None
+        left, eq, right = cond.partition('==')
+        if eq and left.strip() == subject:
+            literal = right.strip()
         else:
-            cases.extend(r)
-        nxt = close + 1
-        while nxt < n and not lines[nxt].strip():
-            nxt += 1
-        if nxt < n and lines[nxt].strip() == 'else':
-            k = nxt + 1
-            while k < n and not lines[k].strip():
-                k += 1
-            if k >= n or lines[k].strip() != '{':
-                return None, None
-            ec = _match_brace(lines, k)
-            if ec < 0:
-                return None, None
-            r = self._hash_confirm(lines, k + 1, ec, H, S,
-                                   const if op == '!=' else None, jumped)
-            if r == 'nested':
-                r2, e2 = self._hash_walk(lines, k + 1, H, S, jumped)
-                if r2 is None:
-                    return None, None
-                while e2 < ec and not lines[e2].strip():
-                    e2 += 1
-                if e2 != ec:
-                    return None, None
-                cases.extend(r2)
-            elif r is None:
-                return None, None
+            cond = cond.removeprefix('(bool)').strip()
+            rhs = defined.pop(cond, cond)
+            call = self._HASH_CALL_RX.fullmatch(rhs)
+            if not call or not self._hash_callee(call[1], equality=True):
+                return None
+            if call[2] == subject:
+                literal = call[3]
+            elif call[3] == subject:
+                literal = call[2]
             else:
-                cases.extend(r)
-            return cases, ec + 1
-        if nxt < n and lines[nxt].strip().startswith('else if (') \
-                and lines[nxt].strip().endswith(')'):
-            r2, end2 = self._hash_walk(lines, nxt, H, S, jumped)
-            if r2 is None:
+                return None
+            literal = defined.pop(literal, literal)
+        match = self._HASH_LIT_RX.fullmatch(literal)
+        if defined or not match:
+            return None
+        value = self._hash_unescape(match[1])
+        if value is None or self._hash_fnv1a(value) != wanted:
+            return None
+        code, comment = mask_literals('\n'.join(lines[op+1:close]), False)
+        if comment or self._CASE_HAZARD.search(code):
+            return None
+        return [(value, op + 1, close, wanted)]
+
+    def _hash_walk(self, lines, pos, variable, subject, depth=0):
+        """Every hash must satisfy all ancestor range tests on its path."""
+        if depth >= 128 or pos >= len(lines):
+            return None, None
+        test = self._HASH_IF_RX.fullmatch(lines[pos].strip())
+        if not test or test[1] != variable:
+            return None, None
+        op, bound = test[2], int(test[3])
+        if bound > 0xffffffff:
+            return None, None
+        compare = self._HASH_COMPARE[op]
+
+        def arm(begin, truth):
+            if begin >= len(lines) or lines[begin].strip() != '{':
                 return None, None
-            cases.extend(r2)
-            return cases, end2
-        return cases, nxt
+            end = _match_brace(lines, begin)
+            if end < 0:
+                return None, None
+            start = self._skip_blanks(lines, begin + 1)
+            if start == end:
+                cases = []
+            elif self._HASH_IF_RX.fullmatch(lines[start].strip()):
+                cases, after = self._hash_walk(lines, start, variable, subject, depth + 1)
+                if after != end:
+                    return None, None
+            elif op == ('==' if truth else '!='):
+                cases = self._hash_confirm(lines, start, end, subject, bound)
+            else:
+                return None, None
+            return cases, self._skip_blanks(lines, end + 1)
+
+        cases, after = arm(self._skip_blanks(lines, pos + 1), True)
+        if cases is None or any(not compare(c[3], bound) for c in cases):
+            return None, None
+        if after == len(lines):
+            return cases, after
+        alt = lines[after].strip()
+        if alt == 'else':
+            other, after = arm(self._skip_blanks(lines, after + 1), False)
+        elif alt.startswith('else if ('):
+            other, after = self._hash_walk(lines, after, variable, subject, depth + 1)
+        else:
+            return cases, after
+        if other is None or any(compare(c[3], bound) for c in other):
+            return None, None
+        return cases + other, after
 
     def _hash_string_switch(self, lines: List[str]) -> List[str]:
-        """`switch (string)` over a ComputeStringHash dispatch tree.
-
-        Roslyn lowers `switch` on strings to a hash binary-search with
-        a string-equality confirm per arm. The range tests only route;
-        each confirm (`S == "lit"` or `Equals(S, lit)` under a hash
-        equality the FNV-1a value verifies) is the real dispatch, so a
-        tree of them is exactly `switch (S)` with the tail as default.
-        Every leaf proves itself: hash callee unanimously
-        ComputeStringHash, confirm literal's FNV-1a equals the arm's
-        hash constant, pairwise-distinct hashes (a collision would fire
-        the wrong case), Equals callees on String, bodies free of
-        rebindable flow and S/H references, and H dead past the tree.
-        Anything unproven keeps the honest if-tree. Runs after
-        _switch_synth; `_drop_dead_lastdef` below collects the dead
-        literal/equals temps the extraction orphans."""
-        n = len(lines)
-        out: List[str] = []
-        i = 0
-        while i < n:
-            dm = self._HASH_DEF_RX.match(lines[i].strip())
-            if not dm:
-                out.append(lines[i])
-                i += 1
-                continue
-            H, calltext = dm.group(1), dm.group(2)
-            cm = self._HASH_CALL_RX.match(calltext)
-            if not cm or not self._hash_is_hashcall(cm.group(1)):
-                out.append(lines[i])
-                i += 1
-                continue
-            S = cm.group(2).strip()
-            if not self._HASH_SUB_RX.match(S):
-                out.append(lines[i])
-                i += 1
-                continue
-            j = i + 1
-            while j < n and not lines[j].strip():
-                j += 1
-            if j >= n:
-                out.append(lines[i])
-                i += 1
-                continue
-            indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-            jumped = set(re.findall(r'goto L_([0-9a-fA-F]+);', '\n'.join(lines)))
-            cases, end = self._hash_walk(lines, j, H, S, jumped)
-            if cases is None or len(cases) < 3:
-                out.append(lines[i])
-                i += 1
-                continue
-            seen = set()
-            ok = True
-            for lit, _blo, _bhi in cases:
-                h = self._hash_fnv1a(lit)
-                if lit in seen or h in [self._hash_fnv1a(x) for x in seen]:
-                    ok = False
-                    break
-                seen.add(lit)
-            if not ok:
-                out.append(lines[i])
-                i += 1
-                continue
-            span = '\n'.join(lines[i + 1:j] + lines[end:])
-            if re.search(r'(?<![\w.])%s(?![\w])' % re.escape(H), span):
-                out.append(lines[i])
-                i += 1
-                continue
-            bodyidx = set()
-            for _lit, _blo, _bhi in cases:
-                bodyidx.update(range(_blo, _bhi))
-            temps = set()
-            for k in range(i, end):
-                if k in bodyidx:
-                    continue
-                t = lines[k].strip()
-                if not t:
-                    continue
-                lm = re.match(r'^L_([0-9a-fA-F]+):$', t)
-                if lm and lm.group(1) in jumped:
-                    out.append(lines[i])
-                    i += 1
-                    cases = None
-                    break
-                dm = self._HASH_DECL_RX.match(t)
-                if dm:
-                    temps.add(dm.group(1))
-            if cases is None:
-                continue
-            outside = '\n'.join(lines[:i] + lines[end:])
-            bad = False
-            for t in temps:
-                rx = r'(?<![\w.])%s(?![\w])' % re.escape(t)
-                if re.search(rx, outside):
-                    bad = True
-                    break
-                for _lit, _blo, _bhi in cases:
-                    if re.search(rx, '\n'.join(lines[_blo:_bhi])):
-                        bad = True
-                        break
-                if bad:
-                    break
-            if bad:
-                out.append(lines[i])
-                i += 1
-                continue
-            out.append(indent + 'switch (%s)' % S)
-            out.append(indent + '{')
-            for lit, blo, bhi in cases:
-                out.append(indent + '    case "%s":' % self._hash_escape(lit))
-                out.append(indent + '    {')
-                self._emit_case_body(out, lines, blo, bhi, indent)
-                out.append(indent + '    }')
-            out.append(indent + '}')
-            i = end
+        """Recover a compiler-generated string dispatch with a confirmed literal per leaf."""
+        out, i = [], 0
+        while i < len(lines):
+            match = self._HASH_DEF_RX.fullmatch(lines[i].strip())
+            if match and match[1] != match[3] and self._hash_callee(match[2]):
+                variable, subject = match[1], match[3]
+                start = self._skip_blanks(lines, i + 1)
+                cases, end = self._hash_walk(lines, start, variable, subject)
+                if cases and len(cases) >= 3 and len({c[3] for c in cases}) == len(cases):
+                    removed = {variable}
+                    retained = set()
+                    for _, lo, hi, _ in cases:
+                        retained.update(range(lo, hi))
+                    for k in range(start, end):
+                        if k not in retained and (decl := self._HASH_DECL_RX.fullmatch(lines[k].strip())):
+                            removed.add(decl[1])
+                    kept = lines[:i] + [lines[k] for k in sorted(retained)] + lines[end:]
+                    code = mask_literals('\n'.join(kept), False)[0]
+                    if not removed.intersection(re.findall(r'(?<![\w.])\w+', code)):
+                        indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
+                        out.extend([indent + 'switch (%s)' % subject, indent + '{'])
+                        for lit, lo, hi, _ in cases:
+                            out.extend([indent + '    case %s:' % meta_lit_repr(lit), indent + '    {'])
+                            self._emit_case_body(out, lines, lo, hi, indent)
+                            out.append(indent + '    }')
+                        out.append(indent + '}')
+                        i = end
+                        continue
+            out.append(lines[i])
+            i += 1
         return out
 
     @staticmethod
@@ -1415,6 +1040,140 @@ class _FlowMixin:
         return (clean[:li-3] + [indent + f'if (({a[2]}) || ({b[2]}))', clean[li-1]] +
                 clean[li+1:close+1] + clean[close+12:])
 
+    def _open_jump_scopes(self, lines):
+        """Keep shared labels visible without copying their statements.
+
+        A goto can leave a C# block, but cannot enter a sibling. Replace
+        only constructs between the destination and the common enclosing
+        scope with explicit branches. Never move exception boundaries.
+        """
+        if not any('goto L_' in s for s in lines):
+            return lines
+        st = [s.strip() for s in lines]
+        stack, jumps, labels = [], [], {}
+        pairs, parent, transfers = {}, {}, {}
+        for i, line in enumerate(st):
+            if line == '{':
+                parent[i] = stack[-1] if stack else -1
+                stack.append(i)
+            elif line == '}' or line.startswith('} while'):
+                if not stack:
+                    return lines
+                op = stack.pop()
+                pairs[op], pairs[i] = i, op
+            elif self._LBLDEF_RX.fullmatch(line):
+                labels[line[:-1]] = tuple(stack)
+            elif (hit := self._GOTO_RX.fullmatch(line)):
+                jumps.append((hit[1], tuple(stack)))
+            elif line in ('break;', 'continue;'):
+                for op in reversed(stack):
+                    hdr = st[op - 1]
+                    if _LOOP_HDR_RX.match(hdr) or line == 'break;' and hdr.startswith('switch ('):
+                        transfers[i] = op
+                        break
+        if stack or not jumps:
+            return lines
+        roots = set()
+        for label, origin in jumps:
+            for level, op in enumerate(labels.get(label, ())):
+                if level < len(origin) and op == origin[level]:
+                    continue
+                header = st[op - 1]
+                if header == 'else':
+                    op = pairs.get(op - 2, -1)
+                elif header.startswith(('case ', 'default:')):
+                    op = parent[op]
+                if op > 0:
+                    roots.add(op)
+        if not roots:
+            return lines
+        counter = max(int(name[2:], 16) for name in labels)
+
+        def fresh():
+            nonlocal counter
+            counter += 1
+            return 'L_%x' % counter
+
+        def skip_if_false(condition, label):
+            return ['if (!(%s))' % condition, '{', 'goto %s;' % label, '}']
+
+        replacement, exits, repeats = {}, {}, {}
+        for op in sorted(roots):
+            head, close = st[op - 1], pairs[op]
+            if head == 'try' and self._LBLDEF_RX.fullmatch(st[op + 1]):
+                # Only an external transfer may enter before the try. Moving
+                # an internal retry outside would execute a finally twice.
+                label = st[op + 1][:-1]
+                if all(op not in src for name, src in jumps if name == label):
+                    replacement[op - 1] = [label + ':', head]
+                    replacement[op + 1] = []
+            elif head.startswith('if (') and head.endswith(')'):
+                alt = st[close + 1:close + 3] == ['else', '{']
+                if not alt and st[close + 1:close + 2] == ['else']:
+                    continue
+                other = fresh()
+                replacement[op - 1] = skip_if_false(head[4:-1], other)
+                replacement[op] = []
+                replacement[close] = [other + ':']
+                if alt:
+                    after = fresh()
+                    if not _ends_flow(st[close - 1]):
+                        replacement[close].insert(0, 'goto %s;' % after)
+                    replacement[close + 1] = replacement[close + 2] = []
+                    replacement[pairs[close + 2]] = [after + ':']
+            elif head.startswith('while (') and head.endswith(')') or head == 'do':
+                if head == 'do' and (close + 1 >= len(st) or not st[close + 1].startswith('while (')
+                                     or not st[close + 1].endswith(');')):
+                    continue
+                top, after = fresh(), fresh()
+                exits[op] = after
+                replacement[op - 1] = [top + ':']
+                replacement[op] = []
+                if head == 'do':
+                    repeats[op] = fresh()
+                    check = st[close + 1][7:-2]
+                    replacement[close] = [repeats[op] + ':', 'if (%s)' % check, '{', 'goto %s;' % top, '}', after + ':']
+                    replacement[close + 1] = []
+                else:
+                    repeats[op] = top
+                    if head != 'while (true)':
+                        replacement[op] = skip_if_false(head[7:-1], after)
+                    replacement[close] = ['goto %s;' % top, after + ':']
+            elif head.startswith('switch ('):
+                # Keep the dispatch itself. Cases transfer to their original
+                # statement sequences, now at the scope of the switch.
+                at, arms = op + 1, []
+                while at < close:
+                    start = at
+                    while at < close and st[at].startswith(('case ', 'default:')):
+                        at += 1
+                    if at == start or at >= close or st[at] != '{':
+                        break
+                    arms.append((start, at))
+                    at = pairs[at] + 1
+                if at != close or not arms or not any(st[k] == 'default:' for a, z in arms for k in range(a, z)):
+                    continue
+                after = exits[op] = fresh()
+                dispatch = ['{']
+                for start, arm in arms:
+                    target = fresh()
+                    dispatch.extend(lines[start:arm])
+                    dispatch.append('goto %s;' % target)
+                    for k in range(start, arm):
+                        replacement[k] = []
+                    replacement[arm] = [target + ':']
+                    replacement[pairs[arm]] = [] if _ends_flow(st[pairs[arm] - 1]) else ['goto %s;' % after]
+                replacement[op] = dispatch + ['}']
+                replacement[close] = [after + ':']
+        if not replacement:
+            return lines
+        for i, owner in transfers.items():
+            target = (exits if st[i] == 'break;' else repeats).get(owner)
+            if target:
+                replacement[i] = ['goto %s;' % target]
+        out = [s for i, line in enumerate(lines) for s in replacement.get(i, (line,))]
+        return self._resolve_labels(self._tidy_gotos(out))
+
     def _hoist_shared_tails(self, lines: List[str]) -> List[str]:
         """Kill the `goto` that jumps INTO a sibling/nested block -- illegal
         C# -- by hoisting the label's tail out past the construct it sits in.
@@ -1447,19 +1206,21 @@ class _FlowMixin:
         bare condition when both arms emptied). Unproven sites are left
         exactly as they are -- an illegal goto is a known, greppable defect;
         a silently wrong hoist is not."""
+        if not any('goto L_' in line for line in lines):
+            return lines
         for _round in range(200):
             cur_braces: List[int] = []
             stack: List[tuple] = []
             label_of = {}
-            gotos = []
+            gotos = {}
             for i, raw in enumerate(lines):
                 stack.append(tuple(cur_braces))
                 s = raw.strip()
                 m = self._LBLDEF_RX.match(s)
                 if m:
                     label_of.setdefault(m.group(0)[:-1], i)
-                for g in self._GOTO_RX.finditer(s):
-                    gotos.append((i, g.group(1)))
+                if jump := self._GOTO_RX.fullmatch(s):
+                    gotos.setdefault(jump[1], []).append(i)
                 if s == '{':
                     cur_braces.append(i)
                 elif s == '}' or s.startswith('} while'):
@@ -1470,12 +1231,12 @@ class _FlowMixin:
                 lstack = stack[li]
                 if not lstack:
                     continue
-                gs = [g for g in gotos if g[1] == name]
+                gs = gotos.get(name)
                 if not gs:
                     continue
                 into = []
                 same = []
-                for gi, _ in gs:
+                for gi in gs:
                     gst = stack[gi]
                     if len(lstack) <= len(gst) and gst[:len(lstack)] == lstack:
                         same.append(gi)
@@ -1590,8 +1351,7 @@ class _FlowMixin:
                         # re-declares the identical token in each copy
                         # -- legal C# (each copy sits in its own block
                         # scope) but it breaks every later single-
-                        # assignment-only pass (_singleton_cse,
-                        # _value_cse: `assigns[tok] != 1` now sees 2+
+                        # assignment-only pass (_value_cse: `assigns[tok] != 1` now sees 2+
                         # and drops the token from folding ENTIRELY,
                         # not partially) -- root cause of the 108->324
                         # InventoryManager.AssignTemplates balloon that
@@ -1604,26 +1364,18 @@ class _FlowMixin:
                         # tail (an outer singleton fetch the tail
                         # merely reads) names one shared value and
                         # stays untouched.
-                        outside_toks = set()
+                        outside, inside, maxnum = set(), {}, {}
+                        comment = False
                         for oi, ln in enumerate(lines):
-                            if li + 1 <= oi < ac:
-                                continue
-                            outside_toks.update(self._LOC_RX.findall(ln))
-                        local_toks = []
-                        seen = set()
-                        for ln in dtail:
-                            for tok in self._LOC_RX.findall(ln):
-                                if tok in seen or tok in outside_toks:
-                                    continue
-                                seen.add(tok)
-                                local_toks.append(tok)
-                        maxnum = {}
-                        for ln in lines:
-                            for tok in self._LOC_RX.findall(ln):
+                            code, comment = mask_literals(ln, comment)
+                            for tok in self._LOC_RX.findall(code):
+                                if li < oi < ac:
+                                    inside[tok] = None
+                                else:
+                                    outside.add(tok)
                                 pre = tok.rstrip('0123456789')
-                                n = int(tok[len(pre):])
-                                if n > maxnum.get(pre, 0):
-                                    maxnum[pre] = n
+                                maxnum[pre] = max(maxnum.get(pre, 0), int(tok[len(pre):]))
+                        local_toks = {tok: None for tok in inside if tok not in outside}
                         # The copy changes temp names, not the operations that
                         # produced them. Keep the recorded types of tail-local
                         # materializations, including on a subsequent duplication.
@@ -1632,7 +1384,8 @@ class _FlowMixin:
                         bound = getattr(lifter, '_var_types', {})
                         hints = getattr(lifter, '_type_hints', {})
                         blocked = getattr(lifter, '_gp_blocked', set())
-                        reserved = set(self._var_types) | set(bound) | set(hints) | blocked
+                        phis = getattr(self, 'phi_names', set())
+                        reserved = set(self._var_types) | set(bound) | set(hints) | blocked | phis
                         method = getattr(lifter, '_current_method', None)
                         if method is not None:
                             reserved.update(safe_ident(p.name) for p in source_params(lifter.meta, method))
@@ -1642,7 +1395,7 @@ class _FlowMixin:
                             # and edge copies are assignments before declaration
                             # rendering. Their new names need the same evidence.
                             decl = re.fullmatch(r'(?:var )?([tv]\d+) = .+;', ln.strip())
-                            if not decl or decl[1] not in seen:
+                            if not decl or decl[1] not in local_toks:
                                 continue
                             t = decl[1]
                             ty = self._var_types.get(t, bound.get(t))
@@ -1654,15 +1407,24 @@ class _FlowMixin:
                                                         isinstance(v[1],int) and isinstance(ty[1],int) and v[1]>>16==ty[1]>>16)
                                             for v in (bound.get(t,ty),hints.get(t,ty)))):
                                 copy_types[t] = ty
+                        # A copied back edge must jump to its own loop. A jump
+                        # into the original sibling would trigger endless copying.
+                        backedge = any(li < gi < ac for gi in same)
+                        if backedge:
+                            label_num = max(int(label[2:], 16) for label in label_of)
                         into_set = set(into)
                         out = []
                         for k, raw in enumerate(lines):
                             if k not in into_set:
                                 out.append(raw)
                                 continue
-                            if not local_toks:
+                            if not local_toks and not backedge:
                                 out.extend(dtail)
                                 continue
+                            if backedge:
+                                label_num += 1
+                                new_label = 'L_%x' % label_num
+                                out.append(new_label + ':')
                             ren = {}
                             for t in local_toks:
                                 pre = t.rstrip('0123456789')
@@ -1673,11 +1435,13 @@ class _FlowMixin:
                                     ren[t] = '%s%d' % (pre, maxnum[pre])
                                 if t in copy_types:
                                     self._var_types[ren[t]] = copy_types[t]
-                            out.extend(
-                                self._LOC_RX.sub(
-                                    lambda mm: ren.get(mm.group(1),
-                                                        mm.group(1)), ln)
-                                for ln in dtail)
+                                if t in phis:
+                                    phis.add(ren[t])
+                            for ln in dtail:
+                                if backedge and ln.strip() == 'goto %s;' % name:
+                                    out.append('goto %s;' % new_label)
+                                    continue
+                                out.append(sub_code(self._LOC_RX, lambda m: ren.get(m[1], m[1]), ln))
                         lines = out
                         changed = True
                         break
@@ -1706,7 +1470,7 @@ class _FlowMixin:
                 drop_hdr = set()
                 if all(k in drop or not lines[k].strip()
                        for k in range(arm + 1, ac)):
-                    plan = self._collapse_arm(lines, stack, arm, ac, hdr_i, hdr, drop)
+                    plan = self._collapse_arm(lines, stack, ac, hdr_i, hdr, drop)
                     if plan is not None:
                         ins_at_hdr = plan[0] or []
                         drop_hdr = plan[1]
@@ -1814,7 +1578,6 @@ class _FlowMixin:
         check (do OTHER, non-participant paths leak into a MOVED
         tail?) that the tail-duplication fallback doesn't need."""
         n = len(lstack)
-        parts = [li] + list(into)
         ac = _match_brace(lines, lstack[-1])
         for lvl in range(n - 1, -1, -1):
             arm = lstack[lvl]
@@ -1856,7 +1619,7 @@ class _FlowMixin:
             return H, hdr_i
         return -1, -1
 
-    def _collapse_arm(self, lines, stack, arm, ac, hdr_i, hdr, drop=()):
+    def _collapse_arm(self, lines, stack, ac, hdr_i, hdr, drop):
         """The label arm emptied; fold the if/else construct it sat in down
         to the arm that kept content, or to a bare condition when both arms
         emptied. Returns (ins_lines, drop_set) or None to leave the (valid
@@ -1885,21 +1648,16 @@ class _FlowMixin:
                         ebody = [lines[t] for t in range(k + 1, ec)
                                  if lines[t].strip() and t not in drop]
                         if ebody:
-                            if cond.startswith('!(') and cond.endswith(')'):
-                                newcond = cond[2:-1].strip()
-                            elif cond.startswith('!'):
-                                newcond = cond[1:].strip()
-                            else:
-                                newcond = '!(%s)' % cond
+                            newcond = self._simplify_cond('!(%s)' % cond)
                             if not newcond:
                                 return None
                             return (['if (%s)' % newcond, '{'] + ebody + ['}'],
                                     set(range(hdr_i, ec + 1)))
-                        return ([] if cond in ('true', 'false') else ['%s;' % cond],
+                        return ([] if cond in ('true', 'false') else ['if (%s)' % cond, '{', '}'],
                                 set(range(hdr_i, ec + 1)))
                     return None
                 return None
-            return ([] if cond in ('true', 'false') else ['%s;' % cond],
+            return ([] if cond in ('true', 'false') else ['if (%s)' % cond, '{', '}'],
                     set(range(hdr_i, ac + 1)))
         if hdr == 'else':
             tc = hdr_i - 1
@@ -1919,27 +1677,11 @@ class _FlowMixin:
             tbody = [lines[t] for t in range(to + 1, tc) if lines[t].strip()]
             if tbody:
                 return (None, set(range(hdr_i, ac + 1)))
-            return ([] if cond in ('true', 'false') else ['%s;' % cond],
+            return ([] if cond in ('true', 'false') else ['if (%s)' % cond, '{', '}'],
                     set(range(th_i, ac + 1)))
         return None
 
-    _IMPURE = re.compile(r'[\w\]\)]\s*\(')
-    # klass loads are call-shaped but side-effect free: a dead materialization
-    # of a getClass()/typeof() read may drop (receivers may carry `[i - 1]`)
-    # fix 72d: typeof(...).member chains (the blob register load,
-    # a named static read) are pure too -- a bare typeof was the
-    # only accepted spelling, so every dead
-    # `objN = typeof(X).__static_fields;` spill survived all three
-    # dead-store drops. Member chains only -- no calls, no indexers.
-    # packed SIMD constant-pool loads (`(float2)(0.0f, 1.0f)`, the only
-    # packed spelling the lifter emits) are pure construction over
-    # literals: an unread one drops like any dead load. Paren-free args
-    # only, mirroring the typeof carve-out above -- a later pass may
-    # substitute a call into the args, and erasing that call with the
-    # dead store would drop a real effect.
+    # Only compiler bookkeeping and literal SIMD constants may bypass the effect check.
     _PURE_LOAD_RX = re.compile(
-        r'^(?:[\w.\[\] +-]+\.getClass\(\)'
-        r'|typeof\([^()]*\)(?:\.(?:<>)*[A-Za-z_]\w*)*'
-        r'|\(float2\)\([^()]*\))$')
-
-    _RHS_TEXT_RX = re.compile(r'=\s*(.*);\s*$')
+        r'^(?:\w+\.getClass\(\)|typeof\([\w.<>\[\], *]+\)(?:\.__static_fields)?'
+        r'|\(float2\)\(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?f, -?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?f\))$')

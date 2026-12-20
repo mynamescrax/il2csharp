@@ -5,11 +5,100 @@ from il2cpp.binary import PE
 from il2cpp.csharp import FA_LITERAL, FA_STATIC, declares_member_name, field_attrs, source_field_name
 from il2cpp.names import safe_ident
 from il2cpp.prelude import HAVE_ICED
+from il2cpp.runtime.registration import spec_indices
 from il2cpp.sret_copy import _own_field
 from il2cpp.text import reg_name
 
 if HAVE_ICED:
-    from iced_x86 import Mnemonic, OpKind, Register as R
+    from iced_x86 import Decoder, MemorySizeExt, Mnemonic, OpKind, Register as R
+
+
+def _signed_member(il, ty, offset, width):
+    """A public, complete int or long inside a sequential value, possibly nested."""
+    path = ''
+    for _ in range(8):
+        if (il._type_enum(ty) != 17 or not 0 <= ty[0] < len(il.meta.typedefs)
+                or ty[1] & (1 << 29)):
+            return None
+        td = il.meta.typedefs[ty[0]]
+        if not td.is_valuetype or td.is_enum or td.generic_container != -1:
+            return None
+        chain = il.instance_field_chain(td.index) or {}
+        pos = max((p for p in chain if p <= offset + 16), default=None)
+        if pos is None:
+            return None
+        ti = chain[pos][1]
+        ty = il.types[ti] if 0 <= ti < len(il.types) else None
+        size = il._sf_field_size(ty, 0)
+        if (not size or ty[1] & 7 != 6 or not _own_field(il, td, pos, size)
+                or not chain[pos][0].isidentifier()):
+            return None
+        offset -= pos - 16
+        if offset + width > size:
+            return None
+        path += '.' + chain[pos][0]
+        if not offset and width == size and il._closed_type_key(ty) == (8 if width == 4 else 10, 0):
+            return path
+    return None
+
+
+def shared_struct_read(lift, target, candidates, args, xmm):
+    """An instance method and a static wrapper can fold to the same field-only leaf.
+    Prove the native result on an exact stack copy without choosing either name.
+    """
+    if (not candidates or len(candidates) < 2 or len(args) < 2 or not args[0] or
+            args[0].kind != 'ptr' or args[0]._unk or args[0]._stack_offset is None or
+            not args[1] or args[1]._unk or args[1].kind != 'int' or args[1].text != '0'):
+        return None
+    home = args[0]._stack_offset
+    name = lift.stack_map.get(home)
+    ty = lift.slot_types.get(name)
+    il = lift.il
+    if (not name or args[0].text != '&' + name or not ty or il._type_enum(ty) != 17 or
+            ty[1] & (1 << 29) or not lift.bin.is_exec_va(target) or
+            any(e and not e._unk and not lift._IDENTITY_PURE_ARG.fullmatch(e.text) for e in (*args[2:], *xmm))):
+        return None
+    size = il._sf_field_size(ty, 0)
+    value = dict.get(lift.regs, f'!mem:{home}:{size}')
+    if not size or size <= 8 or not value or value._unk or value.text != name or value.ty != ty:
+        return None
+    rt = il.shared_return_type(target)
+    if il._closed_type_key(rt) not in ((8, 0), (10, 0)):
+        return None
+    for kind, mi in candidates:
+        if kind != 'method' or not 0 <= mi < len(il.meta.methods):
+            return None
+        m = il.meta.methods[mi]
+        if (m.addr != target or m.generic_container != -1 or m.param_count != int(m.is_static)
+                or not 0 <= m.declaring < len(il.meta.typedefs) or il.meta.typedefs[m.declaring].generic_container != -1):
+            return None
+        if m.is_static:
+            params = il.meta.method_params(m)
+            if (len(params) != 1 or not 0 <= params[0].type < len(il.types) or
+                    il._closed_type_key(il.types[params[0].type]) != il._closed_type_key(ty)):
+                return None
+        elif m.declaring != ty[0]:
+            return None
+    dest = R.RAX if il._type_enum(rt) == 10 else R.EAX
+    parts = []
+    for ins in Decoder(64, lift.bin.read(target, 96) or b'', ip=target):
+        if ins.ip != target and ins.ip in il.addr_candidates:
+            return None
+        if ins.mnemonic == Mnemonic.RET and not ins.op_count and parts:
+            return 'unchecked(' + ' + '.join(parts) + ')', rt
+        extend = not parts and ins.mnemonic == Mnemonic.MOVSXD and dest == R.RAX
+        if (not extend and ins.mnemonic != (Mnemonic.ADD if parts else Mnemonic.MOV) or
+                ins.op0_register != dest or ins.op1_kind != OpKind.MEMORY or
+                ins.memory_base != R.RCX or ins.memory_index or ins.has_segment_prefix or ins.has_lock_prefix):
+            return None
+        width = MemorySizeExt.size(ins.memory_size)
+        if width != (4 if extend or dest == R.EAX else 8) or ins.memory_displacement + width > size:
+            return None
+        member = _signed_member(il, ty, ins.memory_displacement, width)
+        if not member:
+            return None
+        parts.append(('(long)' if extend else '') + name + member)
+    return None
 
 
 def saved_fp_consumers(blocks):
@@ -244,3 +333,136 @@ def nested_field_tail(lift, ins, args):
     if declares_member_name(il, il.meta.typedefs[outer], member):
         return None
     return '%s.%s /* shared field read */' % (parent[0], member)
+
+
+def _generic_object_ctor(il, entry, parent):
+    """No fields touched; the only operation is Object..ctor(this, null)."""
+    from il2cpp.shared_action import _plain_return
+    raw = il.bin.read(entry, 7) or b''
+    if len(raw) != 7 or raw[:2] not in (b'\x33\xd2', b'\x31\xd2') or raw[2] != 0xe9:
+        return False
+    target = entry + 7 + int.from_bytes(raw[3:], 'little', signed=True)
+    if not _plain_return(il, target):
+        return False
+    ctors = [il.meta.methods[i] for i in il.meta.type_methods(il.meta.typedefs[parent])
+             if il.meta.methods[i].name == '.ctor' and not il.meta.methods[i].param_count]
+    return (len(ctors) == 1 and ctors[0].addr == target and not ctors[0].is_static and
+            il._closed_type_key(il._sf_ty_of(ctors[0].return_type)) == (1, 0) and
+            ('method', ctors[0].index) in il.addr_candidates.get(target, ()))
+
+
+def _crt_copy(b, entry):
+    """Identify the MSVC size dispatch and its 0/1/2/4/8-byte copy leaves."""
+    raw = b.read(entry, 46) or b''
+    if (len(raw) != 46 or raw[:6] != bytes.fromhex('488bc1 4c8d15') or
+            entry + 10 + int.from_bytes(raw[6:10], 'little', signed=True) != b.image_base or
+            raw[10:16] != bytes.fromhex('4983f80f 0f87') or raw[32:36] != bytes.fromhex('478b8c82') or
+            raw[40:] != bytes.fromhex('4d03ca 41ffe1')):
+        return False
+    table = b.image_base + int.from_bytes(raw[36:40], 'little')
+    if b.va2off(table, 16 * 4) is None:
+        return False
+    for n, copy in ((0, 'c3'), (1, '0fb60a8808c3'), (2, '0fb70a668908c3'),
+                    (4, '8b0a8908c3'), (8, '488b0a488908c3')):
+        addr = b.image_base + b.dword(table + 4 * n)
+        if not b.is_exec_va(addr) or b.read(addr, len(copy) // 2) != bytes.fromhex(copy):
+            return False
+    return True
+
+
+def _shared_var_getter(lift, entry, image, td, var):
+    """Fully shared v31: RGCTX[0].fields[0] -> scratch -> hidden T result.
+    RGCTX[1] supplies T's size. This ABI puts the receiver before the result.
+    """
+    il, b = lift.il, lift.bin
+    context = il.class_context(image, td.token)
+    if not context or len(context) != 2 or il._type_enum(context[0]) != 0x15 or context[1] != var:
+        return False
+    owner, args = il._generic_parts(context[0][0])
+    if il._closed_type_key(owner) != (0x12, td.index, 0) or tuple(args or ()) != (var,):
+        return False
+    if il.function_extent(entry) != (entry, entry + 168):
+        return False
+    raw = b.read(entry, 168) or b''
+    # No alternate stores or calls: save the receiver/result, load T's size,
+    # allocate its aligned stack home, and fetch the first FieldInfo.
+    if (raw[:78] != bytes.fromhex(
+            '4055 4883ec20 488d6c2420 498b4020 48895d10 48897518 488bf2 48897d20 '
+            '4c8b88c0000000 4c897528 4c8bf1 498b4108 8bb8fc000000 488d470f 483bc7 770a '
+            '48b8f0ffffffffffff0f 4883e0f0 e8') or
+            raw[82:115] != bytes.fromhex('482be0 498b4020 488b88c0000000 488d5c2420 488b11 498bce 488b9280000000 e8') or
+            raw[119:129] != bytes.fromhex('4c8bc7 488bd0 488bcb e8') or
+            raw[133:143] != bytes.fromhex('4c8bc7 488bd3 488bce e8') or
+            raw[147:] != bytes.fromhex('488b5d10 488b7518 488b7d20 4c8b7528 488be5 5d c3')):
+        return False
+    from il2cpp.runtime.helpers import relative32
+    if not lift._is_stack_probe(relative32(entry, raw, 82)):
+        return False
+    field = lift._native_entry(relative32(entry, raw, 119))
+    copy = lift._native_entry(relative32(entry, raw, 133))
+    if not field or not copy or copy != lift._native_entry(relative32(entry, raw, 147)):
+        return False
+    # Field::GetInstanceFieldDataPointer: add offset, unbox only value types.
+    return (b.read(field, 27) == bytes.fromhex('488b4210 4c634218 4c03c1 83782800 498d48f0 490f4dc8 488bc1 c3')
+            and _crt_copy(b, copy))
+
+
+def generic_member_body(lift, m, td):
+    """An open MethodDef has no address of its own. Require every registered
+    specialization to prove the same constructor or single-field load."""
+    il, meta = lift.il, lift.meta
+    if (not HAVE_ICED or meta.version != 31 or td.generic_container < 0 or td.is_valuetype or
+            td.flags & 0x30 or m.is_static or m.param_count or m.generic_container != -1 or
+            m.declaring != td.index or not 0 <= td.generic_container < len(meta.generic_containers)):
+        return None
+    indices = spec_indices(il).get(m.index)
+    chain = il.base_chain_tds(td.index)
+    if not indices or len(chain) != 2 or il.typedef_full(chain[1]) != 'System.Object':
+        return None
+    owner, count, method, first = meta.generic_containers[td.generic_container]
+    if owner != td.index or method or count != 1 or not 0 <= first < len(meta.generic_parameters):
+        return None
+    ctor = m.name == '.ctor'
+    rt = il._sf_ty_of(m.return_type)
+    if ctor:
+        if il._closed_type_key(rt) != (1, 0):
+            return None
+    else:
+        if td.field_count != 1 or not 0 <= td.field_start < len(meta.fields):
+            return None
+        field = meta.fields[td.field_start]
+        ty = il._sf_ty_of(field.type)
+        if (not rt or not ty or rt != (first, 0x13 << 16) or (ty[0], ty[1] & ~0xffff) != rt or
+                field_attrs(il, field) & (FA_LITERAL | FA_STATIC) or meta.generic_parameters[first][0] != td.generic_container):
+            return None
+    concrete = False
+    for si, index in indices.items():
+        if not 0 <= index < il.generic_method_pointers_count:
+            return None
+        addr = il.bin.qword(il.generic_method_pointers + index * 8)
+        _, ci, gi = il.method_specs[si]
+        args = il._method_spec_type_args(ci)
+        if (not addr or gi != -1 or not args or len(args) != 1 or not il.bin.is_exec_va(addr) or
+                ('generic', si) not in il.addr_candidates.get(addr, ())):
+            return None
+        if ctor:
+            if not _generic_object_ctor(il, addr, chain[1]):
+                return None
+            continue
+        key = il._closed_type_key(args[0])
+        if (key and key[0] == 0x11 and not key[-1] and 0 <= key[1] < len(meta.typedefs) and
+                il.typedef_full(key[1]) == 'Unity.IL2CPP.Metadata.__Il2CppFullySharedGenericType'):
+            if not _shared_var_getter(lift, addr, m.image, td, rt):
+                return None
+            continue
+        if not key or key[-1] or key[0] not in (8, 9, 10, 11, 14, 18, 28):
+            return None
+        load = bytes.fromhex('8b4110c3' if key[0] in (8, 9) else '488b4110c3')
+        if il.bin.read(addr, len(load)) != load:
+            return None
+        concrete = True
+    if ctor:
+        return []
+    if concrete:
+        return ['return this.%s;' % source_field_name(il, td.field_start)]
+    return None

@@ -43,6 +43,22 @@ def _part(lift, dst, stage, ins, condition, n):
     lift.flags = (e, Expr('0', None, 'int'))
 
 
+def mask_seed(lift, seq, start, value):
+    """The adjacent NEG/SBB/AND sequence consumes one Boolean field read."""
+    if start < 0 or start + 4 > len(seq):
+        return False
+    group = seq[start:start+4]
+    load, neg, borrow, mask = group
+    dst = neg.op0_register
+    return (_contiguous(group) and load.mnemonic == M.MOVZX and load.op1_kind == K.MEMORY and
+            RegisterExt.is_gpr32(load.op0_register) and neg.mnemonic == M.NEG and
+            RegisterExt.is_gpr8(dst) and dst not in (R.AH, R.BH, R.CH, R.DH) and
+            reg_name(dst) == reg_name(load.op0_register) and borrow.mnemonic == M.SBB and
+            RegisterExt.is_gpr32(borrow.op0_register) and borrow.op0_register == borrow.op1_register and
+            mask.mnemonic == M.AND and borrow.op0_register == mask.op0_register and
+            _bit(mask) is not None and _byte_field(lift, load, value))
+
+
 def mask_step(lift, seq, j):
     """Only carry a witness between adjacent instructions in one basic block.
     NEG sets CF iff the original byte is nonzero; SBB d,d ignores the old d.
@@ -54,18 +70,8 @@ def mask_step(lift, seq, j):
     ins = seq[j]
     dst = ins.op0_register
     if ins.mnemonic == M.NEG:
-        if j < 1 or j + 2 >= len(seq):
-            return False
-        load, _, borrow, mask = seq[j-1:j+3]
-        if (not _contiguous(seq[j-1:j+3]) or load.mnemonic != M.MOVZX or load.op1_kind != K.MEMORY or
-                not RegisterExt.is_gpr32(load.op0_register) or not RegisterExt.is_gpr8(dst) or
-                dst in (R.AH, R.BH, R.CH, R.DH) or reg_name(dst) != reg_name(load.op0_register) or
-                borrow.mnemonic != M.SBB or not RegisterExt.is_gpr32(borrow.op0_register) or
-                borrow.op0_register != borrow.op1_register or mask.mnemonic != M.AND or
-                borrow.op0_register != mask.op0_register or not _bit(mask)):
-            return False
         value = dict.get(lift.regs, reg_name(dst))
-        if not _byte_field(lift, load, value):
+        if not mask_seed(lift, seq, j - 1, value):
             return False
         _part(lift, dst, 'neg', ins, value.text, 255)
         return True
@@ -124,12 +130,31 @@ def mask_step(lift, seq, j):
     return True
 
 
-def enum_mask(lift, value, ty, text):
-    """Cast the computed integer at a proven Int32-backed enum sink only."""
-    if (getattr(value, '_mask_step', (None,))[0] != 'mask' or not ty or
-            lift.il._type_enum(ty) != 0x11 or ty[1] & (1 << 29) or not 0 <= ty[0] < len(lift.meta.typedefs)):
-        return text
+def enum_storage(lift, ty):
+    """Return the registered integer storage code of a by-value enum."""
+    if (not ty or (ty[1] >> 16) & 255 != 0x11 or ty[1] & (1 << 29) or
+            not 0 <= ty[0] < len(lift.meta.typedefs)):
+        return None
     td = lift.meta.typedefs[ty[0]]
-    if not td.is_enum or not 0 <= td.element < len(lift.il.types) or lift.il._type_enum(lift.il.types[td.element]) != 0x08:
+    if not getattr(td, 'is_enum', False) or not 0 <= td.element < len(lift.il.types):
+        return None
+    element = lift.il.types[td.element]
+    if not element or element[1] & (1 << 29):
+        return None
+    te = lift.il._type_enum(element)
+    return te if 4 <= te <= 11 else None
+
+
+def enum_mask(lift, value, ty, text):
+    """Retain a computed integer's bits at an enum assignment or return."""
+    if not value or value._unk or value.kind != 'int' or not value.ty:
         return text
-    return '(%s)(%s)' % (lift.il.type_name(ty), strip_outer(text))
+    storage = enum_storage(lift, ty)
+    if not storage:
+        return text
+    if getattr(value, '_mask_step', (None,))[0] == 'mask' and storage == 8:
+        return '(%s)(%s)' % (lift.il.type_name(ty), strip_outer(text))
+    if (not value.ty[1] & (1 << 29) and 3 <= lift.il._type_enum(value.ty) <= 11 and
+            text != '0' and not text.startswith(lift.il.type_name(ty) + '.')):
+        return 'unchecked((%s)(%s))' % (lift.il.type_name(ty), text)
+    return text

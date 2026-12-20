@@ -1,6 +1,7 @@
 """Folded void instance actions with caller-proven arguments."""
 import re
 
+from il2cpp.initguard import class_flag, is_class_initializer
 from il2cpp.awaiter import _unused_return
 from il2cpp.binary import PE
 from il2cpp.framed_cleanup import framed_cleanup_tail
@@ -153,7 +154,7 @@ def _boxed_flag_borrow(lift,window,flag_reg,frame):
             box.mnemonic!=M.CALL or box.op0_kind!=K.NEAR_BRANCH64 or box.near_branch_target!=getattr(lift,'rt_value_box',None) or
             il.bin.exports.get(box.near_branch_target)!='il2cpp_value_box' or il.addr_candidates.get(box.near_branch_target)): return False
     u=il.decode_slot(klass.ip_rel_memory_address) or {}; ti=u.get('td',-1)
-    if u.get('kind') not in (1,2) or not 0<=ti<len(il.meta.typedefs): return False
+    if u.get('kind') != 1 or not 0<=ti<len(il.meta.typedefs): return False
     td=il.meta.typedefs[ti]
     return (td.is_valuetype and not td.is_enum and il.typedef_full(ti)=='System.Boolean' and
             0<=td.byval<len(il.types) and il._closed_type_key(il.types[td.byval])==(2,0) and il.value_type_size(ti)==1)
@@ -583,10 +584,10 @@ def _bool_transfer(lift, tail, ins):
             field.mnemonic != M.MOV or field.op1_kind != K.MEMORY or field.memory_index != R.NONE or
             not zeroes(zero,R.EDX) or not mov(objarg,R.RCX,origin) or not call(getter) or
             klass.mnemonic != M.MOV or klass.op0_register != R.RCX or klass.memory_base != R.RIP or
-            not mov(keep,value,R.RAX) or cmp.mnemonic != M.CMP or cmp.memory_base != R.RCX or
-            cmp.memory_index != R.NONE or cmp.memory_displacement != 0xe4 or cmp.op1_kind not in (K.IMMEDIATE8TO32,K.IMMEDIATE32) or
+            not mov(keep,value,R.RAX) or not class_flag(lift.il, cmp) or
+            cmp.op1_kind not in (K.IMMEDIATE8TO32,K.IMMEDIATE32) or
             cmp.immediate(1) != 0 or jne.mnemonic != M.JNE or jne.near_branch_target != clear.ip or
-            not call(init) or lift._call_name(init.near_branch_target) != 'il2cpp_runtime_class_init' or
+            not call(init) or not is_class_initializer(lift, init.near_branch_target) or
             not zeroes(clear,R.EDX) or not mov(first,R.RCX,value) or not call(op) or
             test.mnemonic != M.TEST or test.op0_register != saved or test.op1_register != saved or
             null.mnemonic != M.JE or null.op0_kind != K.NEAR_BRANCH64 or not _raises_on_null(lift,null) or
@@ -688,16 +689,14 @@ def shared_bool_tail(lift, ins, args, regs):
     from il2cpp.truth_operator import truth_owner,truth_cast
     rendered=truth_cast(tn,value.text) if truth_owner(il,conversion) else '%s.op_Implicit(%s)'%(tn,value.text)
     if (not member or not result or result._unk or il._closed_type_key(result.ty) != (2,0) or
-            result.text != rendered or args[1] != flag.text or
-            flag.text != '(%s & 0xFF/*z*/)' % result.text):
+            args[1] != flag.text or flag.text != '(%s & 0xFF/*z*/)' % result.text):
         return None
-    if not lift.dry:
-        # MOVZX derives a masked Expr and doesn't count a use on the call
-        # that produced AL. Consume *only that producer's* pending emission;
-        # flushing it as well would evaluate the getter and conversion twice.
-        pending = getattr(lift, '_pending_calls', [])
-        own = [p for p in pending if p[0] is result and p[1] == op.ip]
-        if len(own) != 1 or result._uses:
+    if lift.dry:
+        if result.text != rendered:
             return None
-        pending.remove(own[0])
-    return '%s.%s((bool)(%s)%s) /* shared implementation */' % (recv.text, il.meta.methods[member[1]].name, tn, value.text)
+        argument = '(bool)(%s)%s' % (tn, value.text)
+    else:
+        if getattr(lift, '_bool_conversion', None) != (op.ip, rendered, result):
+            return None
+        argument = result.text
+    return '%s.%s(%s) /* shared implementation */' % (recv.text, il.meta.methods[member[1]].name, argument)

@@ -5,9 +5,7 @@ CFG -> symbolic block execution with phi-merges -> structured control flow
 """
 
 from il2cpp.prelude import *  # noqa: F401,F403
-
-
-
+from il2cpp.text import mask_literals
 
 
 class Block:
@@ -283,9 +281,6 @@ def _can_fall(lines, arm_open):
     return True
 
 
-_TEMP_RX = re.compile(r'^v\d+$')
-
-
 def _in_string(s, i):
     """True if index i of s is inside a string/char literal (backslash-aware)."""
     q = None
@@ -303,34 +298,18 @@ def _in_string(s, i):
 _LIT_RX = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 
 
-def _has_arrow(s):
-    """True if s contains a `->` pointer member access outside any
-    string literal -- _field_expr's PTR-base path renders `obj->field`,
-    which needs the unsafe wrapper exactly like the raw byte-pointer
-    forms (a string literal containing `->` must not trigger it)."""
-    i = s.find('->')
-    while i != -1:
-        if not _in_string(s, i):
-            return True
-        i = s.find('->', i + 2)
-    return False
-
 def _split_args(s, i):
     """Split the top-level comma-separated arguments of a call whose
     opening paren sits at s[i]; returns (args, end_index_after_close)."""
     depth = 0
     args = []
     seg = i + 1
-    j = i
-    n = len(s)
-    while j < n:
-        if _in_string(s, j):
-            j += 1
-            continue
-        c = s[j]
-        if c == '(':
+    masked = mask_literals(s, False)[0]
+    for j in range(i, len(s)):
+        c = masked[j]
+        if c in '([{':
             depth += 1
-        elif c == ')':
+        elif c in ')]}':
             depth -= 1
             if depth == 0:
                 args.append(s[seg:j].strip())
@@ -338,8 +317,7 @@ def _split_args(s, i):
         elif c == ',' and depth == 1:
             args.append(s[seg:j].strip())
             seg = j + 1
-        j += 1
-    return None, j
+    return None, len(s)
 
 
 _OBJOP_RX = re.compile(r'[\w.]*Object\.op_(Equality|Inequality)\(')
@@ -349,12 +327,9 @@ def _objop_fold(ln):
     """`Object.op_Equality(A, B)` -> `(A == B)`; a bare `0` argument is
     the compiled null of an object comparison and renders `null`."""
     while True:
-        m2 = None
-        for m2 in _OBJOP_RX.finditer(ln):
-            if not _in_string(ln, m2.start()):
-                break
-        else:
+        if 'Object.op_' not in ln:
             return ln
+        m2 = _OBJOP_RX.search(mask_literals(ln, False)[0])
         if m2 is None:
             return ln
         args, end = _split_args(ln, m2.end() - 1)
@@ -367,7 +342,7 @@ def _objop_fold(ln):
             b = 'null'
         op = '==' if m2.group(1) == 'Equality' else '!='
         for _k, _v in enumerate((a, b)):
-            if any(ch == '?' and not _in_string(_v, j2) for j2, ch in enumerate(_v)):
+            if any(ch in '?&|^' for ch in mask_literals(_v, False)[0]):
                 if _k == 0:
                     a = '(%s)' % a
                 else:
@@ -378,8 +353,7 @@ def _objop_fold(ln):
 
 def _ends_flow(line):
     s = line.strip()
-    return s in ('break;', 'return;', 'continue;') or s.startswith('return ') \
-        or s.startswith('goto ')
+    return s in ('break;', 'return;', 'continue;', 'throw;') or s.startswith(('return ', 'goto ', 'throw '))
 
 
 def _abandon_at_region_close(blocks, cur, in_loop, stop, regions):

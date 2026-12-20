@@ -1,5 +1,6 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.names import emit_ident, safe_ident, sanitize
+from il2cpp.names import reserve_name, safe_ident
+from il2cpp.text import mask_literals, sub_code
 
 MEMBER_VIS = {0: '', 1: 'private ', 2: 'private protected ', 3: 'internal ',
               4: 'protected ', 5: 'protected internal ', 6: 'public ',
@@ -16,6 +17,17 @@ FA_STATIC = 0x0010
 FA_INITONLY = 0x0020
 FA_LITERAL = 0x0040
 FA_HASRVA = 0x0100
+
+
+def real_sub_names(meta):
+    """Native-looking method names declared by this input need neither casts nor stubs."""
+    names = getattr(meta, '_real_sub_names', None)
+    if names is None:
+        names = frozenset(m.name[4:] for m in getattr(meta, 'methods', ())
+                          if (m.name or '').startswith('sub_') and re.fullmatch(r'sub_[0-9a-f]+', m.name))
+        if meta is not None:
+            meta._real_sub_names = names
+    return names
 
 
 def field_attrs(il, f) -> int:
@@ -41,53 +53,60 @@ def source_field_name(il, fi):
         names = {}
         meta = il.meta
         for td in meta.typedefs:
-            props = {meta.getstr(meta.properties[td.property_start + k][0])
-                     for k in range(getattr(td, 'property_count', 0))}
-            events = {meta.getstr(meta.events[td.event_start + k][0])
-                      for k in range(getattr(td, 'event_count', 0))}
-            members = props | events
-            if not members:
+            if not getattr(td, 'field_count', 0):
                 continue
-            fields = list(meta.type_fields(td))
-            occupied = {safe_ident(sanitize(n)) for n in members}
-            occupied.update(safe_ident(sanitize(meta.fields[i].name)) for i in fields)
-            occupied.update(safe_ident(sanitize(meta.methods[i].name))
-                            for i in meta.type_methods(td))
+            fields = meta.type_fields(td)
+            members = {meta.getstr(meta.properties[td.property_start + k][0])
+                       for k in range(getattr(td, 'property_count', 0))}
+            members.update(meta.getstr(meta.events[td.event_start + k][0])
+                           for k in range(getattr(td, 'event_count', 0)))
+            used = {safe_ident(n): 1 for n in members}
+            if getattr(td, 'name', None):
+                used[safe_ident(td.name)] = 1
+            if getattr(td, 'method_count', 0):
+                used.update((safe_ident(meta.methods[i].name), 1) for i in meta.type_methods(td))
             for k in range(getattr(td, 'nested_count', 0)):
                 ni = meta.nested_types[td.nested_start + k]
                 if 0 <= ni < len(meta.typedefs):
-                    occupied.add(safe_ident(sanitize(meta.typedefs[ni].name)))
+                    used[safe_ident(meta.typedefs[ni].name)] = 1
+            # Preserve legal originals before reserving aliases such as a-b -> a_b.
+            pending = []
             for i in fields:
                 raw = meta.fields[i].name
                 backing = re.fullmatch(r'<(.+)>k__BackingField', raw)
-                member = backing.group(1) if backing else raw
-                if member not in members:
-                    continue
-                # Explicit-interface members carry dots (A.B.C.name) no field
-                # identifier can spell; flatten every non-word char so storage
-                # stays one token the backing-field fold matches.
-                stem = '__field_' + safe_ident(re.sub(r'[^A-Za-z0-9_]', '_', member))
-                name = stem
-                suffix = 2
-                while name in occupied:
-                    name = stem + '_' + str(suffix)
-                    suffix += 1
-                occupied.add(name)
-                names[i] = name
+                member = backing[1] if backing else raw
+                stem = safe_ident(raw.replace('.', '_'))
+                if member in members:
+                    stem = '__field_' + safe_ident(member.replace('.', '_'))
+                if stem == raw and stem not in used:
+                    used[stem] = 1
+                else:
+                    pending.append((i, stem))
+            for i, stem in pending:
+                names[i] = reserve_name(used, stem, key=str)
         il._source_field_names = names
-    return names.get(fi, emit_ident(il.meta.fields[fi].name))
+    return names.get(fi) or safe_ident(il.meta.fields[fi].name.replace('.', '_'))
+
+
+def declared_member_names(il, td):
+    """Local names which can hide an inherited C# member."""
+    meta = il.meta
+    names = {source_field_name(il, i) for i in meta.type_fields(td)}
+    if getattr(td, 'method_count', 0):
+        names.update(safe_ident(meta.methods[i].name) for i in meta.type_methods(td))
+    for kind in ('property', 'event'):
+        count = getattr(td, kind + '_count', 0)
+        if count:
+            table = meta.properties if kind == 'property' else meta.events
+            start = getattr(td, kind + '_start')
+            names.update(safe_ident(meta.getstr(table[start+i][0])) for i in range(count))
+    for i in range(getattr(td, 'nested_count', 0)):
+        names.add(safe_ident(meta.typedefs[meta.nested_types[td.nested_start + i]].name))
+    return names
 
 
 def declares_member_name(il, td, name):
-    """Could a declaration on this type hide an inherited C# member?"""
-    meta = il.meta
-    names = [source_field_name(il, i) for i in meta.type_fields(td)]
-    names.extend(meta.methods[i].name for i in meta.type_methods(td))
-    for table, start, count in ((meta.properties, td.property_start, td.property_count),
-                                (meta.events, td.event_start, td.event_count)):
-        names.extend(meta.getstr(table[start+i][0]) for i in range(count))
-    names.extend(meta.typedefs[i].name for i in meta.nested_types[td.nested_start:td.nested_start+td.nested_count])
-    return any(safe_ident(n) == name for n in names)
+    return name in declared_member_names(il, td)
 
 
 class UsingTracker:
@@ -98,11 +117,11 @@ class UsingTracker:
     in the game metadata are emitted, so string literals and member paths
     can't smuggle in fake ones."""
     _DOTID_RX = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+')
-    _STR_RX = re.compile(r'"(?:[^"\\]|\\.)*"')
 
     def __init__(self, il2: 'Il2Cpp' = None):
         self._valid = il2.all_namespaces if il2 is not None else None
         self.used: set = set()
+        self._in_comment = False
 
     def add_name(self, dotted: str):
         """Collect the namespace prefix of one dotted identifier: the longest
@@ -123,9 +142,9 @@ class UsingTracker:
                     break
 
     def add_text(self, text: str):
-        """Collect every dotted identifier in a chunk of rendered source;
-        string literals are masked out first."""
-        for m in self._DOTID_RX.finditer(self._STR_RX.sub('', text)):
+        """Collect dotted names in code, carrying block comments across lines."""
+        code, self._in_comment = mask_literals(text, self._in_comment)
+        for m in self._DOTID_RX.finditer(code):
             self.add_name(m.group(0))
 
     def render(self, skip=()) -> List[str]:
@@ -161,10 +180,7 @@ def collision_heads(buf_text, file_ns, uses, short_to_ns):
     the remaining head must resolve unambiguously (one visible typedef and
     no visible namespace final-segment match). Computed on masked text so
     strings/comments can only over-keep."""
-    try:
-        masked = UsingTracker._STR_RX.sub("", buf_text)
-    except Exception:
-        masked = buf_text
+    masked = mask_literals(buf_text, False)[0]
     vis_ns = set(uses or ())
     if file_ns:
         parts = file_ns.split(".")
@@ -191,51 +207,21 @@ def strip_namespaces(lines: List[str], uses: set, file_ns="", dup=()) -> List[st
     String literals and // comments are left untouched."""
     order = sorted(uses, key=lambda u: (-len(u), u))
 
-    def rewrite(s: str) -> str:
-        out = []
-        i = 0
-        n = len(s)
-        while i < n:
-            ch = s[i]
-            if ch in ('"', "'"):
-                j = i + 1
-                while j < n and s[j] != ch:
-                    j += 2 if s[j] == '\\' else 1
-                out.append(s[i:min(j + 1, n)])
-                i = j + 1
-                continue
-            if ch == '/' and i + 1 < n and s[i + 1] == '/':
-                out.append(s[i:])
-                break
-            j = i
-            while j < n and s[j] not in '"\'':
-                if s[j] == '/' and j + 1 < n and s[j + 1] == '/':
-                    break
-                j += 1
-            code = s[i:j]
+    def rep(match):
+        chain = match[0]
+        for ns in order:
+            if chain.startswith(ns + '.'):
+                rest = chain[len(ns) + 1:]
+                head = rest.partition('.')[0]
+                # A same-named namespace or another visible type hides the shortened head.
+                return chain if head == ns.rpartition('.')[2] or head in dup else rest
+        return chain
 
-            def rep(m):
-                chain = m.group(0)
-                for u in order:
-                    if chain.startswith(u + '.'):
-                        rest = chain[len(u) + 1:]
-                        # Self-shadow: the stripped prefix ends where the
-                        # remainder begins (`HID.HIDDeviceDescriptor` from
-                        # `...HID.HID...`). Shortening rebinds the head to
-                        # the namespace instead of the nested owner, so the
-                        # full chain stays.
-                        if rest.split('.')[0] == u.split('.')[-1]:
-                            return chain
-                        if rest.split('.')[0] in dup:
-                            return chain
-                        return rest
-                return chain
-
-            out.append(_NS_CHAIN_RX.sub(rep, code))
-            i = j
-        return ''.join(out)
-
-    return [rewrite(l) for l in lines]
+    result, comment = [], False
+    for line in lines:
+        masked, comment = mask_literals(line, comment)
+        result.append(sub_code(_NS_CHAIN_RX, rep, line, masked))
+    return result
 
 
 _NAMEOF_DENY = {
@@ -252,41 +238,17 @@ def nameof_sugar(lines: List[str], members) -> List[str]:
     the identifier text, so the runtime value is unchanged; the denylist
     keeps common-word members out. Only whole arguments convert (the
     literal is preceded by '(' or ',' and followed by ')' or ',')."""
-    out = []
-    for raw in lines:
-        i = 0
-        n = len(raw)
-        res = []
-        while i < n:
-            ch = raw[i]
-            if ch in ('"', "'"):
-                j = i + 1
-                while j < n and raw[j] != ch:
-                    j += 2 if raw[j] == '\\' else 1
-                lit = raw[i:min(j + 1, n)]
-                if ch == '"' and i > 0 and raw[i - 1] in '(,' \
-                        and min(j + 1, n) < n and raw[j + 1] in '),':
-                    m = _NAMEOF_LIT_RX.match(lit)
-                    if m and m.group(1) in members and m.group(1) not in _NAMEOF_DENY:
-                        # the enum member declaration escapes keywords
-                        # (safe_ident), so the nameof text must match it.
-                        res.append('nameof(%s.%s)' % (members[m.group(1)], safe_ident(m.group(1))))
-                        i = j + 1
-                        continue
-                res.append(lit)
-                i = j + 1
-                continue
-            if ch == '/' and i + 1 < n and raw[i + 1] == '/':
-                res.append(raw[i:])
-                i = n
-                break
-            j = i
-            while j < n and raw[j] not in '"\'':
-                if raw[j] == '/' and j + 1 < n and raw[j + 1] == '/':
-                    break
-                j += 1
-            res.append(raw[i:j])
-            i = j
-        out.append(''.join(res))
-    return out
+    out, comment = [], False
+    for line in lines:
+        masked, comment = mask_literals(line, comment)
 
+        def replace(m):
+            name = m[1]
+            if (not m.start() or m.end() == len(line) or masked[m.start()-1] not in '(,' or
+                    masked[m.end()] not in '),' or name not in members or name in _NAMEOF_DENY or
+                    safe_ident(name) != name):
+                return m[0]
+            return 'nameof(%s.%s)' % (members[name], name)
+
+        out.append(_NAMEOF_LIT_RX.sub(replace, line) if '"' in line else line)
+    return out

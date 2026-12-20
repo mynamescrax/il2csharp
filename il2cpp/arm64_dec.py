@@ -17,10 +17,11 @@ class Arm64Decompiler(Decompiler):
         self.skip_ips = set()
         self.entry_ip = inss[0].ip
         self.last_ip = inss[-1].next_ip
-        self._flat_insns = inss
-        self._flat_ip_idx = {ins.ip: i for i, ins in enumerate(inss)}
         self._pad_bids = set()
-        kept, _over = self._trace_reachable(inss, self.entry_ip, self.last_ip)
+        fetch = {ins.ip: ins for ins in inss}.get
+        kept, over = self._trace_reachable(fetch, self.entry_ip, self.last_ip, self.last_ip)
+        if over:
+            raise IncompleteLift('truncated ARM64 disassembly')
         if not kept:
             return ['/* empty */']
         blocks, bmap = self._make_blocks(kept, self.skip_ips)

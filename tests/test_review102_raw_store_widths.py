@@ -292,10 +292,11 @@ def test_rmw_dword_widens():
     assert lift.out == [(0x1000, "((int*)((byte*)num1 + 0x0))[0] = ((int*)((byte*)num1 + 0x0))[0] + 11;", None)]
 
 
-def test_rmw_word_stays_raw():
+def test_rmw_word_uses_two_bytes_and_narrows_the_result():
     lift = lift_of({"RBX": Expr("num1", None, "int")})
     lift._rmw_mem(decode(bytes((0x66, 0x83, 0x03, 0x0B))), None, "+")
-    assert lift.out == [(0x1000, "*(num1 + 0x0) = *(num1 + 0x0) + 11;", None)]
+    target = "((short*)((byte*)num1 + 0x0))[0]"
+    assert lift.out == [(0x1000, f"{target} = unchecked((short)({target} + 11));", None)]
 
 
 def test_mem_lvalue_dotted_raw_records_parts():

@@ -17,10 +17,12 @@ import sys
 import tempfile
 import zipfile
 
-from check_shift_methods import digest, serial
-
-BINARY='163982a57e2e6e4c8f4558f6e968e9ba73e422d9b736cb4efef1e0674d5ab806'
-METADATA='bd92f36e124ec3b236ef6bc3ead42eed3c322b15f403ecdc078f7c8dee5c75e1'
+if __package__:
+    from .check_shift_methods import BINARY, METADATA, serial
+    from .corpus_common import check_destinations, sha256
+else:
+    from check_shift_methods import BINARY, METADATA, serial
+    from corpus_common import check_destinations, sha256
 
 
 def _ids(text):
@@ -78,7 +80,9 @@ def main():
     grp=ap.add_mutually_exclusive_group(required=True);grp.add_argument('--selection',type=Path);grp.add_argument('--mi',nargs='+')
     ap.add_argument('--save',type=Path,help='write the aggregate report without native or emitted code')
     args=ap.parse_args();root=Path(__file__).resolve().parents[1];b=args.binary.resolve();m=args.metadata.resolve()
-    if digest(b)!=BINARY or digest(m)!=METADATA:ap.error('requires the matching second Windows x64/v31 Shift fixture')
+    if args.save:
+        check_destinations([b, m], [args.save])
+    if sha256(b)!=BINARY or sha256(m)!=METADATA:ap.error('requires the matching second Windows x64/v31 Shift fixture')
     ids=_ids(args.selection.read_text('ascii') if args.selection else ' '.join(args.mi));before=_sha(root,args.before);after=_sha(root,args.after)
     if before==after:ap.error('specify two different commits')
     folder=root/'work';folder.mkdir(exist_ok=True)
@@ -86,7 +90,9 @@ def main():
         a=lift(root,Path(t),before,ids,b,m);z=lift(root,Path(t),after,ids,b,m)
         result=compare(ids,a,z);result.update(before_sha=before,after_sha=after,binary_sha256=BINARY,metadata_sha256=METADATA,pythonhashseed=0)
     print(json.dumps({k:v for k,v in result.items() if k!='rows'},indent=2))
-    if args.save:args.save.write_text(json.dumps(result,indent=2)+'\n',encoding='utf8')
+    if args.save:
+        with args.save.open('x',encoding='utf8') as stream:
+            stream.write(json.dumps(result,indent=2)+'\n')
 
 
 if __name__=='__main__':main()

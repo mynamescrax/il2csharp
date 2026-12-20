@@ -1,27 +1,20 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.cfg import INT_TY, _match_brace
-from il2cpp.csharp import FA_LITERAL, FA_STATIC, field_attrs
+from il2cpp.cfg import INT_TY, _ends_flow, _match_brace
+from il2cpp.csharp import FA_LITERAL, FA_STATIC, field_attrs, real_sub_names
 from il2cpp.metadata import MethodDef, source_params
 from il2cpp.names import safe_ident
 from il2cpp.stmt_text import _split_top
-from il2cpp.text import mask_literals
+from il2cpp.text import _MASK_RX, _outer_parens, mask_literals, masked_lines, rename_tokens, sub_code
 from il2cpp.expr import _mentions
 from il2cpp.allocation_sink import allocation_sinks
 
 class _HighLevelMixin:
     def _jumps_into(self, lines, lo, hi) -> bool:
         """Any goto outside [lo, hi) targets a label inside the span."""
-        inner = {m.group(1) for k in range(lo, min(hi, len(lines)))
-                 for m in self._GOTO_RX.finditer(lines[k])}
-        labels = {lines[k].strip()[:-1] for k in range(lo, min(hi, len(lines)))
-                  if self._LBLDEF_RX.match(lines[k].strip())}
-        for k, st in enumerate(lines):
-            if lo <= k < hi:
-                continue
-            for m in self._GOTO_RX.finditer(st):
-                if m.group(1) in labels and m.group(1) not in inner:
-                    return True
-        return False
+        labels = {s.strip()[:-1] for s in lines[lo:hi] if self._LBLDEF_RX.match(s.strip())}
+        return bool(labels) and any(target in labels for k, st in enumerate(lines)
+                                    if not lo <= k < hi and 'goto ' in st
+                                    for target in self._LD_GOTO_RX.findall(mask_literals(st, False)[0]))
 
     def _redundant_else(self, lines: List[str]) -> List[str]:
         """Drop an `else` arm's keyword when the if-arm provably ends
@@ -66,8 +59,7 @@ class _HighLevelMixin:
                     if out[q].strip():
                         last = out[q].strip()
                         break
-                if not last.startswith(('return', 'throw', 'goto ',
-                                        'break;', 'continue;')):
+                if not _ends_flow(last):
                     continue
                 nxt = i + 1
                 while nxt < n and not out[nxt].strip():
@@ -85,208 +77,47 @@ class _HighLevelMixin:
             drop = set(fold)
             out = [ln for x, ln in enumerate(out) if x not in drop]
 
-    def _lock_sugar(self, lines: List[str]) -> List[str]:
-        """lock (obj) { ... } for the compiled Monitor shape: Enter(obj,
-        &taken) ... if (taken != 0) { Exit(obj); }. MSVC duplicates the
-        finally guard on every exit path, so a lock region collects every
-        guard up to the next Enter of the same flag; the duplicated guards
-        vanish inside the lock (Exit is implicit) and the last one closes
-        the block."""
-        out = list(lines)
-        for _ in range(8):
-            # segment: each Enter owns the guards up to the next Enter
-            enters = []
-            for i, st in enumerate(out):
-                m = self._ENTER_RX.match(st.strip())
-                if m:
-                    enters.append((i, m.group(1).strip(), m.group(2)[1:]))
-            hit = None
-            for e, (i, obj, flag) in enumerate(enters):
-                stop = enters[e + 1][0] if e + 1 < len(enters) else len(out)
-                guards = []
-                for k in range(i + 1, min(stop, len(out) - 3)):
-                    if out[k].strip() not in ('if (%s != 0)' % flag,
-                                              'if (!(%s == 0))' % flag):
-                        continue
-                    em = self._EXIT_RX.match(out[k + 2].strip()) \
-                        if out[k + 1].strip() == '{' else None
-                    if em and self._norm_obj(em.group(1)) == obj \
-                            and out[k + 3].strip() == '}':
-                        guards.append(k)
-                if guards and stop - i < 400:
-                    hit = (i, guards, obj)
-                    break
-            if hit is None:
-                return out
-            i, guards, obj = hit
-            last = guards[-1]
-            body = out[i + 1:last]
-            for g in reversed(guards[:-1]):
-                # drop each duplicated finally guard (4 balanced lines)
-                body = [s for j, s in enumerate(body) if not (g - i - 1 <= j < g - i + 3)]
-            out = out[:i] + ['lock (%s)' % obj, '{'] + body + ['}'] + out[last + 4:]
-        return out
+    _MONITOR_ENTER = re.compile(r'System\.Threading\.Monitor\.Enter\((\w+), ref (flag\d+)\);')
+    _USING_LOCAL = re.compile(r'(?:global::)?System\.IDisposable (\w+) = .+;')
 
-    @staticmethod
-    def _norm_obj(s: str) -> str:
-        return re.sub(r'^\*\((&?[\w.]+) \+ 0x0\)$', r'\1', s.strip())
-
-    # ------------------------------------------------------------------
-    _GUARD_HDR_RX = re.compile(r'^if \(([\w.]+) != null\)$')
-    _GUARD_HDR2_RX = re.compile(r'^if \(!\(([\w.]+) == null\)\)$')
-    _DISPOSE_RX = re.compile(r'^([\w.]+)\.Dispose\(\);$')
-    _NEWDECL_RX = re.compile(r'^[\w.<>\[\],` ]+? ([\w.]+) = (new .+);$')
-
-    _CASTDISP_RX = re.compile(r'^sub_\w+\(0, typeof\(System\.IDisposable\), (.+?), ')
-    _HDRDREF_RX = re.compile(r'^\*\((&?[\w.\[\]]+) \+ 0x0\)$')
-    _NEZERO_RX = re.compile(r'^if \((.+) != 0\)$')
-    _NEZERO2_RX = re.compile(r'^if \(!\((.+) == 0\)\)$')
-    _EZERO_RX = re.compile(r'^if \((.+) == 0\)$')
-
-    @staticmethod
-    def _match_brace(st: List[str], open_idx: int):
-        """Index of the line closing the brace opened at open_idx ('{')."""
-        d = 0
-        for k in range(open_idx, len(st)):
-            d += st[k].count('{') - st[k].count('}')
-            if k > open_idx and d <= 0:
-                return k
-        return None
-
-    def _dispose_guard_recv(self, fin: List[str]):
-        """The disposable X for a dispose guard of either orientation --
-        `if (R != 0) { cast(IDisposable, R); ... }` or `if (R == 0) { }
-        else { cast(...); ... }` -- where R is X or its header deref
-        `*(X + 0x0)` / `*(&X + 0x0)`. None for anything else.
-        Returns (X, dup temps)."""
-        if len(fin) < 4 or fin[1] != '{':
-            return None
-        m = self._NEZERO_RX.match(fin[0]) or self._NEZERO2_RX.match(fin[0])
-        if m:
-            if '}' not in fin[2:]:
-                return None
-            close = fin.index('}', 2)
-            if close + 1 != len(fin):
-                return None
-            inner = fin[2:close]
-            cond_r = m.group(1)
-        else:
-            m2 = self._EZERO_RX.match(fin[0])
-            if not (m2 and len(fin) >= 6 and fin[2] == '}' and fin[3] == 'else'
-                    and fin[4] == '{'):
-                return None
-            close = fin.index('}', 5)
-            if close + 1 != len(fin):
-                return None
-            inner = fin[5:close]
-            cond_r = m2.group(1)
-        cm = self._CASTDISP_RX.match(inner[0]) if inner else None
-        if not cm:
-            return None
-        dups = []
-        for b in inner[1:]:
-            if self._CASTDISP_RX.match(b):
-                continue
-            dm2 = re.match(r'^([\w.]+) = sub_\w+\(', b)
-            if dm2:
-                dups.append(dm2.group(1))
-                continue
-            if b.startswith('goto '):
-                continue
-            return None
-
-        def base(r: str) -> str:
-            hm = self._HDRDREF_RX.match(r.strip())
-            return (hm.group(1) if hm else r.strip()).lstrip('&')
-
-        x = base(cm.group(1))
-        if base(cond_r) != x:
-            return None
-        return x, dups
-
-    def _using_fold(self, lines, st, i, fb, x):
-        """For a finally at i closing at fb with disposable x: fold the
-        enclosing `T x = new ...; try { B } finally { dispose }` into
-        `using (x) { B }`. The raw braces may drift unbalanced inside the
-        try body, so the try span is located tolerantly (nearest `}`
-        above the finally, nearest `try {` above that)."""
-        j = i - 1
-        while j >= 0 and not st[j]:
-            j -= 1
-        if j < 0 or st[j] != '}':
-            return None
-        tb = j
-        k = tb - 1
-        tri = None
-        while k > 0:
-            if st[k] == 'finally':
-                return None
-            if st[k] == '{' and st[k - 1] == 'try':
-                tri = k - 1
-                break
-            k -= 1
-        if tri is None:
-            return None
-        dm = self._NEWDECL_RX.match(st[tri - 1]) if tri > 0 else None
-        reass = any(re.match(r'^%s = ' % re.escape(x), b) for b in st[tri + 2:tb])
-        if not (dm and dm.group(1) == x) or reass:
-            return None
-        if self._jumps_into(lines, tri + 2, fb):
-            return None
-        seg = ['using (%s)' % x, '{'] + lines[tri + 2:tb] + ['}']
-        return lines[:tri] + seg + lines[fb + 1:]
-
-    def _using_pass(self, lines: List[str]) -> List[str]:
+    def _resource_blocks(self, lines):
+        """Only a complete, private try/finally proves lock or using semantics."""
+        if 'finally' not in lines:
+            return lines
         st = [s.strip() for s in lines]
-        n = len(lines)
-        i = 0
-        while i < n:
-            if st[i] == 'finally' and i + 1 < n and st[i + 1] == '{':
-                fb = self._match_brace(st, i + 1)
-                if fb is not None:
-                    g = self._dispose_guard_recv(st[i + 2:fb])
-                    if g is not None:
-                        x, dups = g
-                        dup_live = any(
-                            re.search(r'(?<![\w.])%s(?![\w])' % re.escape(d), s2)
-                            for d in dups for s2 in st[:i] + st[fb + 1:])
-                        if not dup_live:
-                            fold = self._using_fold(lines, st, i, fb, x)
-                            if fold is not None:
-                                return fold
-                            return lines[:i + 1] + ['{', '%s?.Dispose();' % x, '}'] \
-                                + lines[fb + 1:]
-            # bare in-body guard: if (R != 0) { cast(R); [dup;] } -> X?.Dispose();
-            if st[i].startswith('if (') and i + 1 < n and st[i + 1] == '{' \
-                    and '}' not in st[i]:
-                cb = self._match_brace(st, i + 1)
-                if cb is not None:
-                    g = self._dispose_guard_recv(st[i:cb + 1])
-                    if g is not None:
-                        x, dups = g
-                        dup_live = any(
-                            re.search(r'(?<![\w.])%s(?![\w])' % re.escape(d), s2)
-                            for d in dups for s2 in st[:i] + st[cb + 1:])
-                        if not dup_live:
-                            return lines[:i] + ['%s?.Dispose();' % x] + lines[cb + 1:]
-            i += 1
+        for i in range(len(st) - 3, 0, -1):
+            if st[i:i + 2] != ['try', '{']:
+                continue
+            end = _match_brace(st, i + 1)
+            if end < 0 or st[end + 1:end + 3] != ['finally', '{']:
+                continue
+            close = _match_brace(st, end + 2)
+            if close < 0 or self._jumps_into(lines, i, close + 1):
+                continue
+            cleanup = st[end + 3:close]
+            resource = self._USING_LOCAL.fullmatch(st[i - 1])
+            enter = self._MONITOR_ENTER.fullmatch(st[i + 2])
+            if resource and cleanup == [resource[1] + '?.Dispose();']:
+                token, start, body, kind = resource[1], i, i + 2, 'using'
+            elif enter and i > 1:
+                token, flag = enter.groups()
+                if (not st[i - 2].startswith('object ' + token + ' = ') or
+                        st[i - 1] != f'bool {flag} = false;' or
+                        cleanup != [f'if ({flag})', '{', f'System.Threading.Monitor.Exit({token});', '}'] or
+                        len(re.findall(r'\b' + flag + r'\b', '\n'.join(st))) != 3):
+                    continue
+                start, body, kind = i - 1, i + 3, 'lock'
+            else:
+                continue
+            # Both constructs capture the receiver before entering the body.
+            if any(_mentions(line, token) and re.search(r'\b(?:ref|out|in)\b|&|=(?!=)|\+\+|--', line)
+                   for line in st[body:end]):
+                continue
+            replacement = [f'{kind} ({token})', '{'] + lines[body:end] + ['}']
+            lines = lines[:start] + replacement + lines[close + 1:]
+            st = st[:start] + [s.strip() for s in replacement] + st[close + 1:]
         return lines
 
-    def _using_sugar(self, lines: List[str]) -> List[str]:
-        """using (x) { ... } for the compiled finally-dispose guard. The
-        finally renders as `if (R != 0) { cast(IDisposable, R); ... }`
-        with R the disposable (possibly through its header deref). The
-        guard simplifies to `x?.Dispose();`, and a directly preceding
-        `T x = new ...;` folds the whole try/finally into `using (x)`.
-        The fixpoint folds nested usings inside-out."""
-        for _ in range(12):
-            new = self._using_pass(lines)
-            if new == lines:
-                return lines
-            lines = new
-        return lines
-
-    # ------------------------------------------------------------------
     _ASGN_RX = re.compile(r'^(.+?) = (.*);$')
     _NULLCOND_RX = re.compile(r'^([\w.]+) != null$')
     _NULLCOND2_RX = re.compile(r'^!\(([\w.]+) == null\)$')
@@ -394,20 +225,13 @@ class _HighLevelMixin:
                     key = tm.group(1) if tm else mm.group(1)
                     lvs.append((mm.group(1), key, tm is not None))
                 if lvs is not None and lvs[0][1] == lvs[1][1] \
-                        and '&&' not in m1.group(1) and '=' not in m1.group(1)[1:] \
+                        and re.fullmatch(r'(?:this\.)?[A-Za-z_]\w*', lvs[0][1]) \
+                        and not (lvs[0][2] and lvs[1][2] and lvs[0][0] != lvs[1][0]) \
                         and '?' not in lines[i]:
                     lv = lvs[0][0] if lvs[0][2] or not lvs[1][2] else lvs[1][0]
                     cond = s[3:].strip()
                     if cond.startswith('(') and cond.endswith(')'):
                         cond = cond[1:-1]
-                    cm = self._null_test_var(cond)
-                    if cm and m2.group(2).strip() == 'null' \
-                            and m1.group(2).startswith(cm + '.'):
-                        out.append('%s%s = %s?.%s;' % (
-                            lines[i][:len(lines[i]) - len(lines[i].lstrip())],
-                            lv, cm, m1.group(2)[len(cm) + 1:]))
-                        i += 8
-                        continue
                     rhs_a, rhs_b = m1.group(2), m2.group(2)
                     sa = self._ternary_stripped(rhs_a)
                     sb = self._ternary_stripped(rhs_b)
@@ -558,62 +382,47 @@ class _HighLevelMixin:
         return out
 
     # ------------------------------------------------------------------
-    def _null_conditional(self, lines: List[str]) -> List[str]:
-        """`if (x != null) { x.M(...); }` -> `x?.M(...);` when the guarded
-        body is a single statement rooted at the tested object."""
-        out: List[str] = []
+    @staticmethod
+    def _guarded_member(token, expr, *, call=False):
+        if not token or not token.isidentifier() or not expr.startswith(token + '.'):
+            return False
+        head, paren, args = expr[len(token) + 1:].partition('(')
+        if not re.fullmatch(r'\w+(?:\.\w+)*(?:<[\w., ]+>)?', head):
+            return False
+        return _outer_parens(paren + args) if paren else not call
+
+    def _null_conditional(self, lines):
+        """Collapse one invocation, leaving writes and owned else arms in place."""
+        out = []
         i = 0
-        n = len(lines)
-        while i < n:
-            s = lines[i].strip()
-            m = self._null_test_var(s[4:-1].strip()) if s.startswith('if (') and s.endswith(')') else None
-            if m and i + 3 < n and lines[i + 1].strip() == '{' \
-                    and lines[i + 3].strip() == '}':
-                j = i + 4
-                while j < n and not lines[j].strip():
-                    j += 1
-                # An else (including else-if) belongs to this if. Consuming
-                # only its true arm leaves invalid C# and loses its guard.
-                # A comment/directive can hide the next token: decline there.
-                if j < n and (re.match(r'else\b', lines[j].lstrip()) or
-                              lines[j].lstrip().startswith(('//', '/*', '#'))):
-                    out.append(lines[i])
-                    i += 1
-                    continue
-                st = lines[i + 2].strip()
-                if st.startswith(m + '.') and not re.match(
-                        r'[\w.\[\]<>]+\s*(?:[+\-*/%&|^]|\?\?)?\s*=', st[len(m) + 1:]):
-                    out.append(lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-                               + st[:len(m)] + '?.' + st[len(m) + 1:])
-                    i += 4
-                    continue
-            # inverted shape: if (x == null) { } else { x.M(); }
-            m2 = re.match(r'^([\w.]+) == null$', s[4:-1].strip()) if s.startswith('if (') and s.endswith(')') else None
-            if m2 and i + 6 < n and lines[i + 1].strip() == '{' \
-                    and lines[i + 2].strip() == '}' and lines[i + 3].strip() == 'else' \
-                    and lines[i + 4].strip() == '{' and lines[i + 6].strip() == '}':
-                st = lines[i + 5].strip()
-                if st.startswith(m2.group(1) + '.') and not re.match(
-                        r'[\w.\[\]<>]+\s*(?:[+\-*/%&|^]|\?\?)?\s*=', st[len(m2.group(1)) + 1:]):
-                    out.append(lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-                               + st[:len(m2.group(1))] + '?.' + st[len(m2.group(1)) + 1:])
-                    i += 7
+        while i < len(lines):
+            head = lines[i].strip()
+            if head.startswith('if (') and head.endswith(')') and i + 3 < len(lines):
+                cond = head[4:-1].strip()
+                token = self._null_test_var(cond)
+                block = [s.strip() for s in lines[i + 1:i + 7]]
+                used = 0
+                if token and block[0] == '{' and block[2] == '}':
+                    after = next((s.lstrip() for s in lines[i + 4:] if s.strip()), '')
+                    if not after.startswith(('else', '//', '/*', '#')):
+                        used, stmt = 4, block[1]
+                elif (len(block) == 6 and block[:4] == ['{', '}', 'else', '{'] and block[5] == '}'
+                      and cond.endswith(' == null')):
+                    token, used, stmt = cond[:-8], 7, block[4]
+                if used and stmt.endswith(';') and self._guarded_member(token, stmt[:-1], call=True):
+                    out.append(lines[i][:len(lines[i]) - len(lines[i].lstrip())] + token + '?' + stmt[len(token):])
+                    i += used
                     continue
             out.append(lines[i])
             i += 1
         return out
 
-    # ------------------------------------------------------------------
     _NULLTERN_RX = re.compile(
         r'^((?:[A-Za-z_][\w.]*(?:<[^=]*?>)?(?:\[\d*\])*(?:\* )?) )?'      # decl type
         r'([\w.\[\]]+) = (\()?([\w.\[\]]+) (==|!=) null(\))? \? ([^;]+) : ([^;]+);$')
 
     def _null_ternary_sugar(self, lines: List[str]) -> List[str]:
-        """`obj == null ? null : obj.Member` (either orientation) renders as
-        `obj?.Member`; `obj != null ? obj : fallback` (either orientation)
-        renders as `obj ?? fallback`. A `0` arm is the mislifted null
-        constant and folds like `null`; the member arm must root at the
-        tested object so swapped-arm shapes never match."""
+        """Fold only a stable receiver with a real null arm or fallback."""
         out = []
         for raw in lines:
             s = raw.strip()
@@ -624,11 +433,7 @@ class _HighLevelMixin:
             pre, lv, popen, t, op, pclose, a, b = m.groups()
             a = a.strip()
             b = b.strip()
-            # a bare integer literal can never be null -- a textual
-            # `1 != null` match (AnimationCurve.cs:571) is not a real
-            # nullable check; leave the honest original text alone
-            # rather than synthesize `??`/`?.` sugar over it.
-            if t.lstrip('-').isdigit():
+            if not t.isidentifier() or pclose and not popen:
                 out.append(raw)
                 continue
             # the condition can be parenthesized alone (`(t == null)`,
@@ -649,16 +454,11 @@ class _HighLevelMixin:
                 continue
             ind = raw[:len(raw) - len(raw.lstrip())]
             hit = None
-            if op == '==':
-                if a in ('null', '0') and b.startswith(t + '.'):
-                    hit = '%s?.%s' % (t, b[len(t) + 1:])
-                elif b == t:
-                    hit = '%s ?? %s' % (t, a)
-            else:
-                if b in ('null', '0') and a.startswith(t + '.'):
-                    hit = '%s?.%s' % (t, a[len(t) + 1:])
-                elif a == t:
-                    hit = '%s ?? %s' % (t, b)
+            when_null, when_present = (a, b) if op == '==' else (b, a)
+            if when_null == 'null' and self._guarded_member(t, when_present):
+                hit = t + '?' + when_present[len(t):]
+            elif when_present == t:
+                hit = f'{t} ?? {when_null}'
             if hit is None:
                 out.append(raw)
             else:
@@ -666,70 +466,6 @@ class _HighLevelMixin:
         return out
 
     # ------------------------------------------------------------------
-    _SWHDR_RX = re.compile(r'^switch \((.+)\)$')
-    _CASE_RX = re.compile(r'^case (-?\d+):$')
-
-    def _switch_to_if(self, lines: List[str]) -> List[str]:
-        """A switch with at most two case labels is an if/else-if: the jump
-        table compiled away exactly that shape. Section-final `break;`
-        statements belong to the switch, not to a loop, and are dropped."""
-        out: List[str] = []
-        i = 0
-        n = len(lines)
-        while i < n:
-            m = self._SWHDR_RX.match(lines[i].strip())
-            if not (m and i + 1 < n and lines[i + 1].strip() == '{'):
-                out.append(lines[i])
-                i += 1
-                continue
-            idx = m.group(1)
-            j = i + 2
-            groups: List[Tuple[List[int], int, int]] = []  # (labels, body_start, body_end)
-            labels: List[int] = []
-            ok = True
-            while j < n:
-                cs = lines[j].strip()
-                cm = self._CASE_RX.match(cs)
-                if cm:
-                    labels.append(int(cm.group(1)))
-                    j += 1
-                    continue
-                if cs == '{':
-                    d = 1
-                    k = j + 1
-                    while k < n and d:
-                        t = lines[k].strip()
-                        d += t.count('{') - t.count('}')
-                        k += 1
-                    if d:
-                        ok = False
-                        break
-                    groups.append((labels, j, k))   # body is lines[j+1:k-1]
-                    labels = []
-                    j = k
-                    continue
-                if cs == '}':
-                    j += 1
-                    break
-                ok = False
-                break
-            flat = [L for g in groups for L in g[0]]
-            if not ok or len(groups) < 1 or len(flat) > 2:
-                out.append(lines[i])
-                i += 1
-                continue
-            indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-            for gi, (labs, bs, be) in enumerate(groups):
-                cond = ' || '.join('%s == %d' % (idx, L) for L in labs)
-                out.append('%s%s (%s)' % (indent, 'if' if gi == 0 else 'else if', cond))
-                out.append(indent + '{')
-                body = lines[bs + 1:be - 1]
-                if body and body[-1].strip() == 'break;':
-                    body = body[:-1]
-                out.extend(body)
-                out.append(indent + '}')
-            i = j
-        return out
     _INC_RX = re.compile(r'^(v\d+) = \(?\1 ([+-]) (\d+)\)?;$')
     _LEN_RX = re.compile(r'(?<![\w.])(\w+) (<|>=) \*\((.+?) \+ 0x18\)')
 
@@ -749,7 +485,7 @@ class _HighLevelMixin:
                     return '%s %s %s.Count' % (m.group(1), m.group(2), recv)
             return '%s %s %s.Length' % (m.group(1), m.group(2), recv)
         masked, _ = self._mask_literals(cond, False)
-        return self._sub_outside_literals(self._LEN_RX, rep, cond, masked)
+        return sub_code(self._LEN_RX, rep, cond, masked)
 
     _NATIVELEN_RX = re.compile(r'(?:\(\(byte\*\)([\w.]+) \+ 0x28\)\[0\]|\*\(([\w.]+) \+ 0x28\))')
 
@@ -768,7 +504,7 @@ class _HighLevelMixin:
                 if tn == 'Obi.ObiNativeContactList':
                     return '%s.Count' % recv
             return m.group(0)
-        return self._NATIVELEN_RX.sub(rep, text)
+        return sub_code(self._NATIVELEN_RX, rep, text)
 
     def _native_count_recv_ty(self, recv):
         ty = self._var_types.get(recv)
@@ -809,7 +545,10 @@ class _HighLevelMixin:
                 i += 1
                 continue
             last, var, op, step = found
-            # stepping by an integer constant makes this an integer counter
+            ty = self._var_types.get(var)
+            if ty and (ty[1] >> 16) & 255 != 8:
+                i += 1
+                continue
             self._var_types[var] = INT_TY
             init, init_idx = self._find_init(lines, i, var)
             if init == var:          # `i = i` carries nothing
@@ -838,140 +577,13 @@ class _HighLevelMixin:
         return lines
 
 
-    _FHF_CALL_RX = re.compile(r'([\w.]+\([^()]*\))\.Length')
-    _FHF_DECLHEAD_RX = re.compile(
-        r'^[A-Za-z_][\w.<>\[\], ]*? ((?:obj\d+|num\d+|flag\d+|real\d+|v\d+|t\d+))$')
-    _FHF_STOP_RX = re.compile(
-        r'^(?:\{|\}|else\b|if\s*\(|while\s*\(|for\s*\(|foreach\s*\(|'
-        r'switch\s*\(|case\b|default:|try\b|catch\b|finally\b|do\b|'
-        r'return\b|break;|continue;|goto\b|L_[0-9a-fA-F]+:)')
-
-    @staticmethod
-    def _fhf_split(clauses):
-        """split `init; cond; inc` on depth-0 semicolons, blind to the
-        contents of string/char literals (a `; ` inside a tag string
-        must not split the head)"""
-        parts = []
-        depth = 0
-        cur = []
-        i = 0
-        L = len(clauses)
-        while i < L:
-            c = clauses[i]
-            if c == '"' or c == "'":
-                q = c
-                cur.append(c)
-                i += 1
-                while i < L:
-                    if clauses[i] == chr(92):
-                        cur.append(clauses[i:i + 2])
-                        i += 2
-                        continue
-                    cur.append(clauses[i])
-                    if clauses[i] == q:
-                        i += 1
-                        break
-                    i += 1
-                continue
-            if c == '(':
-                depth += 1
-            elif c == ')':
-                depth -= 1
-            elif c == ';' and depth == 0:
-                parts.append(''.join(cur).strip())
-                cur = []
-                i += 1
-                continue
-            cur.append(c)
-            i += 1
-        parts.append(''.join(cur).strip())
-        return parts
-
-    def _fhf_holder(self, lines, i, call):
-        """the token of the NEAREST preceding decl whose RHS is exactly
-        `call`, same block (stops at any label/control head/brace/goto),
-        <= 8 plain statements up, and nothing between stores to or
-        takes by-ref the holder or any identifier the call reads"""
-        suffix = '= %s;' % call
-        window = []
-        j = i - 1
-        while j >= 0 and len(window) < 8:
-            s = lines[j].strip()
-            if not s:
-                j -= 1
-                continue
-            if self._FHF_STOP_RX.match(s):
-                break
-            window.append((j, s))
-            j -= 1
-        for j, s in window:
-            if not s.endswith(suffix):
-                continue
-            m = self._FHF_DECLHEAD_RX.match(
-                s[:-len(suffix)].rstrip())
-            if not m:
-                continue
-            tok = m.group(1)
-            ids = set(re.findall(r'[A-Za-z_]\w*', call))
-            ids.add(tok)
-            ids.discard('this')
-            for k, s2 in window:
-                if k == j:
-                    break
-                t2 = self._CMT_RX.sub('', s2)
-                for ident in ids:
-                    ie = re.escape(ident)
-                    if re.search(r'\b' + ie + r'\s*(?:[-+*/%&|^]|<<|>>)?=',
-                                 t2) \
-                            or re.search(r'&\s*' + ie + r'\b', t2) \
-                            or re.search(r'\b(?:ref|out)\s+' + ie + r'\b',
-                                         t2):
-                        return None
-            return tok
-        return None
-
-    def _forhead_call_fold(self, lines: List[str]) -> List[str]:
-        """fix 50 (todo lead #1): a for-head cond re-rendering a call
-        whose result a preceding decl already holds folds to the decl
-        token. Ground truth InventoryManager.PickupNewObj @ 0x1807018d0
-        (work/probe_b41_forhead.py): the native tag loops each call
-        FindGameObjectsWithTag ONCE, before the loop -- the cond's call
-        text is the lifter re-rendering the once-computed array value,
-        so `i < CALL.Length` -> `i < tok.Length` restores native
-        semantics. Only the cond clause rewrites, only exact call-text
-        matches, and only when the decl provably still holds the call
-        (see _fhf_holder). 26 adjacent sites in AC at b40_out2."""
-        out = list(lines)
-        for i, st in enumerate(out):
-            s = st.strip()
-            if not (s.startswith('for (') and s.endswith(')')):
-                continue
-            parts = self._fhf_split(s[5:-1])
-            if len(parts) != 3:
-                continue
-            init, cond, inc = parts
-            calls = self._FHF_CALL_RX.findall(cond)
-            if not calls:
-                continue
-            new_cond = cond
-            for call in dict.fromkeys(calls):
-                tok = self._fhf_holder(out, i, call)
-                if tok is not None:
-                    new_cond = new_cond.replace(call + '.Length',
-                                                tok + '.Length')
-            if new_cond != cond:
-                out[i] = '%sfor (%s; %s; %s)' % (
-                    st[:len(st) - len(st.lstrip())], init, new_cond, inc)
-        return out
-
-    # ------------------------------------------------------------------
     _FORHDR_RX = re.compile(r'^for \(int (v\d+) = 0; \1 < ([\w.]+)\.Length; \1\+\+\)$')
 
     def _foreach_sugar(self, lines: List[str]) -> List[str]:
         """for (int i = 0; i < arr.Length; i++) over an array becomes
         foreach (T e in arr) when the counter feeds nothing but element
-        reads. Both indexing styles count: arr[i] and the raw IL2CPP element
-        load *(arr + i*size + hdr). Runs before local renaming so the
+        reads. Native address arithmetic alone cannot prove a valid array
+        element access. Runs before local renaming so the
         element local joins the normal rename pass."""
         i = 0
         while i < len(lines):
@@ -985,41 +597,26 @@ class _HighLevelMixin:
                 continue
             idx, arr = m.group(1), m.group(2)
             body = lines[i + 2:close]
-            p1 = re.compile(r'\*\(%s \+ %s\*\d+ \+ 0x[0-9a-fA-F]+\)' % (
-                re.escape(arr), re.escape(idx)))
-            p3 = re.compile(r'%s\[%s\]' % (re.escape(arr), re.escape(idx)))
-            idx_rx = re.compile(r'(?<![\w.])%s(?![\w])' % re.escape(idx))
-            ok = True
-            masked = []
-            for st in body:
-                s = st.strip()
-                # element writes disqualify (foreach elements are read-only)
-                w = re.match(r'^(.+?) = ', s)
-                if w and idx_rx.search(w.group(1)):
-                    ok = False
-                    break
-                sh, _ = self._mask_literals(s, False)
-                t = self._sub_outside_literals(p1, '~E~', s, sh)
-                sh2, _ = self._mask_literals(t, False)
-                t = self._sub_outside_literals(p3, '~E~', t, sh2)
-                # A method/property on the address of a struct element can
-                # observe a replacement or mutate the element itself. A
-                # foreach local would take a value snapshot on loop entry.
-                if re.search(r'~E~\s*\.|(?:\b(?:ref|out|in)\s+|&)~E~',t):
-                    ok = False
-                    break
-                if idx_rx.search(t):
-                    ok = False      # counter used for something else
-                    break
-                masked.append(t)
-            if not ok:
+            # Foreach snapshots the array and reads each element on entry.
+            # Require a single first read, a stable local, and known SZARRAY type.
+            etype = self._array_elem_type(arr)
+            if not etype or '.' in arr or not body:
                 i += 1
                 continue
-            etype = self._array_elem_type(arr)
+            use = re.compile(r'(?<![\w.])%s\[%s\]' % (re.escape(arr), idx))
+            first = mask_literals(body[0], False)[0]
+            hit = use.search(first)
+            code = '\n'.join(mask_literals(line, False)[0] for line in body)
+            if (not hit or not re.fullmatch(r'\s*(?:(?:[\w.<>\[\]]+ )?\w+ = )?(?:[\w.]+\()?\s*', first[:hit.start()])
+                    or not re.match(r'\s*[,);]', first[hit.end():])
+                    or len(re.findall(r'(?<![\w.])%s\b' % idx, code)) != 1
+                    or len(re.findall(r'(?<![\w.])%s\b' % re.escape(arr), code)) != 1
+                    or re.search(r'\bgoto\b|\bL_[0-9a-fA-F]+:', code)):
+                i += 1
+                continue
             ev = self._fresh_vtok(lines)
-            newbody = [t.replace('~E~', ev) for t in masked]
             lines[i] = 'foreach (%s %s in %s)' % (etype, ev, arr)
-            lines[i + 2:close] = newbody
+            lines[i + 2] = body[0][:hit.start()] + ev + body[0][hit.end():]
             i += 2
         return lines
 
@@ -1029,80 +626,39 @@ class _HighLevelMixin:
         taken = set(self._var_types) | set(getattr(self.L, '_type_hints', {}))
         mx = 0
         for st in lines:
-            for t in re.findall(r'\bv(\d+)\b', st):
+            for t in re.findall(r'\bv(\d+)\b', mask_literals(st, False)[0]):
                 mx = max(mx, int(t))
         n = mx + 1
         while ('v%d' % n) in taken:
             n += 1
         return 'v%d' % n
 
-    def _array_elem_type(self, arr_tok) -> str:
+    def _array_elem_type(self, arr_tok):
         t = (self._var_types.get(arr_tok) or getattr(self.L, '_type_hints', {}).get(arr_tok)
              or getattr(self.L, '_var_types', {}).get(arr_tok))
-        if not t or not isinstance(t, tuple):
-            return 'object'
-        te = (t[1] >> 16) & 0xFF
-        if te != 0x1d:
-            return 'object'
+        if not isinstance(t, tuple) or t[1] & (1 << 29) or (t[1] >> 16) & 255 != 0x1d:
+            return None
         inner = self.L.il.type_from_ptr(t[0])
-        if inner is None:
-            return 'object'
-        try:
-            return self.L.il.type_name(inner)
-        except Exception:
-            return 'object'
+        return self.L.il.type_name(inner) if inner else None
 
     def _find_increment(self, lines, open_idx, close_idx, cond):
-        """The counter bump near the end of the loop body. It need not be the
-        very last statement -- other phi copies often follow it -- as long as
-        nothing after it reads the counter."""
-        depth = 0
-        tail = []
-        for j in range(close_idx - 1, open_idx, -1):
-            t = lines[j].strip()
-            if t == '}' or t.startswith('} while'):
-                depth += 1
-            elif t == '{':
-                depth -= 1
-            elif depth == 0 and t and not t.endswith(':'):
-                tail.append(j)
-                if len(tail) > 6:
-                    break
-        for j in tail:
-            m = self._INC_RX.match(lines[j].strip())
-            if not m:
-                continue
-            var = m.group(1)
-            rx = re.compile(r'(?<![\w.])%s(?![\w])' % var)
-            if not rx.search(cond):
-                continue
-            if any(rx.search(lines[k]) for k in range(j + 1, close_idx)):
-                continue
-            return j, var, m.group(2), m.group(3)
-        return None
+        # Moving a bump into the header also executes it on every continue.
+        j = close_idx - 1
+        if j <= open_idx:
+            return None
+        m = self._INC_RX.match(lines[j].strip())
+        if not m or not _mentions(cond, m[1]):
+            return None
+        if any(re.search(r'\b(?:continue|goto)\b', line) for line in lines[open_idx + 1:j]):
+            return None
+        return j, m[1], m[2], m[3]
 
     def _find_init(self, lines, wi, var):
-        """Nearest preceding `var = <pure expr>;` at the same brace depth."""
-        rx = re.compile(r'^%s = (.+);$' % var)
-        use = re.compile(r'(?<![\w.])%s(?![\w])' % var)
-        depth = 0
-        for q in range(wi - 1, max(wi - 60, -1), -1):
-            t = lines[q].strip()
-            if t == '}':
-                depth += 1
-                continue
-            if t == '{':
-                depth -= 1
-                if depth < 0:
-                    break
-                continue
-            if depth != 0 or not t:
-                continue
-            m = rx.match(t)
-            if m:
-                return (m.group(1), q) if not self._IMPURE.search(m.group(1)) else (None, None)
-            if use.search(t):
-                break
+        """Only an adjacent initialization can move without changing its inputs."""
+        if wi:
+            m = re.fullmatch(r'%s = (.+);' % var, lines[wi - 1].strip())
+            if m and not self._impure(m[1]):
+                return m[1], wi - 1
         return None, None
 
     def _used_outside(self, lines, i, close, var, init_idx):
@@ -1127,59 +683,30 @@ class _HighLevelMixin:
         r'^(?:[A-Za-z_][\w.<>\[\]]* )?'
         r'((?:num|flag|real|obj)\d+|v\d+|t\d+) = ([\w.\[\]]+) ([+\-]) '
         r'(\d+|0x[0-9a-f]+|(?:\d+\.\d*|\.\d+)f?);$')
-    _HOP_COPY_RX = re.compile(r'^([\w.\[\]]+) = ((?:num|flag|real|obj)\d+|v\d+|t\d+);$')
 
     def _compound_assign(self, lines: List[str]) -> List[str]:
         """`num1 = x + 1; x = num1;` -- the SSA temp hop -- and the direct
         `x = x + 1;` both fold to `x += 1;`. The hop temp must die at the
         copy (exactly two occurrences body-wide) and nothing may write the
         target between the two statements."""
-        for _ in range(8):
-            st = [s.strip() for s in lines]
-            counts = {}
-            for s in st:
-                for tok in set(self._LOC_RX.findall(self._CMT_RX.sub('', s))):
-                    counts[tok] = counts.get(tok, 0) + 1
-            drop = set()
-            res = []
-            for i, s in enumerate(st):
-                if i in drop:
-                    continue
-                ind = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-                m = self._SELF_ARITH_RX.match(s)
-                if m and '(' not in m.group(1):
-                    res.append('%s%s %s %s;' % (ind, m.group(1),
-                                                self._COMP_OPS[m.group(2)], m.group(3)))
-                    continue
-                m = self._HOP_DEF_RX.match(s)
-                if m and counts.get(m.group(1), 0) == 2 and '(' not in m.group(2):
-                    t, x, op, c = m.groups()
-                    wrx = re.compile(r'^%s = ' % re.escape(x))
-                    folded = False
-                    for j in range(i + 1, min(i + 5, len(st))):
-                        if j in drop or not st[j]:
-                            continue
-                        if wrx.match(st[j]):
-                            if self._HOP_COPY_RX.match(st[j]) \
-                                    and self._HOP_COPY_RX.match(st[j]).group(2) == t:
-                                res.append('%s%s %s %s;' % (ind, x, self._COMP_OPS[op], c))
-                                drop.add(j)
-                                folded = True
-                            break
-                        if st[j] in ('{', '}') or st[j].endswith(':'):
-                            break       # brace/label: never fold across a scope
-                        if re.match(r'^%s(?![\w])' % re.escape(x), st[j]):
-                            break       # compound/member write to the target
-                        if re.search(r'(?<![\w.])%s(?![\w])' % re.escape(t), st[j]):
-                            break       # another use of the hop temp appears
-                    if not folded:
-                        res.append(lines[i])
-                    continue
-                res.append(lines[i])
-            if len(res) + len(drop) == len(lines):
-                return res
-            lines = res
-        return lines
+        counts = Counter(tok for line in lines for tok in self._LOC_RX.findall(mask_literals(line, False)[0]))
+        result = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            raw = line.strip()
+            indent = line[:len(line) - len(line.lstrip())]
+            m = self._SELF_ARITH_RX.fullmatch(raw)
+            if m:
+                line = '%s%s %s %s;' % (indent, m[1], self._COMP_OPS[m[2]], m[3])
+            elif i + 1 < len(lines):
+                hop = self._HOP_DEF_RX.fullmatch(raw)
+                if hop and counts[hop[1]] == 2 and lines[i + 1].strip() == '%s = %s;' % (hop[2], hop[1]):
+                    line = '%s%s %s %s;' % (indent, hop[2], self._COMP_OPS[hop[3]], hop[4])
+                    i += 1
+            result.append(line)
+            i += 1
+        return result
 
     _NUMERIC_DECLS = frozenset([
         'bool', 'sbyte', 'short', 'int', 'long', 'byte', 'ushort',
@@ -1223,29 +750,29 @@ class _HighLevelMixin:
             return fv == 0.0 and short not in self._FLOAT_DECLS
         return False
 
+    _LIFT_TOKEN = re.compile(r'(?<![\w.])(?:[vt]\d+|s_[0-9a-fA-F]+)\b')
+    _LOCAL_DECL = re.compile(r'^(\s*)(var )?(\w+) = (?![=>])(.*)$')
+    _FOR_INIT = re.compile(r'^(\s*)for \((\w+) = (?!=)([^;]*);')
+    _BARE_ASSIGN = re.compile(r'^\s*(\w+)\s*=\s*([A-Za-z_]\w*)\s*;\s*$')
+
+    def _local_type(self, token):
+        slots = getattr(self.L, 'slot_types', {})
+        if token.startswith('s_') and slots.get(token) is not None:
+            return slots[token]
+        return (self._var_types.get(token) or getattr(self.L, '_var_types', {}).get(token)
+                or getattr(self.L, '_type_hints', {}).get(token))
+
     def _rename_locals(self, lines: List[str], method=None) -> List[str]:
         import re as _re
-        tokens = []
-        shadow = []
-        in_comment = False
-        for st in lines:
-            sh, in_comment = self._mask_literals(st, in_comment)
-            shadow.append(sh)
-            tokens.extend(_re.findall(
-                r'(?<![\w.])(?:v\d+|t\d+|s_[0-9a-fA-F]+)(?![\w])', sh))
-        seen = set()
-        # Parameters already declare their names in the signature
-        # (mi 113041: body params v0/v1 renamed to obj5/obj6 while
-        # the emitter kept v0/v1, disconnecting every use). Never
-        # rename a token matching a metadata parameter name; a lifter
-        # temp sharing the spelling keeps its honest lift-stage name.
-        param_names = set()
-        if method is not None:
-            try:
-                param_names = set(safe_ident(p.name)
-                                  for p in source_params(self.L.meta, method))
-            except Exception:
-                pass
+        shadow = list(masked_lines(lines))
+        tokens = [tok for code in shadow for tok in self._LIFT_TOKEN.findall(code)]
+        if not tokens:
+            return lines
+        try:
+            params = source_params(self.L.meta, method) if method is not None else ()
+        except (AttributeError, IndexError, TypeError):
+            params = ()
+        param_names = {safe_ident(p.name) for p in params}
         # A single prologue copy of a scalar metadata parameter carries its
         # exact declared type. This recovers stack homes like `s_10 = volume`
         # (float) without inferring from an unrelated later use. A second
@@ -1253,8 +780,8 @@ class _HighLevelMixin:
         if method is not None:
             try:
                 scalar_params = {}
-                for p in source_params(self.L.meta, method):
-                    ty = self.L.il.types[p.type]
+                for p in params:
+                    ty = self.L.il.types[p.type] if 0 <= p.type < len(self.L.il.types) else None
                     te = (ty[1] >> 16) & 0xFF if isinstance(ty, tuple) else 0
                     if te in (0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
                               0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x18, 0x19):
@@ -1276,43 +803,22 @@ class _HighLevelMixin:
                                          % token)
                     escapes = _re.compile(r'(?<!&)&(?!&)\s*%s\b|\b(?:ref|out|in)\s+%s\b'
                                           % (token, token))
-                    if sum(bool(writes.search(line)) for line in lines) == 1 \
-                            and not any(escapes.search(line) for line in lines):
+                    if sum(bool(writes.search(line)) for line in shadow) == 1 \
+                            and not any(escapes.search(line) for line in shadow):
                         self._var_types.setdefault(tok, scalar_params[src])
             except (AttributeError, IndexError, TypeError):
                 pass
-        ordered = [t for t in tokens
-                   if t not in param_names
-                   and not (t in seen or seen.add(t))]
+        ordered = dict.fromkeys(t for t in tokens if t not in param_names)
         if not ordered:
             return lines
         fresh_sinks = allocation_sinks(self.L, method, shadow, tokens)
-        # Minted obj/num/flag/real names must not capture identifiers
-        # the body already uses -- least of all metadata parameter
-        # names (mi 124140: s_8/v4 became obj1/obj2, shadowing the
-        # params, and _copy_prop then merged the dropped argument).
-        # Mirror _semantic_local_names' barrier: every family token in
-        # the lines (member tails excluded) plus every parameter name.
-        reserved = set(_re.findall(
-            r'(?<![\w.])(?:obj\d+|num\d+|flag\d+|real\d+)(?![\w])',
-            '\n'.join(lines)))
-        if method is not None:
-            try:
-                reserved.update(safe_ident(p.name)
-                                for p in source_params(self.L.meta, method))
-            except Exception:
-                pass
+        reserved = param_names.union(_re.findall(
+            r'(?<![\w.])(?:obj|num|flag|real)\d+\b', '\n'.join(shadow)))
         cnt = {'int': 0, 'bool': 0, 'float': 0, 'other': 0}
         names = {}
 
         def type_of(tok):
-            t = None
-            if tok.startswith('s_'):
-                t = self.L.slot_types.get(tok)
-            if t is None:
-                t = self._var_types.get(tok)
-            if t is None:
-                t = self.L.__dict__.get('_var_types', {}).get(tok)
+            t = self._local_type(tok)
             if not t or not isinstance(t, tuple):
                 return 'other'
             te = (t[1] >> 16) & 0xFF
@@ -1332,50 +838,9 @@ class _HighLevelMixin:
                 cnt[k] += 1
                 candidate = '%s%d' % (self.PREFIX[k], cnt[k])
             names[tok] = candidate
-        rx = _re.compile(r'(?<![\w.])(' + '|'.join(_re.escape(t) for t in names) + r')(?![\w])')
-        renamed = []
-        for st, sh in zip(lines, shadow):
-            spans = [mm.span() for mm in rx.finditer(sh)]
-            if spans:
-                parts = []
-                last = 0
-                for a, b in spans:
-                    parts.append(st[last:a])
-                    parts.append(names[sh[a:b]])
-                    last = b
-                parts.append(st[last:])
-                st = ''.join(parts)
-            renamed.append(st)
-        lines = renamed
-        # explicit declaration types: no `var` in the output, each local is
-        # declared with its tracked il2cpp type (object when untracked); the
-        # first `var NAME = rhs;` occurrence fixes the type, from the rhs
-        # itself for klass loads
+        lines = [rename_tokens(st, sh, names, self._LIFT_TOKEN)
+                 for st, sh in zip(lines, shadow)]
         tok_of = {new: tok for tok, new in names.items()}
-        decl = {}
-        new_names = sorted(set(names.values()))
-        decl_rx = _re.compile(r'^(\s*)var (' + '|'.join(_re.escape(n) for n in new_names)
-                              + r')( = )(.*)$')
-        # fix 97: a first-use bare assignment (`objN = rhs;` -- stack-slot
-        # zeroing, phi copies, unbound call results) declares nothing, so
-        # the method never compiles. Declare it exactly like a `var`
-        # line, with the same tracked-type lookup; a later `var` line for
-        # the same temp then keeps only its assignment. Labels, member
-        # stores, comparisons and lambdas never match: the name must
-        # follow the indent directly and `=` must stand alone.
-        bare_rx = _re.compile(r'^(\s*)(' + '|'.join(_re.escape(n) for n in new_names)
-                              + r') = (?!==|=|>)(.*)$')
-        # fix 138: `_for_sugar` folds a counter's entry copy into the loop
-        # head without a type when the counter outlives the loop (or its
-        # init is not a literal): `for (num4 = 0; ...)`. When no enclosing
-        # scope has declared the counter yet, nothing ever does (CS0103 at
-        # every head/body/after-loop read, ~11.6k in gate b12). Declare it
-        # bare on the line before the head, in the block that holds the
-        # loop, with the same tracked-type lookup as a first-use bare
-        # assignment; the later scope repair hoists it when a read escapes
-        # that block. Nothing is initialised -- the head still assigns.
-        forhead_rx = _re.compile(r'^(\s*)for \((' + '|'.join(_re.escape(n) for n in new_names)
-                                 + r') = (?!=)([^;]*);')
         gp_blocked = getattr(self.L, '_gp_blocked', ())
         # `Foo.Method()` (bare, no `<T>`) is what a shared-generic call for a
         # reference-type argument compiles down to (`GetComponent<T>()` and
@@ -1404,46 +869,15 @@ class _HighLevelMixin:
         # calls/members/literals prove nothing and never fire the guard.
         # Non-namespaced (primitive) declarations are out of scope.
         def _tracked_of_post(post):
-            _pre = tok_of.get(post, post)
-            _t = None
-            try:
-                if isinstance(_pre, str) and _pre.startswith('s_'):
-                    _t = self.L.slot_types.get(_pre)
-            except Exception:
-                _t = None
-            try:
-                if _t is None:
-                    _mm = getattr(self, '_var_types', None)
-                    if _mm:
-                        _t = _mm.get(_pre)
-            except Exception:
-                pass
-            try:
-                if _t is None:
-                    _t = self.L.__dict__.get('_var_types', {}).get(_pre)
-            except Exception:
-                pass
-            try:
-                if _t is None:
-                    _t = getattr(self.L, '_type_hints', {}).get(_pre)
-            except Exception:
-                pass
-            try:
-                if _t is None and isinstance(_pre, str) and not _pre.startswith('s_'):
-                    _t = getattr(self.L, 'slot_types', {}).get(_pre)
-            except Exception:
-                pass
-            if _t is None and method is not None:
-                _si = safe_ident
-                try:
-                    for _pp in source_params(self.L.meta, method):
-                        if _si(_pp.name) == post:
-                            _pt = self.L.il.types[_pp.type]
-                            _t = _pt
-                            break
-                except Exception:
-                    pass
-            return _t if isinstance(_t, tuple) else None
+            token = tok_of.get(post, post)
+            ty = self._local_type(token) or getattr(self.L, 'slot_types', {}).get(token)
+            if ty is None and post in param_names:
+                for param in params:
+                    if safe_ident(param.name) == post and 0 <= param.type < len(self.L.il.types):
+                        ty = self.L.il.types[param.type]
+                        break
+            return ty if isinstance(ty, tuple) else None
+
         def _closed_key(_tt):
             try:
                 _ck = getattr(self.L.il, '_closed_type_key', None)
@@ -1503,14 +937,10 @@ class _HighLevelMixin:
             try:
                 _pre = tok_of.get(_nm_post, _nm_post)
                 _te = _re.escape(_pre)
-                _esc_rx = _re.compile(
-                    r'(?:&\s*%s\b|\b(?:ref|out|in)\s+%s\b)' % (_te, _te))
                 _mem_rx = _re.compile(
                     r'(?<![\w.])(%s)\s*\.\s*([A-Za-z_]\w*)' % _te)
                 _idx_rx = _re.compile(r'(?<![\w.])(%s)\s*\[' % _te)
                 _ret_rx = _re.compile(r'^\s*return\s+(%s)\s*;' % _te)
-                _ret_box_rx = _re.compile(
-                    r'^\s*return\s+\(\s*object\s*\)')
                 _declmap = {}
                 _dmulti = set()
                 for _sh in shadow:
@@ -1565,8 +995,7 @@ class _HighLevelMixin:
                         return True
                     if _idx_rx.search(_sh):
                         return True
-                    if _ret_rx.match(_sh) is not None \
-                            and _ret_box_rx.match(_sh) is None:
+                    if _ret_rx.match(_sh) is not None:
                         try:
                             _rok = False
                             if method is not None:
@@ -1598,32 +1027,31 @@ class _HighLevelMixin:
                     if _occ_rx.search(_rest):
                         return True
                 return False
-            except Exception:
-                return False
+            except (AttributeError, IndexError, TypeError, ValueError):
+                return True
+
+        # Check uses only after two distinct incompatible types are proven.
+        # Most locals never have a second assignment.
         _hetero_assigns = {}
-        try:
-            _nm_alt = '|'.join(_re.escape(_n) for _n in new_names)
-            _as_rx = _re.compile(r'^\s*(' + _nm_alt + r')\s*=(?!=|>)(.*);\s*$')
-            for _st in lines:
-                _am = _as_rx.match(_st)
-                if _am is None:
-                    continue
-                _hetero_assigns.setdefault(_am.group(1), []).append(_am.group(2).strip())
-        except Exception:
-            _hetero_assigns = {}
+        for line in lines:
+            assignment = self._BARE_ASSIGN.match(line)
+            if assignment and assignment[1] in tok_of:
+                _hetero_assigns.setdefault(assignment[1], set()).add(assignment[2])
+
         def _hetero_decl(_nm_post, _dt, _rhs=''):
             try:
                 if '.' not in (_dt or ''):
                     return _dt
                 if _dt in ('object', 'System.Object', 'System.Type'):
                     return _dt
-                if _hetero_vetoed(_nm_post):
-                    return _dt
                 _r0 = (_rhs or '').strip()
                 if _r0.endswith(';'):
                     _r0 = _r0[:-1].strip()
                 if _r0 != _nm_post and _re.fullmatch(r'[A-Za-z_]\w*', _r0):
-                    _hetero_assigns.setdefault(_nm_post, []).insert(0, _r0)
+                    _hetero_assigns.setdefault(_nm_post, set()).add(_r0)
+                sources = _hetero_assigns.get(_nm_post, ())
+                if len(sources) < 2:
+                    return _dt
                 _dt0 = _tracked_of_post(_nm_post)
                 if _dt0 is None:
                     return _dt
@@ -1631,11 +1059,7 @@ class _HighLevelMixin:
                 if _k0 is None:
                     return _dt
                 _seen = set()
-                for _rhs in _hetero_assigns.get(_nm_post, ()):
-                    _rm = _re.fullmatch(r'([A-Za-z_]\w*)', (_rhs or '').strip())
-                    if not _rm:
-                        continue
-                    _rn = _rm.group(1)
+                for _rn in sources:
                     if _rn == _nm_post:
                         continue
                     _rt = _tracked_of_post(_rn)
@@ -1648,83 +1072,63 @@ class _HighLevelMixin:
                         continue
                     _seen.add(_k)
                     if len(_seen) >= 2:
-                        return 'object'
-                return _dt
-            except Exception:
-                return _dt
-        out = []
-        depth = 0
-        # fix 97c: declarations are block-scoped. A temp declared in a
-        # closed sibling block is not visible here, so suppress the
-        # duplicate-decl rewrite unless an enclosing (or same) scope
-        # already declared it; otherwise re-declare (shadowing is legal,
-        # leaking across arms is not). Same-brace-level switch sections
-        # share one scope, so they keep suppressing.
+                        return _dt if _hetero_vetoed(_nm_post) else 'object'
+            except (AttributeError, IndexError, TypeError, ValueError):
+                pass
+            return _dt
+
+        out, scopes, declared = [], [set()], set()
+        # An out argument is a definition even without an assignment
+        # statement. Declare its typed home across all incoming arms.
+        out_slots = getattr(self.L, '_out_slots', None)
+        if out_slots:
+            for token in dict.fromkeys(_re.findall(r'\bout (s_[\da-fA-F]+)\b', '\n'.join(shadow))):
+                key = out_slots.get(token)
+                if not key or token not in names or self.L.il._closed_type_key(self._local_type(token)) != key:
+                    continue
+                nm = names[token]
+                dt = self._decl_type_of(token)
+                if dt and dt not in ('void', 'var'):
+                    out.append('%s %s;' % (dt, nm))
+                    declared.add(nm)
         for st in lines:
             s = st.strip()
             if s == '{':
-                depth += 1
-            elif s == '}':
-                depth -= 1
-                for k2 in [k2 for k2, dd in decl.items() if dd[1] > depth]:
-                    del decl[k2]
-            m = decl_rx.match(st)
-            if m:
-                nm = m.group(2)
-                rhs = m.group(4)
-                if nm not in decl:
-                    dt = self._decl_type_of(tok_of[nm], rhs)
-                    if dt in ('object','System.Object'):
-                        dt = fresh_sinks.get(tok_of[nm],dt)
-                    try:
-                        dt = _hetero_decl(nm, dt, rhs)
-                    except Exception:
-                        pass
-                    if tok_of[nm] in gp_blocked and dt not in ('object', 'System.Type'):
-                        cm = callno_rx.match(rhs)
-                        if cm:
-                            rhs = '%s<%s>()%s' % (cm.group(1), dt, cm.group(2))
-                    if self._bare_rhs_needs_default(dt, rhs):
-                        rhs = 'default;'
-                    decl[nm] = (dt, depth)
-                    st = '%s%s %s = %s' % (m.group(1), dt, nm, rhs)
+                scopes.append(set())
+            elif s == '}' and len(scopes) > 1:
+                declared.difference_update(scopes.pop())
+            head = self._FOR_INIT.match(st)
+            if head and head[2] in tok_of and head[2] not in declared:
+                # A counter used after a for loop needs an enclosing declaration.
+                nm, rhs = head[2], head[3] + ';'
+                dt = _hetero_decl(nm, self._decl_type_of(tok_of[nm], rhs), rhs)
+                if dt and dt != 'var':
+                    declared.add(nm)
+                    scopes[-1].add(nm)
+                    out.append('%s%s %s;' % (head[1], dt, nm))
+            match = self._LOCAL_DECL.match(st)
+            if match and match[3] in tok_of:
+                indent, var, nm, rhs = match.groups()
+                if nm in declared:
+                    if var:
+                        st = f'{indent}{nm} = {rhs}'
                 else:
-                    st = '%s%s = %s' % (m.group(1), nm, rhs)
-            else:
-                fh = forhead_rx.match(st)
-                if fh is not None and fh.group(2) not in decl:
-                    nm = fh.group(2)
-                    dt = self._decl_type_of(tok_of.get(nm, nm), fh.group(3) + ';')
-                    try:
-                        dt = _hetero_decl(nm, dt, fh.group(3) + ';')
-                    except Exception:
-                        pass
-                    if dt and dt != 'var':
-                        decl[nm] = (dt, depth)
-                        out.append('%s%s %s;' % (fh.group(1), dt, nm))
-                b = bare_rx.match(st)
-                if b is not None and b.group(2) not in decl:
-                    nm = b.group(2)
-                    rhs = b.group(3)
-                    dt = self._decl_type_of(tok_of.get(nm, nm), rhs)
-                    try:
-                        dt = _hetero_decl(nm, dt, rhs)
-                    except Exception:
-                        pass
-                    if tok_of.get(nm, nm) in gp_blocked and dt not in ('object', 'System.Type'):
+                    token = tok_of[nm]
+                    dt = self._decl_type_of(token, rhs)
+                    if var and dt in ('object', 'System.Object'):
+                        dt = fresh_sinks.get(token, dt)
+                    dt = _hetero_decl(nm, dt, rhs)
+                    if token in gp_blocked and dt not in ('object', 'System.Type'):
                         cm = callno_rx.match(rhs)
                         if cm:
-                            rhs = '%s<%s>()%s' % (cm.group(1), dt, cm.group(2))
+                            rhs = '%s<%s>()%s' % (cm[1], dt, cm[2])
                     if self._bare_rhs_needs_default(dt, rhs):
                         rhs = 'default;'
-                    decl[nm] = (dt, depth)
-                    st = '%s%s %s = %s' % (b.group(1), dt, nm, rhs)
+                    declared.add(nm)
+                    scopes[-1].add(nm)
+                    st = f'{indent}{dt} {nm} = {rhs}'
             out.append(st)
-        try:
-            out = self._numeric_obj_retype(out)
-        except Exception:
-            pass
-        return out
+        return self._numeric_obj_retype(out)
 
     # fix 135 (CS0019 slice): an untracked temp is declared `object`, so
     # every arithmetic/compare use is `object op int` (CS0019). When every
@@ -1964,71 +1368,11 @@ class _HighLevelMixin:
 
     @staticmethod
     def _stub_mask_line(s):
-        """Length-preserving mask: strings/chars become spaces,
-        comments become \x01 (a real // tail stays recognizable).
-
-        The sub_ scanner runs on the mask (same offsets as the line) so
-        string contents and comments can never match. Interpolated holes
-        mask whole: object interpolates, no cast is needed there.
-        """
-        out = list(s)
-        i, n = 0, len(s)
-        while i < n:
-            ch = s[i]
-            if ch == '/' and i + 1 < n and s[i + 1] == '/':
-                for k in range(i, n):
-                    out[k] = '\x01'
-                break
-            if ch == '/' and i + 1 < n and s[i + 1] == '*':
-                j = s.find('*/', i + 2)
-                j = n if j < 0 else j + 2
-                for k in range(i, j):
-                    out[k] = '\x01'
-                i = j
-                continue
-            if ch in ('"', "'"):
-                verb = i > 0 and (s[i - 1] == '@' or (
-                    s[i - 1] == '$' and i > 1 and s[i - 2] == '@'))
-                j = i + 1
-                while j < n:
-                    if verb and s[j] == '"' and j + 1 < n \
-                            and s[j + 1] == '"':
-                        j += 2
-                        continue
-                    if not verb and s[j] == '\\' and j + 1 < n:
-                        j += 2
-                        continue
-                    if s[j] == ch:
-                        break
-                    j += 1
-                j = min(j + 1, n)
-                for k in range(i, j):
-                    out[k] = ' '
-                i = j
-                continue
-            i += 1
-        return ''.join(out)
+        """Leave comment positions distinct for the trailing-comment check."""
+        return _MASK_RX.sub(lambda m: ('\x01' if m[0][0] == '/' else ' ') * len(m[0]), s)
 
     def _stub_real_names(self):
-        """`sub_<hex>` spellings that are REAL metadata method names.
-
-        An obfuscated binary could declare one; those calls resolve for
-        real and must never gain a stub or a cast. Empty on this corpus.
-        """
-        hit = getattr(self, '_stub_real_cache', None)
-        if hit is not None:
-            return hit
-        out = set()
-        try:
-            for md in self.L.meta.methods:
-                nm = md.name or ''
-                if nm.startswith('sub_') \
-                        and re.fullmatch(r'sub_[0-9a-f]+', nm):
-                    out.add(nm[4:])
-        except Exception:
-            pass
-        self._stub_real_cache = frozenset(out)
-        return self._stub_real_cache
+        return real_sub_names(getattr(getattr(self, 'L', None), 'meta', None))
 
     @classmethod
     def _stub_type_ok(cls, ty):
@@ -2861,37 +2205,21 @@ class _HighLevelMixin:
             return None
 
     def _eq_typedef_map(self):
-        """Printed-type-name -> TypeDef index (short names if unique)."""
-        try:
-            if '_eq_tdmap' in self.__dict__:
-                return self.__dict__['_eq_tdmap']
-            il = self.L.il
-            full = {}
-            for td in self.L.meta.typedefs:
+        """Only names unique across the loaded images can prove operand types."""
+        if '_eq_tdmap' not in self.__dict__:
+            mapping = {}
+            for td in getattr(getattr(self.L, 'meta', None), 'typedefs', ()):
                 try:
-                    nm = il.type_name((td.index, 0x12 << 16))
-                except Exception:
+                    full = self.L.il.type_name((td.index, 0x12 << 16))
+                except (AttributeError, IndexError, TypeError, ValueError):
                     continue
-                if nm and nm != 'object':
-                    full[nm] = td.index
-            short = {}
-            bad = set()
-            for nm, ti in full.items():
-                sh = nm.split('.')[-1]
-                if sh in bad:
+                if not full or full == 'object':
                     continue
-                if sh in short:
-                    del short[sh]
-                    bad.add(sh)
-                else:
-                    short[sh] = ti
-            mp = dict(full)
-            for sh, ti in short.items():
-                mp.setdefault(sh, ti)
-            self.__dict__['_eq_tdmap'] = mp
-            return mp
-        except Exception:
-            return {}
+                for name in (full, full.rpartition('.')[2]):
+                    if mapping.setdefault(name, td.index) != td.index:
+                        mapping[name] = None
+            self._eq_tdmap = {k: v for k, v in mapping.items() if v is not None}
+        return self._eq_tdmap
 
     def _eq_field_type(self, td_idx, seg, static_ok):
         """Type tuple for field `seg` on td (+bases), else None.
@@ -3249,13 +2577,13 @@ class _HighLevelMixin:
                 continue
             res = self._eq_hit(
                 s, masked, ind, m, declmap, tdmap, bool_spell,
-                mm.start(), va, info, span)
+                mm.start(), info, span)
             if res is not None:
                 return res
         return None
 
     def _eq_hit(self, s, masked, ind, m, declmap, tdmap, bool_spell,
-                start, va, info, span):
+                start, info, span):
         ci = masked.find('\x01')
         tail_line = ''
         if ci != -1 and ci > span[1] and s[ci:ci + 2] == '//':
@@ -3445,24 +2773,6 @@ class _HighLevelMixin:
         except Exception:
             return None
 
-    _NEW_RX = re.compile(r'\bnew\b')
-
-    @staticmethod
-    def _nab_bracket_span(masked, open_idx):
-        """(open, close) of balanced [...] at open_idx, else None."""
-        try:
-            depth = 0
-            for k in range(open_idx, len(masked)):
-                if masked[k] == '[':
-                    depth += 1
-                elif masked[k] == ']':
-                    depth -= 1
-                    if depth == 0:
-                        return (open_idx, k)
-            return None
-        except Exception:
-            return None
-
     def _nab_line(self, s, masked, ind):
         """One line with fresh-array brackets repaired, else None."""
         try:
@@ -3531,10 +2841,17 @@ class _HighLevelMixin:
                 out.append(s[k:t + 1])
                 k = t + 1
                 continue
-            so, sc = span
+            _, sc = span
             j = sc + 1
-            while j < n and masked[j] in ' \t\x01':
-                j += 1
+            while True:
+                while j < n and masked[j] in ' \t\x01':
+                    j += 1
+                # Empty rank specifiers belong to the allocation, not an index.
+                rank = re.match(r'\[\s*(?:,\s*)*\]', masked[j:]) if j < n and masked[j] == '[' else None
+                if not rank:
+                    break
+                j += rank.end()
+                sc = j - 1
             if j < n and masked[j] == '[':
                 out.append('(')
                 out.append(s[ns:sc + 1])
@@ -3641,7 +2958,6 @@ class _HighLevelMixin:
             except Exception:
                 bool_spell = {'bool'}
             masks = [self._stub_mask_line(ln.strip()) for ln in lines]
-            codes = [ln.strip() for ln in lines]
             declmap = self._stub_assign_types(lines, m)
             tdmap = self._eq_typedef_map()
         except Exception:
@@ -4284,99 +3600,33 @@ class _HighLevelMixin:
         return ty[:i].strip(), args
 
     def _type_has_var(self, ty):
-        """True when the il2cpp type tuple holds VAR/MVAR at any depth."""
-        try:
-            il = self.L.il
-            bin = il.bin
-        except Exception:
-            return None
-        try:
-            from il2cpp.common import u64
-        except Exception:
-            return None
-        def walk(cur, depth):
-            if cur is None or depth > 16:
-                return None
+        """True for VAR/MVAR at any depth, None if a descriptor is unreadable."""
+        il = self.L.il
+        todo, seen = [ty], set()
+        while todo:
+            cur = todo.pop()
             if not isinstance(cur, tuple) or len(cur) != 2:
                 return None
+            if cur in seen:
+                continue
+            seen.add(cur)
             data, bits = cur
-            te = (bits >> 16) & 0xFF
+            te = (bits >> 16) & 255
             if te in (0x13, 0x1e):
                 return True
-            if 0x01 <= te <= 0x0e or te in (0x16, 0x18, 0x19, 0x1c):
-                return False
-            if te in (0x11, 0x12, 0x55):
-                return False
             if te in (0x0f, 0x10, 0x1d):
-                try:
-                    inner = il.type_from_ptr(data)
-                except Exception:
+                todo.append(il.type_from_ptr(data))
+            elif te == 0x14:
+                todo.append(il._array_element_rank(data)[0])
+            elif te == 0x15:
+                base, args = il._generic_parts(data)
+                if not base or not args:
                     return None
-                if inner is None:
-                    return None
-                return walk(inner, depth + 1)
-            if te == 0x14:
-                try:
-                    o = bin.va2off(data)
-                    if o is None:
-                        return None
-                    ep = u64(bin.d, o)
-                    inner = il.type_from_ptr(ep) if ep else None
-                except Exception:
-                    return None
-                if inner is None:
-                    return None
-                return walk(inner, depth + 1)
-            if te == 0x15:
-                synth = getattr(il, '_synthetic_lookup', lambda v: None)(data)
-                if synth is not None:
-                    base_tup, arg_tups = synth
-                    rb = walk(base_tup, depth + 1)
-                    if rb is True:
-                        return True
-                    if rb is None:
-                        return None
-                    for a in arg_tups:
-                        ra = walk(a, depth + 1)
-                        if ra is True:
-                            return True
-                        if ra is None:
-                            return None
-                    return False
-                try:
-                    o = bin.va2off(data)
-                    if o is None:
-                        return None
-                    basep = u64(bin.d, o)
-                    instp = u64(bin.d, o + 8)
-                    base = il.type_from_ptr(basep) if basep else None
-                    if base is None:
-                        return None
-                    io = bin.va2off(instp) if instp else None
-                    if io is None:
-                        return None
-                    args = il._argv_type_tuples(u64(bin.d, io), u64(bin.d, io + 8))
-                    if args is None:
-                        return None
-                except Exception:
-                    return None
-                rb = walk(base, depth + 1)
-                if rb is True:
-                    return True
-                if rb is None:
-                    return None
-                for a in args:
-                    ra = walk(a, depth + 1)
-                    if ra is True:
-                        return True
-                    if ra is None:
-                        return None
-                return False
-            return None
-        try:
-            return walk(ty, 0)
-        except Exception:
-            return None
+                todo.extend(args)
+                todo.append(base)
+            elif not (1 <= te <= 0x0e or te in (0x11, 0x12, 0x16, 0x18, 0x19, 0x1c, 0x55)):
+                return None
+        return False
 
     _OPEN_PARAM_FULL_RX = re.compile(r'T(?:\d+|[A-Z]\w*)?')
 
@@ -4391,9 +3641,7 @@ class _HighLevelMixin:
             except Exception:
                 return False
             bshort = base.split('.')[-1].strip()
-            if bshort and re.fullmatch(r'T(?:\d+|[A-Z]\w*)?', bshort):
-                if not args:
-                    return True
+            if _HighLevelMixin._OPEN_PARAM_FULL_RX.fullmatch(bshort):
                 return True
             for a in args:
                 tok = re.sub(r'^(?:ref|out|in)\s+', '', a.strip())
@@ -4412,7 +3660,7 @@ class _HighLevelMixin:
                     stack.append(tok)
                 else:
                     short = tok.split('.')[-1].strip()
-                    if short and re.fullmatch(r'T(?:\d+|[A-Z]\w*)?', short):
+                    if _HighLevelMixin._OPEN_PARAM_FULL_RX.fullmatch(short):
                         return True
         return False
 
@@ -4521,15 +3769,7 @@ class _HighLevelMixin:
         r = (rhs or '').strip().rstrip(';').strip()
         if r.endswith('.getClass()') or (r.startswith('typeof(') and r.endswith(')')):
             return 'System.Type'      # klass loads hold the runtime type
-        t = None
-        if tok.startswith('s_'):
-            t = self.L.slot_types.get(tok)
-        if t is None:
-            t = self._var_types.get(tok)
-        if t is None:
-            t = self.L.__dict__.get('_var_types', {}).get(tok)
-        if t is None:
-            t = getattr(self.L, '_type_hints', {}).get(tok)
+        t = self._local_type(tok)
         if not t or not isinstance(t, tuple):
             return 'object'
         try:
@@ -4626,95 +3866,10 @@ class _HighLevelMixin:
         stem = re.sub(r'[^A-Za-z0-9_]', '', stem)[:48]
         return stem if stem and stem != 'obj' else None
 
-    @staticmethod
-    def _sub_outside_literals(rx, rep, ln, masked):
-        """Match on the mask, splice replacements into the original.
-
-        Twin of the textpass helper (kept local: the two dec mixins
-        must not import each other). See there for the contract.
-        """
-        if isinstance(rx, str):
-            rx = re.compile(re.escape(rx))
-        out = []
-        last = 0
-        for m in rx.finditer(masked):
-            s, e = m.span()
-            m2 = rx.match(ln, s, e)
-            if m2 is None:
-                continue
-            out.append(ln[last:s])
-            out.append(m2.expand(rep) if isinstance(rep, str) else rep(m2))
-            last = e
-        out.append(ln[last:])
-        return ''.join(out)
-
     # one shared precompiled scanner (il2cpp/text.py); textpass uses it too
     _mask_literals = staticmethod(mask_literals)
 
-    @staticmethod
-    def _replace_semantic_names(line: str, names: Dict[str, str],
-                                in_block_comment: bool) -> Tuple[str, bool]:
-        """Replace identifier tokens while preserving literals/comments."""
-        out = []
-        i = 0
-        n = len(line)
-        while i < n:
-            if in_block_comment:
-                j = line.find('*/', i)
-                if j < 0:
-                    out.append(line[i:])
-                    return ''.join(out), True
-                out.append(line[i:j + 2])
-                i = j + 2
-                in_block_comment = False
-                continue
-            if line.startswith('//', i):
-                out.append(line[i:])
-                break
-            if line.startswith('/*', i):
-                in_block_comment = True
-                out.append('/*')
-                i += 2
-                continue
-            if line.startswith('@"', i):
-                j = i + 2
-                while j < n:
-                    if line.startswith('""', j):
-                        j += 2
-                        continue
-                    if line[j] == '"':
-                        j += 1
-                        break
-                    j += 1
-                out.append(line[i:j])
-                i = j
-                continue
-            c = line[i]
-            if c in ('"', "'"):
-                delim = c
-                j = i + 1
-                while j < n:
-                    if line[j] == '\\':
-                        j += 2
-                        continue
-                    if line[j] == delim:
-                        j += 1
-                        break
-                    j += 1
-                out.append(line[i:j])
-                i = j
-                continue
-            if c.isalpha() or c == '_':
-                j = i + 1
-                while j < n and (line[j].isalnum() or line[j] == '_'):
-                    j += 1
-                token = line[i:j]
-                out.append(names.get(token, token))
-                i = j
-                continue
-            out.append(c)
-            i += 1
-        return ''.join(out), in_block_comment
+    _SEM_TOKEN = re.compile(r'(?<![\w.])obj\d+\b')
 
     _SEM_OBJECT_DECL_RX = re.compile(
         r'^(\s*)object\s+(obj\d+)\s*=\s*(.*);\s*$')
@@ -4835,14 +3990,19 @@ class _HighLevelMixin:
         those analyses and changes identifiers only after the emitted type is
         visible.  Conflicting or `object` declarations stay unchanged.
         """
+        if not any('obj' in line for line in lines):
+            return lines
         lines = self._refine_explicit_object_locals(lines)
         prefixes: Dict[str, Set[str]] = {}
         cast_names = set()
         order = []
+        shadow, in_comment = [], False
         for line in lines:
-            match = self._SEM_LOCAL_FOREACH_RX.match(line)
+            code, in_comment = mask_literals(line, in_comment)
+            shadow.append(code)
+            match = self._SEM_LOCAL_FOREACH_RX.match(code)
             if match is None:
-                match = self._SEM_LOCAL_DECL_RX.match(line)
+                match = self._SEM_LOCAL_DECL_RX.match(code)
             if match is None:
                 continue
             type_text, token = match.groups()
@@ -4862,11 +4022,7 @@ class _HighLevelMixin:
         # Any existing identifier is a conservative collision barrier.  Add
         # metadata parameter names even when an unused parameter never appears
         # in the body: locals may not redeclare one in C#.
-        reserved = set()
-        in_comment = False
-        for line in lines:
-            code, in_comment = self._replace_semantic_names(line, {}, in_comment)
-            reserved.update(re.findall(r'\b[A-Za-z_]\w*\b', code))
+        reserved = set(re.findall(r'\b[A-Za-z_]\w*\b', '\n'.join(shadow)))
         if method is not None:
             try:
                 reserved.update(safe_ident(p.name)
@@ -4890,13 +4046,6 @@ class _HighLevelMixin:
             names[token] = candidate
             reserved.add(candidate)
 
-        out = []
-        in_comment = False
-        for line in lines:
-            replaced, in_comment = self._replace_semantic_names(
-                line, names, in_comment)
-            out.append(replaced)
+        out = [rename_tokens(line, code, names, self._SEM_TOKEN)
+               for line, code in zip(lines, shadow)]
         return out
-
-
-    NEG = {'==': '!=', '!=': '==', '<': '>=', '>=': '<', '>': '<=', '<=': '>'}

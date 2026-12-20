@@ -1,26 +1,28 @@
-"""Portable pins for the compile gate (no fixture, no SDK needed)."""
+"""Compiler failures and syntax diagnostics, with an optional real SDK check."""
+import shutil
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
-from compile_gate import classify, iter_sources, run_gate
+from compile_gate import iter_sources, run_gate
 
 
-def test_classify_syntax_vs_binding():
-    out = ("a.cs(1,2): error CS1002: ; expected\n"
-           "b.cs(3,4): error CS1513: } expected\n"
-           "c.cs(5,6): error CS0246: type not found\n"
-           "d.cs(7,8): warning CS0219: unused\n"
-           "not a diagnostic line\n")
-    s, b, top = classify(out)
-    assert s == 2
-    assert b == 1
-    assert top[0] == ("CS1002", 1) or top[0][1] == 1
-
-
-def test_classify_empty():
-    assert classify("") == (0, 0, [])
+@pytest.mark.skipif(not shutil.which('dotnet'), reason='Roslyn required')
+def test_syntax_is_determined_by_parser_phase(tmp_path):
+    (tmp_path / 'A.cs').write_text('class A { Unknown x; int[] y = new int[1,]; }')
+    (tmp_path / 'B.cs').write_text('class B {} int n = 1;')
+    (tmp_path / 'C.cs').write_text('class C { int i }')
+    report = run_gate(tmp_path)
+    assert not report['tool_error'], report
+    assert report['syntax'] >= 3 and report['binding'] > 0
+    assert {'CS0443', 'CS8803', 'CS1002', 'CS0246'} <= dict(report['top']).keys()
+    for p in tmp_path.glob('*.cs'):
+        p.write_text(f'class {p.stem} {{ Missing x; }}')
+    report = run_gate(tmp_path)
+    assert not report['tool_error'] and not report['syntax'] and report['binding'] > 0
 
 
 def test_iter_sources_sorted(tmp_path):
@@ -44,18 +46,16 @@ def test_run_gate_no_compiler(tmp_path, monkeypatch):
     assert rep["tool_error"] == "no compiler found"
 
 
-def test_run_gate_fake_compiler_counts(tmp_path, monkeypatch):
-    (tmp_path / "A.cs").write_text("class A{}", encoding="utf-8")
-
-    class P:
-        stdout = "A.cs(1,1): error CS1002: ; expected\n"
-        stderr = "A.cs(2,2): error CS0246: nope\n"
-        returncode = 1
-
+def test_failed_compiler_cannot_be_a_clean_gate(tmp_path, monkeypatch):
     import compile_gate
-    monkeypatch.setattr(compile_gate, "find_csc", lambda explicit=None: "csc")
-    monkeypatch.setattr(compile_gate.subprocess, "run", lambda *a, **k: P())
-    rep = run_gate(str(tmp_path))
-    assert rep["syntax"] == 1
-    assert rep["binding"] == 1
-    assert rep["files"] == 1
+    (tmp_path / 'A.cs').write_text('class A {')
+    assert run_gate(tmp_path, sys.executable)['tool_error']
+    compiler = tmp_path / 'csc.dll'
+    for path in [compiler, tmp_path / 'Microsoft.CodeAnalysis.dll', tmp_path / 'Microsoft.CodeAnalysis.CSharp.dll']:
+        path.touch()
+    monkeypatch.setattr(compile_gate, 'roslyn_toolchain', lambda: ('dotnet', compiler, tmp_path))
+    def fail(*a, **kw):
+        assert kw['env']['DOTNET_ADD_GLOBAL_TOOLS_TO_PATH'] == 'false'
+        return compile_gate.subprocess.CompletedProcess([], 1, 'failed', '')
+    monkeypatch.setattr(compile_gate.subprocess, 'run', fail)
+    assert 'exited 1' in run_gate(tmp_path)['tool_error']

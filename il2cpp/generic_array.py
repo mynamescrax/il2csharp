@@ -2,6 +2,7 @@
 from il2cpp.binary import PE
 from il2cpp.names import safe_ident
 from il2cpp.prelude import HAVE_ICED
+from il2cpp.runtime.registration import spec_indices
 
 if HAVE_ICED:
     from iced_x86 import InstructionInfoFactory, Mnemonic as M, OpAccess, OpKind as K, Register as R, RegisterExt
@@ -15,8 +16,8 @@ def object_shared_entry(il, mi):
     cache = il.__dict__.setdefault('_object_shared_entries', {})
     if mi not in cache:
         indices = set()
-        for spec, index, _, _ in il.generic_method_table_list:
-            if 0 <= spec < len(il.method_specs) and il.method_specs[spec][:2] == (mi, -1):
+        for spec, index in spec_indices(il, mi).items():
+            if il.method_specs[spec][1] == -1:
                 actual = il._method_spec_type_args(il.method_specs[spec][2])
                 if actual and len(actual) == 1 and il._closed_type_key(actual[0]) == (0x1c, 0):
                     indices.add(index)

@@ -4,7 +4,7 @@ The census that set the windows (116,178 methods, 64,017 guards on the
 fixture) is in the module docstring; these tests pin each shape the scan
 claims, with no fixture. `_old_stage1` is the pre-fix scan from
 `Decompiler._guards` (MOV/MOVZX gap within four instructions, 24-instruction
-body), kept as the oracle: the new scan must never drop what it skipped.
+body), kept as a comparison for guards containing only bookkeeping.
 """
 import random
 
@@ -202,15 +202,12 @@ def test_body_longer_than_the_old_window_is_recognized():
 @pytest.mark.parametrize('piece', [MOVAPS_LD, MOVUPS_LD, MOVSS_LD, MOVSD_RR,
                                    '66 48 0f 6e c0', '66 0f 6e c0', '66 0f 6f 44 24 20',
                                    'f3 0f 6f 44 24 20', '48 63 c1', '0f be c1'])
-def test_body_data_moves_are_allowed(piece):
-    a = _prog(before=piece)
-    insns = a.insns()
-    got = metadata_init_guards(insns, INIT)
-    assert got == _bookkeeping(insns)
-    # the data move is real code: it keeps lifting
-    moved = [i for i in insns if i.ip not in got and i.ip not in
-             {insns[0].ip, insns[-1].ip}]
-    assert any(i.ip not in _bookkeeping(insns) for i in moved)
+def test_only_unconditional_data_moves_can_survive_without_a_restore_witness(piece):
+    # Removing JNE would execute a conditional move on every invocation.
+    assert _skip(_prog(before=piece)) == set()
+    assert _skip(_prog(after=piece)) == set()
+    seq = _prog(gap=piece).insns()
+    assert metadata_init_guards(seq, INIT) == _bookkeeping(seq)
 
 
 def test_body_control_flow_declines():
@@ -220,7 +217,7 @@ def test_body_control_flow_declines():
 
 def test_string_movsd_is_not_a_data_move():
     assert _skip(_prog(before=MOVSD_STR)) == set()
-    assert _skip(_prog(before=MOVSD_RR)) != set()
+    assert _skip(_prog(gap=MOVSD_RR)) != set()
 
 
 def test_flag_store_must_land_on_the_branch_target():
@@ -248,7 +245,25 @@ def test_call_to_another_helper_is_not_skipped():
     got = metadata_init_guards(insns, INIT)
     calls = [i for i in insns if i.mnemonic == Mnemonic.CALL]
     assert calls and all(c.ip not in got for c in calls)
-    assert insns[0].ip in got and insns[1].ip in got
+    assert not got  # the call and its arguments are still conditional
+
+
+@pytest.mark.parametrize('change', ['reversed', 'store', 'other-call', 'not-immediate', 'no-call'])
+def test_guard_requires_proven_metadata_initialization(change):
+    a = Asm()
+    if change == 'not-immediate':
+        a.items.append(('rip', (bytes.fromhex('381d'), SLOT, b'')))  # cmp [slot],bl
+    else:
+        a.cmp_b(SLOT)
+    (a.je if change == 'reversed' else a.jne)('T')
+    if change != 'no-call':
+        a.lea_rcx(STR).call(INIT)
+    if change == 'store':
+        a.mov_rip_rax(SLOT2)
+    if change == 'other-call':
+        a.lea_rcx(STR).call(OTHER)
+    a.st_b(SLOT).label('T').ret()
+    assert not _skip(a)
 
 
 def test_two_guards_in_one_method():
@@ -300,20 +315,24 @@ def _pick(rng, benign, menu, p=0.8):
     return benign if rng.random() < p else rng.choice(menu)
 
 
-def test_never_drops_what_the_old_scan_skipped():
+def test_keeps_established_guards_with_proven_initializers():
     rng = random.Random(0x1A2B3C)
     recognized_by_old = 0
-    for _ in range(3000):
-        a = _prog(gap=_pick(rng, rng.choice(['', MOV, MOV * 3]), _GAPS),
-                  pairs=_pick(rng, rng.choice([1, 2, 5, 11]), [0, 1, 12, 30, 40]),
-                  before=_pick(rng, rng.choice(['', MOV]), _BEFORE),
-                  after=_pick(rng, rng.choice(['', MOV]), _AFTER),
+    for _ in range(6000):
+        gap = _pick(rng, rng.choice(['', MOV, MOV * 3]), _GAPS)
+        pairs = _pick(rng, rng.choice([1, 2, 5, 11]), [0, 1, 12, 30, 40])
+        before = _pick(rng, rng.choice(['', MOV]), _BEFORE)
+        after = _pick(rng, rng.choice(['', MOV]), _AFTER)
+        a = _prog(gap=gap, pairs=pairs, before=before, after=after,
                   store_val=_pick(rng, 1, [0, 2]), store_slot=_pick(rng, SLOT, [SLOT2]),
                   cmp_imm=_pick(rng, 0, [1]), tail_nops=_pick(rng, 0, [1]),
                   cmp_dword=rng.random() < 0.05)
         insns = a.insns()
         old = _old_stage1(insns, INIT)
         new = metadata_init_guards(insns, INIT)
+        if not pairs or before or after not in ('', LOCK_OR):
+            assert not new
+            continue
         assert old <= new, (a.assemble().hex(), sorted(old - new))
         if old:
             recognized_by_old += 1

@@ -3,8 +3,8 @@ from il2cpp.cfg import Block, _objop_fold
 from il2cpp.lifter import Lifter
 from il2cpp.metadata import MethodDef, TypeDef, source_params
 from il2cpp.stmt_text import _cond_dewrap
-from il2cpp.text import imm_of, reg_name
-from il2cpp.initguard import metadata_init_guards
+from il2cpp.text import masked_lines, reg_name, sub_code
+from il2cpp.initguard import runtime_guards
 from il2cpp.byref_zero import entry_ref_zeros
 from il2cpp.byref_fields import ref_field_copies
 from il2cpp.frame_args import entry_reference_loads
@@ -15,9 +15,10 @@ from il2cpp.dictionary_ctor import dictionary_constructor_body
 from il2cpp.async_start import async_task_start, async_void_start
 from il2cpp.cleanup_box import fold_boxed_cleanup
 from il2cpp.parent_lookup import fold_lookup_list_tail
-from il2cpp.iterator_ctor import fold_iterator_creation
+from il2cpp.iterator_ctor import fold_inlined_constructors
 from il2cpp.names import safe_ident
 from il2cpp.expr import unwrap_accessor_markers
+from il2cpp.entrylive import native_tail_entry
 import collections
 
 class _BuildMixin:
@@ -29,10 +30,10 @@ class _BuildMixin:
         self.phi_alias = {}
         self.phi_pre = {}
         self._sw_depth = 0
-        self._sw_join = -1
+        self._loop_header = self._loop_exit = None
 
     @staticmethod
-    def _memory_rhs_needs_loop_guard(insns):
+    def _memory_rhs_needs_loop_guard(insns, switches=()):
         """Guard only control flow the native CFG cannot prove.
 
         Structured direct loops replay their header block inside the loop, so
@@ -41,7 +42,7 @@ class _BuildMixin:
         unmodelled cycle and therefore keeps the conservative operand fallback.
         """
         for ins in insns or ():
-            if ins.flow_control == FlowControl.INDIRECT_BRANCH:
+            if ins.flow_control == FlowControl.INDIRECT_BRANCH and ins.ip not in switches:
                 return True
             if (ins.flow_control in (
                     FlowControl.CONDITIONAL_BRANCH,
@@ -51,7 +52,7 @@ class _BuildMixin:
         return False
 
     @staticmethod
-    def _allocation_needs_loop_guard(blocks):
+    def _allocation_needs_loop_guard(blocks, once=None):
         """An actual acyclic CFG permits instruction-local allocation temps.
 
         Backward branches to a shared error/return tail are not loops. Use
@@ -77,7 +78,14 @@ class _BuildMixin:
                 indegree[s] -= 1
                 if indegree[s] == 0:
                     pending.append(s)
-        return visited != len(blocks)
+        if visited == len(blocks):
+            return False
+        if once is not None:
+            # Kahn removed exactly the blocks upstream of every remaining
+            # cycle. Conditional allocations there also execute at most once.
+            once.update(i.ip for k, n in enumerate(indegree) if not n
+                        for i in blocks[k].insns if i.is_call_near)
+        return True
 
     @staticmethod
     def _xor_twin_load_sites(insns, bin):
@@ -182,8 +190,9 @@ class _BuildMixin:
         normal SQRTPD before allowing Lifter's scalar expression model.
         """
         out = {'root': set(), 'convert': set(), 'narrow': set()}
-        if helper is None:
+        if not helper:
             return out
+        helpers = (helper,) if isinstance(helper, int) else helper
 
         non_writers = (Mnemonic.CMP, Mnemonic.TEST, Mnemonic.COMISS,
                        Mnemonic.UCOMISS, Mnemonic.COMISD, Mnemonic.UCOMISD)
@@ -213,7 +222,7 @@ class _BuildMixin:
         for call_pos, call in enumerate(insns):
             if not (call.mnemonic == Mnemonic.CALL
                     and call.op0_kind == OpKind.NEAR_BRANCH64
-                    and call.near_branch_target == helper):
+                    and call.near_branch_target in helpers):
                 continue
             alt_pos = call_pos
             source = 'XMM0'
@@ -300,10 +309,16 @@ class _BuildMixin:
         # ordinary call -- clear them for every method -- fix 90
         L.rethrow_va = None
         L.raise_va = None
-        self.eh = L.il.eh_regions(m.addr) if hasattr(L.il, 'eh_regions') else None
         insns, skip = self._decode(m)
-        if not insns:
-            return ['/* no code */']
+        body = self._lift_decoded(m, td, insns, skip)
+        if getattr(L, 'asm_comments', False):
+            fmt = Formatter(FormatterSyntax.NASM)
+            fmt.digit_separator = ''
+            body = ['// 0x%x: %s' % (ins.ip, fmt.format(ins)) for ins in insns] + body
+        return body
+
+    def _lift_decoded(self, m, td, insns, skip):
+        L = self.L
         from il2cpp.signed_division import signed_div_leaf
         divided=signed_div_leaf(L,m,td,insns,self.eh)
         if divided is not None:return divided
@@ -315,30 +330,24 @@ class _BuildMixin:
         if forwarded is not None:return forwarded
         L._entry_ref_zeros = entry_ref_zeros(L, m, insns, (self.eh or {}).get('pads') or ())
         L._entry_reference_loads = entry_reference_loads(L, m, insns, skip, (self.eh or {}).get('pads') or ())
-        L._this_reloads = saved_this_reloads(L.il, m, td, insns, self.eh)
+        L._this_reloads = saved_this_reloads(L, m, td, insns, self.eh)
         self._captured_receiver = captured_receiver(L, m, td, insns, self.eh)
         self._checked_selects = {}
         L._ref_field_copies = ref_field_copies(L, m, insns, (self.eh or {}).get('pads') or (),
                                               cast_sites=self._checked_selects)
         L._sqrt_low_sites = self._sqrt_low_lane_sites(
-            insns, getattr(L, 'rt_sqrt', None))
+            insns, getattr(L, '_sqrt_helpers', None) or getattr(L, 'rt_sqrt', None))
         L._xor_twin_loads = self._xor_twin_load_sites(insns, getattr(L, 'bin', None))
-        L._memory_rhs_loop_guard = self._memory_rhs_needs_loop_guard(insns)
+        L._memory_rhs_loop_guard = self._memory_rhs_needs_loop_guard(insns, self._switch_info)
         self.skip_ips = skip
         self.entry_ip = insns[0].ip
         self.last_ip = insns[-1].next_ip
-        # kept for _jump_table's bounds-check scan: block splitting can put a
-        # switch dispatch's `cmp idxreg,N; ja default` in a PREDECESSOR block
-        # of the one holding the actual `jmp reg`, so a block-local backward
-        # scan alone can miss it -- this flat, unsplit view always has it.
-        self._flat_insns = insns
-        self._flat_ip_idx = {ins.ip: i for i, ins in enumerate(insns)}
-        extra_leaders = self._scan_jump_table_leaders(insns)
+        extra_leaders = self._scan_jump_table_leaders()
         blocks, bmap = self._make_blocks(insns, skip, extra_leaders)
         if not blocks:
             return ['/* empty */']
         if len(blocks) > 3000:
-            raise RuntimeError('cfg too large (%d blocks)' % len(blocks))
+            raise IncompleteLift('cfg too large (%d blocks)' % len(blocks))
         self._pad_bids = set()
         if self.eh:
             for p in self.eh.get('pads') or ():
@@ -346,7 +355,6 @@ class _BuildMixin:
                 if bi is not None:
                     self._pad_bids.add(bi)
             self._seh_helpers(blocks, bmap)
-        self._prewire_switches(blocks)
         # fix 139: the inlined interface-table scan joins the resolve
         # helper's miss arm with the same VirtualInvokeData; keep only the
         # helper arm so the join renders one managed interface call
@@ -369,9 +377,10 @@ class _BuildMixin:
         from il2cpp.closed_factory import closed_factory
         factory=closed_factory(L,m,td,blocks,insns,self._pad_bids)
         if factory is not None:return factory
-        self._prune_nonreturning(blocks)
-        L._array_allocation_loop_guard = self._allocation_needs_loop_guard(blocks)
-        self._analyze(m, td, blocks, bmap)
+        self._once_calls = set()
+        L._array_allocation_loop_guard = self._allocation_needs_loop_guard(
+            blocks, None if self._pad_bids else self._once_calls)
+        self._analyze(m, td, blocks)
         from il2cpp.virtual_forward import virtual_forward
         wrapper=virtual_forward(L,m,td,blocks,insns,self._pad_bids)
         if wrapper is not None:return wrapper
@@ -387,12 +396,12 @@ class _BuildMixin:
         fold_terminal_appends(L,m,td,blocks,self._pad_bids)
         from il2cpp.reference_append import fold_reference_append
         fold_reference_append(self,m,td,blocks,self._pad_bids)
-        fold_iterator_creation(L,td,blocks,self._pad_bids)
-        # type inference: hints gathered during pass 2 feed the renaming pass
-        for k, v in getattr(self.L, '_type_hints', {}).items():
-            self._var_types.setdefault(k, v)
-        if not any(b.stmts or b.cond is not None or b.ret is not None for b in blocks):
-            return ['/* nothing */']
+        fold_inlined_constructors(L,td,blocks,self._pad_bids)
+        # The concrete value bound at a definition is more precise than a
+        # later parameter type (e.g. passing a new int[] as System.Array).
+        for evidence in (L._var_types, L._type_hints):
+            for k, v in evidence.items():
+                self._var_types.setdefault(k, v)
         lines = self._final_text(self._structure(blocks, bmap, m))
         lines = drop_empty_init_guards(lines)
         lines = drop_gc_cardmarks(lines)
@@ -444,16 +453,8 @@ class _BuildMixin:
             prev = None
             while prev != ln:
                 prev = ln
-                ln = self._DEFAULT_DEQUE_RX.sub('default', ln)
-                # the FLAGS sentinel expr (`lhs\x01rhs`, `_analyze` 808/904)
-                # can leak into a value slot as text; its rhs is the flag-
-                # pair's rhs ('0'), never a real value. Drop the sentinel
-                # tail (to the end of the statement) so the honest lhs
-                # survives: `a | b\x010;` -> `a | b;`. The interpolation
-                # pass's own {{/}} markers are balanced away before this
-                # pass, so a bare \x01 here is always a flags leak.
-                if '\x01' in ln:
-                    ln = self._FLAG_SENTINEL_RX.sub(';', ln)
+                if 'default' in ln:
+                    ln = sub_code(self._DEFAULT_DEQUE_RX, 'default', ln)
                 ln = _objop_fold(ln)
                 # objop replacements paren-wrap, stacking redundant wraps
                 # in condition heads (`if (!((X == null)))`) -- strip them
@@ -465,7 +466,7 @@ class _BuildMixin:
         # attach to -- C# requires one, and 169 of the 193 tree-sitter
         # MISSING rows were exactly this shape. The `;` is appended
         # HERE, the last pass of the pipeline: earlier label consumers
-        # (_tidy_gotos, _drop_redundant_gotos, _hoist_shared_tails)
+        # (_tidy_gotos, _hoist_shared_tails)
         # match labels by the exact `L_x:` spelling and would starve
         # on a `;`-suffixed label.
         for _i in range(len(out)):
@@ -498,6 +499,7 @@ class _BuildMixin:
     def _decode(self, m):
         L = self.L
         va = m.addr
+        self.eh = L.il.eh_regions(va) if hasattr(L.il, 'eh_regions') else None
         nxt = L.il.next_method_start(va) if hasattr(L.il, 'next_method_start') else None
         hard = va + self.DECODE_WINDOW_MAX
         bound = min(nxt or hard, hard)
@@ -505,195 +507,118 @@ class _BuildMixin:
         while True:
             code = L.bin.read(va, end - va)
             if not code:
-                return None, set()
-            dec = Decoder(64, code, DecoderOptions.NONE)
-            dec.ip = va
-            raw = []
-            for ins in dec:
-                raw.append(ins)
-                if len(raw) >= 20000:
-                    break
-            if not raw:
-                return raw, set()
-            kept, over = self._trace_reachable(raw, va, bound)
-            # Retry only when the WINDOW was the limiter: if the 20000-insn cap
-            # stopped the decode short of `end`, a wider window decodes the
-            # identical prefix and would just burn the work twice.
-            if not over or end >= bound or raw[-1].next_ip < end:
+                raise IncompleteLift('no code at %#x' % va)
+            kept, over = self._decode_window(va, code, nxt or bound)
+            if not over:
+                # Recovery passes consult identity sets before symbolic execution.
+                if hasattr(L, '_runtime_checked'):
+                    for ins in kept:
+                        if ins.is_jmp_short_or_near and not va <= ins.near_branch_target < bound:
+                            L._identify_runtime(ins.near_branch_target)
                 return kept, self._guards(kept)
+            if end >= bound or len(code) < end - va:
+                raise IncompleteLift('reachable code truncated at %#x' % (va + len(code)))
             end = bound
 
-    def _trace_reachable(self, raw, va, bound):
-        """Trace control flow from the entry instead of cutting at the first
-        `ret`: MSVC parks loop bodies, switch cases and cold paths after an
-        early epilogue, and next_method_start over-reaches into the following
-        function, so neither a linear prefix nor the whole window is the
-        method.  Returns (kept instructions, overflowed), where `overflowed`
-        says some followed target lay between the end of what was decoded and
-        `bound` -- i.e. the decode window cut this method in half and the
-        caller should widen it and try again."""
-        idx = {x.ip: i for i, x in enumerate(raw)}
-        win_end = raw[-1].next_ip
-        over = False
-        keep = set()
-        work = [0]
-        eh = getattr(self, 'eh', None)
-        if eh:
-            for pad_va in eh.get('pads') or ():
-                pi = idx.get(pad_va)
-                if pi is not None:
-                    work.append(pi)
-        tables = set()
+    def _decode_window(self, va, code, bound):
+        dec = Decoder(64, code, ip=va)
+
+        def fetch(ip):
+            if dec.ip != ip:
+                dec.position = ip - va
+                dec.ip = ip
+            return dec.decode()
+
+        return self._trace_reachable(fetch, va, va + len(code), bound)
+
+    def _trace_reachable(self, fetch, va, win_end, bound):
+        """Decode from actual entry points. Bytes skipped by a jump may be data."""
+        seen = {}
+        # The initial helper survey runs before the full classifier exists.
+        stops = (self.L._call_stops if hasattr(self.L, '_runtime_checked') else
+                 self.L._is_raise_call if getattr(self.L, '_raise_core', None) else None)
+        self._terminal_calls = set()
+        work = [va]
+        work.extend((getattr(self, 'eh', None) or {}).get('pads') or ())
+        indirect = set()
+        self._switch_info = {}
         while work:
-            i = work.pop()
-            while 0 <= i < len(raw) and i not in keep:
-                keep.add(i)
-                ins = raw[i]
+            ip = work.pop()
+            while ip not in seen:
+                if ip >= win_end:
+                    return [], True
+                if ip < va:
+                    raise IncompleteLift('entry outside method at %#x' % ip)
+                ins = fetch(ip)
+                if ins is None or ins.is_invalid:
+                    if ins is not None and ins.next_ip == win_end:
+                        return [], True
+                    raise IncompleteLift('invalid instruction at %#x' % ip)
+                seen[ip] = ins
                 fc = ins.flow_control
-                if fc in (FlowControl.RETURN, FlowControl.INTERRUPT,
-                          FlowControl.EXCEPTION):
+                if stops and ins.is_call_near and stops(ins.near_branch_target):
+                    # A paired trap is part of several exact native proofs.
+                    # Never decode through the call into the next cold arm.
+                    trap = fetch(ins.next_ip) if ins.next_ip < win_end else None
+                    if trap and trap.mnemonic in (Mnemonic.INT3, Mnemonic.UD2):
+                        seen[trap.ip] = trap
+                    else:
+                        self._terminal_calls.add(ip)
                     break
-                if fc == FlowControl.CONDITIONAL_BRANCH:
-                    if ins.op0_kind == OpKind.NEAR_BRANCH64:
-                        tv = ins.near_branch_target
-                        t = idx.get(tv)
-                        if t is not None:
-                            work.append(t)
-                        elif win_end <= tv < bound:
-                            over = True
-                    i += 1
-                    continue
-                if fc in (FlowControl.UNCONDITIONAL_BRANCH, FlowControl.INDIRECT_BRANCH):
-                    if ins.op0_kind == OpKind.NEAR_BRANCH64:
-                        tv = ins.near_branch_target
-                        t = idx.get(tv)
-                        if t is not None:
-                            work.append(t)
-                        elif win_end <= tv < bound:
-                            over = True
-                    elif ins.mnemonic == Mnemonic.JMP and ins.op0_kind == OpKind.REGISTER \
-                            and i not in tables:
-                        tables.add(i)
-                        # `bound`, not the decode window: a table whose entries
-                        # sit past the window must still be RECOGNIZED here, or
-                        # its first out-of-range entry breaks the entry scan and
-                        # the dispatch degrades to an indirect call on the raw
-                        # table load -- silently dropping every case body.
-                        for tgt in self._jump_table(raw, i, va, bound)[0] or ():
-                            t = idx.get(tgt)
-                            if t is not None:
-                                work.append(t)
-                            elif win_end <= tgt < bound:
-                                over = True
-                    break   # no fallthrough past an unconditional jump
-                i += 1
-        return [raw[i] for i in sorted(keep)], over
+                if fc in (FlowControl.RETURN, FlowControl.INTERRUPT, FlowControl.EXCEPTION):
+                    break
+                if fc in (FlowControl.CONDITIONAL_BRANCH, FlowControl.UNCONDITIONAL_BRANCH):
+                    target = ins.near_branch_target
+                    if ins.op0_kind == OpKind.NEAR_BRANCH64 and va <= target < bound:
+                        work.append(target)
+                    elif fc == FlowControl.CONDITIONAL_BRANCH:
+                        # MSVC can use a conditional tail jump for a two-way
+                        # forwarder. Never follow a guessed external target.
+                        candidates = getattr(self.L.il, 'addr_candidates', {}).get(target)
+                        known = bool(candidates and len(candidates) == 1 and candidates[0][0] == 'method')
+                        if (ins.op0_kind != OpKind.NEAR_BRANCH64 or
+                                not known and (candidates or not native_tail_entry(self.L.il, target)) or
+                                not self.L.bin.is_exec_va(target)):
+                            raise IncompleteLift('conditional target outside method at %#x' % ip)
+                    if fc == FlowControl.UNCONDITIONAL_BRANCH:
+                        break  # a jump to another function is a tail call
+                elif fc == FlowControl.INDIRECT_BRANCH:
+                    if ins.mnemonic == Mnemonic.JMP and (ins.op0_kind == OpKind.REGISTER or
+                                                         ins.memory_index != IReg.NONE):
+                        indirect.add(ip)
+                    break
+                ip = ins.next_ip
+            if not work and indirect:
+                # The unsigned bounds check often lives in a predecessor block.
+                # Use the whole reachable prefix, including earlier case bodies.
+                flat = [seen[p] for p in sorted(seen)]
+                for j, ins in enumerate(flat):
+                    if ins.ip not in indirect:
+                        continue
+                    info = self._jump_table(flat, j, va, bound)
+                    if info[0]:
+                        self._switch_info[ins.ip] = info
+                        work.extend(dict.fromkeys(info[0]))
+                    elif info[2] is not None:
+                        raise IncompleteLift('unproved switch at %#x' % ins.ip)
+                indirect.clear()
+        kept = [seen[ip] for ip in sorted(seen)]
+        if any(a.next_ip > b.ip for a, b in zip(kept, kept[1:])):
+            raise IncompleteLift('overlapping reachable instructions at %#x' % va)
+        # A newly discovered case can introduce a side entrance or a new
+        # reaching definition. Recheck each table on the completed graph.
+        if self._switch_info:
+            for j, ins in enumerate(kept):
+                if ins.ip in self._switch_info and self._jump_table(kept, j, va, bound) != self._switch_info[ins.ip]:
+                    raise IncompleteLift('unproved switch after tracing cases at %#x' % ins.ip)
+        return kept, False
 
     def _guards(self, raw):
-        L = self.L
-        # metadata-init flag guards: one scan shared with the flat lifter
-        skip = metadata_init_guards(raw, L.rt_init_meta)
-        ip_idx = {x.ip: xi for xi, x in enumerate(raw)}
-        for i, ins in enumerate(raw):
-            if ins.ip in skip:
-                continue
-            if ins.mnemonic == Mnemonic.MOV and ins.op0_kind == OpKind.REGISTER \
-                    and ins.op1_kind == OpKind.MEMORY and ins.memory_base == IReg.RIP:
-                usg = L.il.decode_slot(ins.ip_rel_memory_address)
-                if not (usg and usg.get('kind') in (1, 2)):
-                    continue
-                regA = reg_name(ins.op0_register)
-                k = i + 1
-                if k >= len(raw):
-                    continue
-                w = raw[k]
-                if not (w.mnemonic == Mnemonic.CMP and w.op0_kind == OpKind.MEMORY
-                        and reg_name(w.memory_base) == regA and w.memory_displacement == 0xE4):
-                    continue
-                k += 1
-                if k >= len(raw):
-                    continue
-                w = raw[k]
-                if w.flow_control != FlowControl.CONDITIONAL_BRANCH or w.op0_kind != OpKind.NEAR_BRANCH64:
-                    continue
-                T = w.near_branch_target
-                k += 1
-                # T is the guard's own merge point (the fast `jne T` path
-                # jumps straight past the call, whatever the slow path does
-                # first) -- a provable bound, unlike a fixed instruction-
-                # count lookahead, which can run past T and swallow real
-                # code when no slot-reload mov exists to stop it early
-                # (batch 21: `mov rcx,rA` direct reuse instead of a second
-                # `mov rA,[slot]`, e.g. AmbientMusicSystem.Awake -- the
-                # zeroing of a real call's null arg and the mov loading its
-                # receiver both fell inside the old m3+4 window).
-                t_idx = ip_idx.get(T)
-                if t_idx is None or t_idx < k:
-                    continue
-                for m3 in range(k, t_idx):
-                    w3 = raw[m3]
-                    if w3.mnemonic == Mnemonic.CALL and w3.op0_kind == OpKind.NEAR_BRANCH64:
-                        tgt = w3.near_branch_target
-                        nm3 = L._call_name(tgt)
-                        if 'class_init' in nm3 or 'ClassInit' in nm3 or tgt not in L.il.addr_to_method:
-                            # the whole guard body is bounded by T; nothing
-                            # in [i+1, t_idx) can be real code (see above)
-                            for q in range(i + 1, t_idx):
-                                skip.add(raw[q].ip)
-                        break
-        # icall thunk caches: mov rA,[rel CELL->method]; test rA,rA; jne T;
-        # lea rcx,[rel sig]; call helper; mov [rel CELL],rax; T:
-        # keep the load (it names the method), swallow the lazy-fill branch
-        for i, ins in enumerate(raw):
-            if ins.mnemonic == Mnemonic.MOV and ins.op0_kind == OpKind.REGISTER \
-                    and ins.op1_kind == OpKind.MEMORY and ins.memory_base == IReg.RIP:
-                usg = L.il.decode_slot(ins.ip_rel_memory_address)
-                if not (usg and usg.get('kind') == 3):
-                    continue
-                k = i + 1
-                regA = reg_name(ins.op0_register)
-                # the test may sit a few instructions out (thunk prologues
-                # park register saves between the load and the test); nothing
-                # in between may overwrite regA
-                t_idx = None
-                for k2 in range(k, min(k + 7, len(raw))):
-                    w = raw[k2]
-                    if (w.mnemonic == Mnemonic.TEST and w.op0_kind == OpKind.REGISTER
-                            and reg_name(w.op0_register) == regA):
-                        t_idx = k2
-                        break
-                    if (w.mnemonic == Mnemonic.CMP and w.op0_kind == OpKind.REGISTER
-                            and reg_name(w.op0_register) == regA and imm_of(w, 1) == 0):
-                        t_idx = k2
-                        break
-                    if w.flow_control != FlowControl.NEXT or \
-                            (w.op0_kind == OpKind.REGISTER
-                             and reg_name(w.op0_register) == regA):
-                        break
-                if t_idx is None:
-                    continue
-                k = t_idx + 1
-                if k >= len(raw):
-                    continue
-                w = raw[k]
-                if w.flow_control != FlowControl.CONDITIONAL_BRANCH or w.op0_kind != OpKind.NEAR_BRANCH64:
-                    continue
-                T = w.near_branch_target
-                range_ips = []
-                saw_store = False
-                for q in range(k, min(k + 10, len(raw))):
-                    wq = raw[q]
-                    if wq.ip >= T:
-                        break
-                    range_ips.append(wq.ip)
-                    if wq.mnemonic == Mnemonic.MOV and wq.op0_kind == OpKind.MEMORY \
-                            and wq.memory_base == IReg.RIP \
-                            and wq.ip_rel_memory_address == ins.ip_rel_memory_address:
-                        saw_store = True
-                        break
-                if saw_store:
-                    skip.update(range_ips)
-        return skip
+        extra = set((getattr(self, 'eh', None) or {}).get('pads') or ())
+        for region in (getattr(self, 'eh', None) or {}).get('regions') or ():
+            extra.update((region['start'], region['end'], region['end1']))
+        extra.update(self._scan_jump_table_leaders())
+        return runtime_guards(self.L, raw, extra)
 
     # ------------------------------------------------------------------
     def _make_blocks(self, insns, skip_ips, extra_leaders=None):
@@ -706,16 +631,11 @@ class _BuildMixin:
         for p in (getattr(self, 'eh', None) or {}).get('pads') or ():
             if entry_ip <= p < last_ip:
                 leaders.add(p)
-        # jump-table targets (`_scan_jump_table_leaders`, run before this):
-        # a target address reached ONLY through the table -- not also via a
-        # direct Jcc/JMP the loop below would already catch -- is otherwise
-        # never a leader here, so `_prewire_switches` (which runs AFTER
-        # blocks exist) can't split a block at it either; its code silently
-        # glues onto whatever block already contains that address instead of
-        # becoming its own case.
-        for t in extra_leaders or ():
-            if entry_ip <= t < last_ip:
-                leaders.add(t)
+        for region in (getattr(self, 'eh', None) or {}).get('regions') or ():
+            leaders.update((region['start'], region['end'], region['end1']))
+        leaders.update(extra_leaders or ())
+        switches = getattr(self, '_switch_info', {})
+        terminal = getattr(self, '_terminal_calls', ())
         for ins in insns:
             fc = ins.flow_control
             if fc == FlowControl.CONDITIONAL_BRANCH and ins.op0_kind == OpKind.NEAR_BRANCH64:
@@ -731,18 +651,14 @@ class _BuildMixin:
                         leaders.add(t)
                 if ins.next_ip < last_ip:
                     leaders.add(ins.next_ip)   # incl. `jmp reg` jump-table dispatch
-        import bisect as _bi
-        leaders = sorted(leaders)
-        ips = [x.ip for x in insns]
         bounds = []
-        for li, lip in enumerate(leaders):
-            hi = leaders[li + 1] if li + 1 < len(leaders) else last_ip
-            a = _bi.bisect_left(ips, lip)
-            b = _bi.bisect_left(ips, hi)
-            if b > a:
-                bounds.append((lip, insns[a:b]))
+        for ins in insns:
+            if ins.ip in leaders:
+                bounds.append((ins.ip, []))
+            bounds[-1][1].append(ins)
         bmap = {lip: i for i, (lip, _) in enumerate(bounds)}
         blocks = [Block(i, blk) for i, (_, blk) in enumerate(bounds)]
+        tails = []
         for i, (lip, blk) in enumerate(bounds):
             b = blocks[i]
             b.is_entry = (lip == entry_ip)
@@ -758,6 +674,16 @@ class _BuildMixin:
             if fc == FlowControl.CONDITIONAL_BRANCH and last.op0_kind == OpKind.NEAR_BRANCH64:
                 t = last.near_branch_target
                 ti = bmap.get(t, -1)
+                if ti < 0:
+                    # A private terminal block preserves the actual predecessor
+                    # register state and gives the edge a real CFG exit.
+                    from iced_x86 import Code, Instruction
+                    jmp = Instruction.create_branch(Code.JMP_REL32_64, t)
+                    jmp.ip = t
+                    ti = len(blocks) + len(tails)
+                    tail = Block(ti, [jmp])
+                    tail.term = ('stop',)
+                    tails.append(tail)
                 fi = i + 1 if i + 1 < len(blocks) else -1
                 b.term = ('jcc', ti, fi)
                 if ti >= 0:
@@ -771,32 +697,28 @@ class _BuildMixin:
                     b.term = ('jmp', ti)
                     b.succs.append(ti)
                 else:
-                    # a near jmp to an address OUTSIDE this method (MSVC tail-
-                    # calling a helper -- the write-barrier idiom's tail-jmp
-                    # sibling, batch 21g, is one instance; an unrelated shared
-                    # copy/memcpy-style helper is another) always finishes
-                    # this method's execution, same as `ret` -- NOT a dead
-                    # end. Treating it as an unresolved-but-live 'stop' (like
-                    # `jmp reg`, just below) instead of a plain edgeless
-                    # ('jmp', -1) matters because `_prune_nonreturning` seeds
-                    # its "reaches a return" set from `term[0] in ('ret',
-                    # 'stop')`: leaving this out of that set silently pruned
-                    # every switch case (and any other branch) that ends this
-                    # way, on the reasoning meant only for throw-stub dead
-                    # ends, dropping real, correct case bodies entirely.
-                    b.term = ('stop',)
+                    b.term = ('stop',)  # direct tail call
+            elif last.ip in terminal:
+                b.term = ('stop',)
+            elif last.ip in switches:
+                b.switch_targets, b.switch_idx_reg, b.switch_snap_ip = switches[last.ip]
+                if any(t not in bmap for t in b.switch_targets):
+                    raise IncompleteLift('missing switch target')
+                b.term = ('switch',)
+                b.succs = list(dict.fromkeys(bmap[t] for t in b.switch_targets))
             elif fc == FlowControl.RETURN:
                 b.term = ('ret',)
             elif fc in (FlowControl.INTERRUPT, FlowControl.EXCEPTION):
                 b.term = ('abort',)  # int3/ud2: end of a non-returning stub
             elif fc in (FlowControl.UNCONDITIONAL_BRANCH, FlowControl.INDIRECT_BRANCH):
-                b.term = ('stop',)   # `jmp reg`: _prewire_switches fills in the targets
+                b.term = ('stop',)  # indirect tail call
             else:
                 if i + 1 < len(blocks):
                     b.succs.append(i + 1)
                     b.term = ('fall', i + 1)
                 else:
                     b.term = ('stop',)
+        blocks.extend(tails)
         for b in blocks:
             for s in b.succs:
                 blocks[s].preds.append(b.bid)
@@ -848,22 +770,12 @@ _HOIST_DECL_RX = re.compile(
     r'^(?P<ind>\s*)(?P<ty>[A-Za-z_][\w.]*(?:<[^=;()]*>)?(?:\[,*\])*\**\??)'
     r' (?P<nm>[A-Za-z_]\w*\d)(?P<rest> = .*|);\s*$')
 _HOIST_ID_RX = re.compile(r'(?<![\w.@])([A-Za-z_]\w*)\b')
-_HOIST_STR_RX = re.compile(
-    r'@"(?:[^"]|"")*"|"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
 # declarations the statement regex cannot see (loop/catch/using heads,
 # out/pattern variables): their names are never touched
 _HOIST_HEADDECL_RX = re.compile(
     r'(?:\b(?:out|is)\s+[\w.<>\[\],]+\s+([A-Za-z_]\w*)'
     r'|^\s*(?:foreach|for|catch|using|fixed)\s*\(\s*[\w.<>\[\],*]+\s+'
     r'([A-Za-z_]\w*))')
-
-
-def _hoist_code(ln):
-    s = _HOIST_STR_RX.sub('""', ln)
-    k = s.find('//')
-    if k >= 0:
-        s = s[:k]
-    return re.sub(r'/\*.*?\*/', '', s)
 
 
 def hoist_escaping_locals(lines, params=()):
@@ -875,7 +787,8 @@ def hoist_escaping_locals(lines, params=()):
     scope_of = [0] * n
     stack = [0]
     nxt = 1
-    for i, ln in enumerate(lines):
+    codes = [s.replace('\0', ' ') for s in masked_lines(lines)]
+    for i, ln in enumerate(codes):
         s = ln.strip()
         if s.startswith('}'):
             if len(stack) > 1:
@@ -893,8 +806,7 @@ def hoist_escaping_locals(lines, params=()):
             parent[nxt] = stack[-1]
             open_line[nxt] = i
             j = i - 1
-            while j >= 0 and (not lines[j].strip()
-                              or lines[j].strip().startswith('//')):
+            while j >= 0 and not codes[j].strip():
                 j -= 1
             head_line[nxt] = j
             stack.append(nxt)
@@ -911,7 +823,6 @@ def hoist_escaping_locals(lines, params=()):
     decls = collections.defaultdict(list)
     uses = collections.defaultdict(list)
     excl = set(params)
-    codes = [_hoist_code(ln) for ln in lines]
     for i, c in enumerate(codes):
         for hm in _HOIST_HEADDECL_RX.finditer(c):
             excl.add(hm.group(1) or hm.group(2))
@@ -964,8 +875,7 @@ def hoist_escaping_locals(lines, params=()):
             if dm.group('rest') == '':
                 drop.add(di)
             else:
-                k0 = len(dm.group('ind')) + len(dm.group('ty')) + 1
-                out[di] = dm.group('ind') + out[di][k0:]
+                out[di] = out[di][:dm.start('ty')] + out[di][dm.start('nm'):]
     ins = collections.defaultdict(list)
     for nm, (tgt, ty, ds) in sorted(plan.items(),
                                     key=lambda kv: kv[1][2][0][0]):
@@ -988,27 +898,34 @@ def hoist_escaping_locals(lines, params=()):
     return res, len(plan)
 
 
-# The runtime class-init guard whose body every earlier pass emptied
-# (`if (typeof(X).initialized == 0) { }`, 24k sites; CS1061 on Type):
-# a pure flag read guarding nothing is a no-op, so it is dropped. Only
-# the exact empty shape with a bare-identifier/literal comparand and no
-# `else` is touched; a guard that still has a body keeps it.
-_EMPTY_INIT_GUARD_RX = re.compile(
-    r'^\s*if \((?:!\()?typeof\([^()]*\)\.initialized (?:==|!=) '
-    r'(?:\w+)\)?\)\s*$')
+_INIT_GUARD_RX = re.compile(
+    r'^(?P<ind>\s*)if \((?P<neg>!\()?(?P<type>typeof\([^()]+\))\.initialized '
+    r'(?P<op>==|!=) (?P<value>\w+)(?(neg)\))\)\s*$')
 
 
 def drop_empty_init_guards(lines):
+    """RunClassConstructor already performs the once-only test. Keep its effect."""
+    if not any('.initialized' in line for line in lines):
+        return lines
+    code = [s.replace('\0', ' ') for s in masked_lines(lines)]
     out = []
     i, n = 0, len(lines)
     while i < n:
-        if (i + 2 < n and _EMPTY_INIT_GUARD_RX.match(lines[i])
-                and lines[i + 1].strip() == '{'
-                and lines[i + 2].strip() == '}'
-                and not (i + 3 < n
-                         and lines[i + 3].strip().startswith('else'))):
-            i += 3
-            continue
+        guard = _INIT_GUARD_RX.fullmatch(code[i])
+        if guard and lines[i] == code[i] and i + 2 < n and lines[i+1].strip() == '{':
+            end = i + 2
+            call = ('System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor('
+                    + guard['type'] + '.TypeHandle);')
+            if (lines[end].strip() == call and guard['value'] == '0' and
+                    (guard['op'] == '==') != bool(guard['neg'])):
+                end += 1
+            if end < n and lines[end].strip() == '}':
+                next_code = next((code[j].strip() for j in range(end+1, n) if code[j].strip()), '')
+                if not next_code.startswith('else'):
+                    if end == i + 3:
+                        out.append(guard['ind'] + call)
+                    i = end + 1
+                    continue
         out.append(lines[i])
         i += 1
     return out

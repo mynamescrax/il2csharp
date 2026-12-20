@@ -113,8 +113,8 @@ def _sections():
                 ptrs.append(BASE + rva)
                 pdata.extend(pack('<III', rva, TEXT + len(text), unwind - BASE))
         module_vas.append(words(put(image.encode() + b'\0'), len(ptrs), words(*ptrs),
-                                *([0] * 11)))
-    words(*([0] * 17), len(IMAGES), words(*module_vas))  # CodeRegistration
+                                *([0] * 14)))
+    words(*([0] * 15), len(IMAGES), words(*module_vas))  # CodeRegistration
 
     # Il2CppType {data, bits}; the int descriptor also carries public field visibility.
     types = [words(i, 0x12 << 16) for i in range(len(TYPES))]
@@ -156,6 +156,11 @@ def write_demo(root):
     """Populate a fresh temporary directory using Unity's usual file layout."""
     root = Path(root)
     metadata_dir = root / 'Demo_Data' / 'il2cpp_data' / 'Metadata'
+    binary = root / 'GameAssembly.dll'
+    if binary.exists() or binary.is_symlink():
+        raise FileExistsError(binary)
     metadata_dir.mkdir(parents=True)
-    (metadata_dir / 'global-metadata.dat').write_bytes(_metadata())
-    (root / 'GameAssembly.dll').write_bytes(_pe())
+    with (metadata_dir / 'global-metadata.dat').open('xb') as out:
+        out.write(_metadata())
+    with binary.open('xb') as out:
+        out.write(_pe())

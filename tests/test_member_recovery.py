@@ -1,10 +1,8 @@
 """Storage identity and real accessor bodies, including compilable execution."""
 from types import SimpleNamespace as NS
-from pathlib import Path
-import shutil
-import subprocess
 import pytest
 
+from dotnet_case import run_case
 from il2cpp.csharp import source_field_name
 from test_review113_type_decls import make_emitter, td_base, P, I_INT, I_VOID
 
@@ -47,6 +45,42 @@ def test_backing_storage_is_distinct_and_collision_free():
     assert fields[0].name == '<Count>k__BackingField'
     other, _ = fixture(fields=[NS(name='ordinary', type=I_INT)])
     assert source_field_name(other.il, 0) == 'ordinary'
+
+
+def test_hidden_field_access_keeps_the_declaration_selected_by_the_offset(tmp_path):
+    from il2cpp import Expr, Lifter, demo
+    from il2cpp.cli import _load_runtime, find_game_files
+    from test_computed_values import execute
+    demo.write_demo(tmp_path)
+    meta, il = _load_runtime(*find_game_files(tmp_path), False)
+    child, parent = meta.typedefs[1:]
+    child.parent = parent.byval
+    meta.fields[parent.field_start].name = 'score'
+    il.field_offsets[child.index][0] = 24
+    lift = Lifter(il)
+    lift._current_td = child
+    ref = il.types[child.byval]
+    def member(name, off):
+        return lift._field_expr(Expr(name, ref, 'obj'), off, 4).text
+
+    inherited, own = member('this', 16), member('this', 24)
+    read, write = member('other', 16), member('other', 24)
+    assert inherited != own and read != write
+    execute(tmp_path, '''namespace Demo {
+        class RoundTimer { public int score; }
+        class ScoreBoard : RoundTimer {
+            public new int score;
+            int Read(ScoreBoard other) {
+                ''' + inherited + ' = 5; ' + own + ' = 3; ' + write + ' = 8;\n' + '''
+                return ''' + read + ' + ' + own + ''';
+            }
+            static void Main() {
+                var b = new ScoreBoard();
+                if (b.Read(b) != 13 || b.score != 8 || ((RoundTimer)b).score != 5)
+                    throw new Exception();
+            }
+        }
+    }''')
 
 
 def test_actual_field_declaration_is_retained():
@@ -97,6 +131,21 @@ def test_indexer_declares_its_parameters_and_rebinds_setter():
     assert 'this.buffer[index] = value;' in text
 
 
+def test_accessor_parameter_replacement_preserves_comments_and_members():
+    body = [
+        'this.handler = handler; /* handler',
+        'handler */ this . handler = handler;',
+        'Log("__accessor_member_0__ .handler", other->handler, handler);',
+    ]
+    m = method('add_Changed', result=I_VOID, params=[P(I_INT, 'handler')], body=body)
+    e, td = fixture([m])
+    assert e._accessor_lines(m, td, {'handler': 'value'}) == [
+        'this.handler = value; /* handler',
+        'handler */ this . handler = value;',
+        'Log("__accessor_member_0__ .handler", other->handler, value);',
+    ]
+
+
 def test_abstract_accessors_are_never_lifted():
     e, td = fixture([method('get_Count', flags=6 | 0x400 | 0x40 | 0x100)])
     e._lift_body = lambda *args: pytest.fail('abstract body lifted')
@@ -132,14 +181,6 @@ def test_abstract_event_has_no_fabricated_storage():
 
 
 def test_generated_members_compile_and_execute(tmp_path):
-    dotnet = shutil.which('dotnet')
-    if not dotnet:
-        pytest.skip('.NET SDK unavailable')
-    root = Path(dotnet).resolve().parent
-    compilers = sorted((root/'sdk').glob('*/Roslyn/bincore/csc.dll'))
-    refs = sorted((root/'packs/Microsoft.NETCore.App.Ref').glob('*/ref/net*'))
-    if not compilers or not refs:
-        pytest.skip('Roslyn/reference assemblies unavailable')
     e, td = fixture([
         method('get_Count', body=['return this.__field_Count;']),
         method('set_Count', flags=1, result=I_VOID, params=[P(I_INT, 'value')], body=['this.__field_Count = value;']),
@@ -160,18 +201,10 @@ def test_generated_members_compile_and_execute(tmp_path):
         'public void Raise() { __field_Changed?.Invoke(); } }',
         'class Program { static int Main() { var x = new Sample(); int n = 0; System.Action h = () => n++; x.Changed += h; x.Raise(); x[1] = 42; x.Changed -= h; x.Raise(); return n == 1 && x.Count == 0 && x[1] == 42 ? 0 : 1; } }',
     ])
-    source = tmp_path/'Members.cs'
-    source.write_text(text)
-    dll = tmp_path/'Members.dll'
-    args = [dotnet,str(compilers[-1]),'/nologo','/target:exe','/out:'+str(dll),str(source)]
-    args += ['/reference:'+str(p) for p in refs[-1].glob('*.dll')]
-    run = subprocess.run(args, capture_output=True, text=True, timeout=60)
-    assert run.returncode == 0, run.stdout + run.stderr
-    import json
-    version = refs[-1].parent.parent.name
-    dll.with_suffix('.runtimeconfig.json').write_text(json.dumps({'runtimeOptions':{'tfm':refs[-1].name,'framework':{'name':'Microsoft.NETCore.App','version':version}}}))
-    run = subprocess.run([dotnet,str(dll)], capture_output=True, text=True, timeout=30)
-    assert run.returncode == 0, run.stdout + run.stderr
+    runner = tmp_path / 'runner'
+    runner.mkdir()
+    (runner / 'Members.cs').write_text(text, encoding='utf-8')
+    run_case(tmp_path, runner)
 
 
 def test_explicit_interface_storage_flattens_to_one_token():

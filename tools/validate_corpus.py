@@ -7,16 +7,23 @@ and have their own unit tests; their counts need not match missing legacy
 work/ scripts with different definitions.
 """
 import argparse
+from bisect import bisect_right
 from collections import Counter
 import gzip
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import time
 
-from corpus_common import load, sha256, source_fingerprints
+if __package__:
+    from .corpus_common import STRUCTURAL_METRICS, check_destinations, load, select_images, sha256, source_fingerprints
+else:
+    from corpus_common import STRUCTURAL_METRICS, check_destinations, load, select_images, sha256, source_fingerprints
+
+
+_NEWLINE = re.compile(r'[\r\n\x85\u2028\u2029]')
 
 
 def mask_literals(text, keep_literal_token=False):
@@ -31,8 +38,8 @@ def mask_literals(text, keep_literal_token=False):
         start = i
         literal = False
         if text.startswith("//", i):
-            end = text.find("\n", i + 2)
-            i = n if end < 0 else end
+            end = _NEWLINE.search(text, i + 2)
+            i = end.start() if end else n
         elif text.startswith("/*", i):
             end = text.find("*/", i + 2)
             i = n if end < 0 else end + 2
@@ -59,7 +66,7 @@ def mask_literals(text, keep_literal_token=False):
             i += 1
             continue
         for j in range(start, i):
-            if out[j] not in "\r\n":
+            if out[j] not in "\r\n\x85\u2028\u2029":
                 out[j] = " "
         if literal and keep_literal_token:
             out[start] = "0"
@@ -76,7 +83,7 @@ def audit_body(body):
     text = mask_literals("\n".join(body), keep_literal_token=True)
     labels, jumps = {}, []
     scope = []
-    serial = underflows = 0
+    serial = underflows = duplicates = 0
     for match in TOKEN.finditer(text):
         token = match.group()
         if token == "{":
@@ -90,13 +97,22 @@ def audit_body(body):
         elif match.group("goto"):
             jumps.append((match.group("goto"), tuple(scope)))
         else:
-            labels[match.group("label")] = tuple(scope)
+            # A named argument or ternary arm can look like an IL label.
+            pos = match.start()
+            while pos and text[pos-1].isspace():
+                pos -= 1
+            if pos and text[pos-1] not in '{};:':
+                continue
+            sites = labels.setdefault(match.group("label"), [])
+            current = tuple(scope)
+            if any(current[:len(old)] == old or old[:len(current)] == current for old in sites):
+                duplicates += 1
+            sites.append(current)
     dangling = into_block = 0
     for label, origin in jumps:
-        destination = labels.get(label)
-        if destination is None:
+        if label not in labels:
             dangling += 1
-        elif origin[:len(destination)] != destination:
+        elif not any(origin[:len(dest)] == dest for dest in labels[label]):
             into_block += 1
     # Multidimensional array ranks and unbound generic arity are legal
     # comma-only groups, not missing call arguments.
@@ -105,6 +121,7 @@ def audit_body(body):
         "brace_unclosed": len(scope),
         "brace_underflow": underflows,
         "dangling_gotos": dangling,
+        "duplicate_labels": duplicates,
         "into_block_gotos": into_block,
         "empty_args": len(EMPTY.findall(argument_text)),
     }
@@ -113,7 +130,9 @@ def audit_body(body):
 def write_report(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    with path.open('x', encoding='utf-8') as stream:
+        json.dump(data, stream, indent=2, ensure_ascii=False)
+        stream.write('\n')
 
 
 def parse_tree(args):
@@ -122,7 +141,8 @@ def parse_tree(args):
 
     parser = Parser(Language(tree_sitter_c_sharp.language()))
     started = time.monotonic()
-    files = sorted(Path(args.tree).rglob("*.cs"))
+    files = sorted(p for p in Path(args.tree).rglob("*.cs") if p.is_file())
+    check_destinations(files, [args.report])
     bad = {}
     errors = missing = recoveries = 0
     for p in files:
@@ -132,37 +152,31 @@ def parse_tree(args):
         root = tree.root_node
         if not root.has_error:
             continue
+        # tree-sitter 0.26.0 on Windows can crash Python when reading
+        # Point objects. Byte offsets also preserve its UTF-8 column units.
+        starts = [0, *(m.end() for m in re.finditer(b'\n', data))]
         stack = [root]
         nodes = []
         while stack:
             node = stack.pop()
-            children = node.children
+            children = [c for c in node.children if c.has_error or c.is_missing or c.type == "ERROR"]
+            stack.extend(reversed(children))
             if node.type == "ERROR" or node.is_missing:
                 kind = "MISSING" if node.is_missing else "ERROR"
                 errors += kind == "ERROR"
                 missing += kind == "MISSING"
-                nodes.append({
-                    "kind": kind, "row": node.start_point.row + 1,
-                    "column": node.start_point.column + 1,
-                    "text": data[node.start_byte:node.end_byte].decode("utf-8", "replace")[:180],
-                })
-            elif node.has_error and not any(
-                c.has_error or c.is_missing or c.type == "ERROR" for c in children
-            ):
-                # Some grammar/binding combinations expose zero-width
-                # recovery identifiers with has_error=True but neither
-                # is_missing nor type=="ERROR". Never turn that into a
-                # falsely clean gate. Keep it a separate, explicit category.
+            elif node.has_error and not children:
+                kind = "RECOVERY"
                 recoveries += 1
-                nodes.append({
-                    "kind": "RECOVERY", "node_type": node.type,
-                    "row": node.start_point.row + 1,
-                    "column": node.start_point.column + 1,
-                    "zero_width": node.start_byte == node.end_byte,
-                    "text": data[node.start_byte:node.end_byte].decode("utf-8", "replace")[:180],
-                })
-            stack.extend(c for c in reversed(children)
-                         if c.has_error or c.is_missing or c.type == "ERROR")
+            else:
+                continue
+            start, end = node.start_byte, node.end_byte
+            row = bisect_right(starts, start)
+            item = {"kind": kind, "row": row, "column": start - starts[row - 1] + 1,
+                    "text": data[start:end].decode("utf-8", "replace")[:180]}
+            if kind == "RECOVERY":
+                item.update(node_type=node.type, zero_width=start == end)
+            nodes.append(item)
         bad[str(p.relative_to(args.tree))] = nodes
     report = {
         "kind": "tree-sitter C# syntax gate",
@@ -179,6 +193,10 @@ def parse_tree(args):
 def sweep(args):
     if os.environ.get("PYTHONHASHSEED") != "0":
         raise SystemExit("Run with PYTHONHASHSEED=0 for reproducible body comparisons.")
+    target = Path(args.report)
+    manifest = target.with_suffix(".methods.jsonl.gz")
+    tail_manifest = target.with_suffix(".tail-args.jsonl.gz")
+    check_destinations([args.metadata, args.binary], [target, manifest, tail_manifest])
     started = time.monotonic()
     fingerprints = {
         "metadata_sha256": sha256(args.metadata),
@@ -189,42 +207,43 @@ def sweep(args):
     from il2cpp import Lifter
     from il2cpp import Decompiler
 
-    dec = Decompiler(Lifter(il))
+    try:
+        images = select_images(il.meta.images, args.only)
+    except ValueError as ex:
+        raise SystemExit(str(ex)) from ex
+    names = {img.name for img in images}
+    methods = [m for m in il.meta.methods if m.addr and 0 <= m.image < len(il.meta.images)
+               and il.meta.images[m.image].name in names]
+    if not methods:
+        raise SystemExit('No native methods selected for sweep.')
+    lifter = Lifter(il)
+    dec = Decompiler(lifter)
     totals, affected = Counter(), Counter()
     crashes = []
     # Observe the real pass input/output, rather than guessing causes from
     # finished C# text. This wrapper never reads the counting register file.
     tail_changes = []
-    current_method = [None]
-    tail_helper = getattr(Lifter, "_tail_method_args", None)
+    # Instrument only this instance; an exception cannot leave the class patched.
+    tail_helper = getattr(lifter, "_tail_method_args", None)
     if tail_helper is not None:
-        def trace_tail(lifter, mi, args_before, arg_exprs):
+        def trace_tail(mi, args_before, arg_exprs, *args, **kwargs):
             method = lifter.meta.methods[mi]
             want = method.param_count + (0 if method.is_static else 1)
             legacy = list(args_before[:want])
             while legacy and legacy[-1] == "_":
                 legacy.pop()
-            result = tail_helper(lifter, mi, args_before, arg_exprs)
+            result = tail_helper(mi, args_before, arg_exprs, *args, **kwargs)
             if not getattr(lifter, "dry", True) and result != legacy:
                 tail_changes.append({
-                    "caller_mi": current_method[0], "callee_mi": mi,
+                    "caller_mi": m.index, "callee_mi": mi,
                     "ip": hex(getattr(lifter, "_cur_ip", 0)),
                     "before": legacy, "after": list(result),
                 })
             return result
-        Lifter._tail_method_args = trace_tail
-    methods = [m for m in il.meta.methods if m.addr]
-    if args.only:
-        terms = [x.casefold() for x in args.only.split(",") if x.strip()]
-        methods = [m for m in methods if any(
-            term in il.meta.images[m.image].name.casefold() for term in terms
-        )]
-    target = Path(args.report)
-    manifest = target.with_suffix(".methods.jsonl.gz")
+        lifter._tail_method_args = trace_tail
     manifest.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(manifest, "wt", encoding="utf-8", compresslevel=1) as output:
+    with gzip.open(manifest, "xt", encoding="utf-8", compresslevel=1) as output:
         for count, m in enumerate(methods, 1):
-            current_method[0] = m.index
             td = il.meta.typedefs[m.declaring]
             row = {"mi": m.index, "va": hex(m.addr), "type": td.name, "name": m.name}
             try:
@@ -242,10 +261,7 @@ def sweep(args):
             output.write(json.dumps(row, ensure_ascii=False) + "\n")
             if count % 10000 == 0:
                 print(f"{count}/{len(methods)} methods; crashes={len(crashes)}", flush=True)
-    if tail_helper is not None:
-        Lifter._tail_method_args = tail_helper
-    tail_manifest = target.with_suffix(".tail-args.jsonl.gz")
-    with gzip.open(tail_manifest, "wt", encoding="utf-8", compresslevel=1) as output:
+    with gzip.open(tail_manifest, "xt", encoding="utf-8", compresslevel=1) as output:
         for row in tail_changes:
             output.write(json.dumps(row, ensure_ascii=False) + "\n")
     report = {
@@ -260,12 +276,15 @@ def sweep(args):
     }
     write_report(target, report)
     print(json.dumps({k: v for k, v in report.items() if k not in ("crash_details",)}, indent=2))
-    return 1 if crashes else 0
+    return int(bool(crashes) or any(totals[k] for k in STRUCTURAL_METRICS))
 
 
 def compare(args):
+    inputs = [args.before, args.after]
     a = json.loads(Path(args.before).read_text(encoding="utf-8"))
     b = json.loads(Path(args.after).read_text(encoding="utf-8"))
+    if ('method_manifest' in a) != ('method_manifest' in b):
+        raise SystemExit('Cannot compare different report types.')
     if "method_manifest" in a:
         for key in ("metadata_sha256", "binary_sha256"):
             if a[key] != b[key]:
@@ -273,25 +292,26 @@ def compare(args):
         def rows(path, report_path):
             base = Path(report_path).resolve().parent
             raw = Path(path)
-            # A manifest recorded as a bare name lives beside its own
-            # report. Review 77 reports embedded machine-local absolute
-            # paths instead, and a moved release keeps the manifest next
-            # to its report rather than at the original machine's path.
-            # `is_absolute()` cannot drive that choice: on Windows a
-            # rooted POSIX path such as /old/machine/m.jsonl.gz is NOT
-            # absolute (it carries a root but no drive), so the relative
-            # branch joined it onto the report directory and produced
-            # C:\old\machine\m.jsonl.gz -- the relocation never ran and
-            # the comparison died on a foreign path. `anchor` separates
-            # rooted from relative on both platforms; prefer the
-            # recorded location when it exists, else the sibling name.
+            # Moved historical reports contain both POSIX and Windows paths.
             first = raw if raw.anchor else base / raw
-            path = first if first.exists() else base / raw.name
+            path = first if first.is_file() else base / PureWindowsPath(path).name
+            inputs.append(path)
+            result = {}
             with gzip.open(path, "rt", encoding="utf-8") as f:
-                return {r["mi"]: r for r in map(json.loads, f)}
+                for row in map(json.loads, f):
+                    if not isinstance(row, dict) or type(row.get('mi')) is not int or row['mi'] < 0:
+                        raise SystemExit(f'Invalid MethodDef row in {path}')
+                    if row['mi'] in result:
+                        raise SystemExit(f"Duplicate MethodDef in {path}: {row['mi']}")
+                    result[row['mi']] = row
+            return result
         old, new = rows(a["method_manifest"], args.before), rows(b["method_manifest"], args.after)
-        metrics = ("brace_unclosed", "brace_underflow", "dangling_gotos", "into_block_gotos", "empty_args")
-        changed, structural, new_crashes = [], [], []
+        if any(len(rows) != report.get('methods', len(rows)) for rows, report in ((old, a), (new, b))):
+            raise SystemExit('Method count differs from the sweep report.')
+        metrics = STRUCTURAL_METRICS
+        changed, structural = [], []
+        new_crashes = [new[mi] for mi in sorted(new)
+                       if "exception" in new[mi] and "exception" not in old.get(mi, {})]
         common = sorted(old.keys() & new.keys())
         for mi in common:
             x, y = old[mi], new[mi]
@@ -302,8 +322,6 @@ def compare(args):
                 structural.append({"mi": mi, "va": y["va"],
                                    "before": {k: x.get(k, 0) for k in metrics},
                                    "after": {k: y.get(k, 0) for k in metrics}})
-            if "exception" in y and "exception" not in x:
-                new_crashes.append(y)
         result = {
             "common_methods": len(common),
             "added_methods": sorted(new.keys() - old.keys()),
@@ -324,6 +342,7 @@ def compare(args):
         }
         result["before"]["recovery_nodes"] = a.get("recovery_nodes", 0)
         result["after"]["recovery_nodes"] = b.get("recovery_nodes", 0)
+    check_destinations(inputs, [args.report])
     write_report(args.report, result)
     print(json.dumps({k: v for k, v in result.items()
                       if k not in ("changed_methods", "structural_changes", "new_crashes")}, indent=2))

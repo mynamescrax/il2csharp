@@ -57,7 +57,8 @@ def test_unproven_action_is_not_named(change):
 
 
 @pytest.mark.parametrize('change', [None, 'reused receiver', 'other edge', 'wrong conversion argument',
-                                    'wrong result byte', 'changed receiver', 'wrong null path', 'live bool clobber'])
+                                    'wrong result byte', 'changed receiver', 'wrong null path', 'live bool clobber',
+                                    'result helper', 'name only'])
 def test_bool_tail_requires_original_receiver_and_converted_argument(change):
     raw = bytes.fromhex
     # Four native blocks, not a linear pattern that can ignore a jump into
@@ -77,7 +78,10 @@ def test_bool_tail_requires_original_receiver_and_converted_argument(change):
                          (tail,[2]),(raw('e800300000 cc'),[2])]:
         blocks.append(NS(bid=len(blocks),insns=list(Decoder(64,piece,ip=ip)),preds=preds,end_state={}))
         ip+=len(piece)
-    lift=NS(_blocks=blocks,_call_name=lambda t:'il2cpp_runtime_class_init',
+    target = blocks[1].insns[0].near_branch_target
+    lift=NS(il=NS(cctor_offset=0xe4),_blocks=blocks,_call_name=lambda t:'il2cpp_runtime_class_init',
+            rt_names={} if change=='name only' else {target:'il2cpp_runtime_class_init'},
+            rt_class_result={target} if change=='result helper' else set(),
             _named_raise_throw=lambda *_: None if change=='wrong null path' else 'System.NullReferenceException')
     site=_bool_transfer(lift,blocks[3],blocks[3].insns[-1])
     assert (site is not None) == (change is None)
@@ -333,7 +337,7 @@ def test_cleanup_tail_requires_preserved_arguments_and_homes(cleanup,ok):
     assert _cleanup_tail_forward(lift,blocks[3],blocks[3].insns[-1])==ok
 
 
-@pytest.mark.parametrize('case',['local byte','overlaps shadow','overlaps saved register','different home','wide store','different size','not exported box'])
+@pytest.mark.parametrize('case',['local byte','overlaps shadow','overlaps saved register','different home','wide store','different size','not exported box','type handle'])
 def test_box_borrow_covers_only_the_boolean_local(case):
     off={'overlaps shadow':0x1f,'overlaps saved register':0x30}.get(case,0x20)
     buf=bytes.fromhex('488b0d00010000 488d5424')+bytes([off])+bytes.fromhex('40887424' if case!='wide store' else '48897424')
@@ -341,7 +345,7 @@ def test_box_borrow_covers_only_the_boolean_local(case):
     seq=list(Decoder(64,buf,ip=0x2000));target=seq[-1].near_branch_target
     il=NS(meta=NS(typedefs=[NS(is_valuetype=True,is_enum=False,byval=0)]),types=[(0,2<<16)],
           bin=NS(exports={target:'il2cpp_value_box'} if case!='not exported box' else {}),addr_candidates={},
-          decode_slot=lambda p:{'kind':2,'td':0},typedef_full=lambda n:'System.Boolean',_closed_type_key=lambda t:(2,0),
+          decode_slot=lambda p:{'kind':2 if case=='type handle' else 1,'td':0},typedef_full=lambda n:'System.Boolean',_closed_type_key=lambda t:(2,0),
           value_type_size=lambda n:4 if case=='different size' else 1)
     assert _boxed_flag_borrow(NS(il=il,rt_value_box=target),seq,R.SIL,0x30)==(case=='local byte')
 

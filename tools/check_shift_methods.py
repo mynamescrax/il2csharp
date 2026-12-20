@@ -7,7 +7,6 @@ under work/. Re-running resumes successful modules at the same clean SHA.
 import argparse
 import ast
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,19 +15,22 @@ import subprocess
 import sys
 import time
 
+if __package__:
+    from .corpus_common import check_destinations, replacement_text, sha256
+else:
+    from corpus_common import check_destinations, replacement_text, sha256
 
-def digest(path):
-    with path.open('rb') as f:
-        h=hashlib.sha256()
-        for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
-        return h.hexdigest()
+BINARY = '163982a57e2e6e4c8f4558f6e968e9ba73e422d9b736cb4efef1e0674d5ab806'
+METADATA = 'bd92f36e124ec3b236ef6bc3ead42eed3c322b15f403ecdc078f7c8dee5c75e1'
 
 
 @contextmanager
 def serial(folder):
     """OS-held lock: a stopped verification process cannot strand the lock."""
     folder.mkdir(parents=True,exist_ok=True)
-    with (folder/'runner.lock').open('a+b') as handle:
+    lock = folder / 'runner.lock'
+    check_destinations((), [lock], replace=True)
+    with lock.open('a+b') as handle:
         if not handle.tell():handle.write(b' ');handle.flush()
         handle.seek(0)
         if os.name=='nt':
@@ -45,9 +47,9 @@ def main():
     root=Path(__file__).resolve().parents[1]
     def git(*words):return subprocess.check_output(['git',*words],cwd=root,text=True).strip()
     sha=git('rev-parse','HEAD');env=os.environ.copy()
-    for name,expected_hash in [('BINARY','163982a57e2e6e4c8f4558f6e968e9ba73e422d9b736cb4efef1e0674d5ab806'),('METADATA','bd92f36e124ec3b236ef6bc3ead42eed3c322b15f403ecdc078f7c8dee5c75e1')]:
+    for name, expected_hash in [('BINARY', BINARY), ('METADATA', METADATA)]:
         f=Path(env.get('IL2CSHARP_'+name,''));
-        if not f.is_file() or digest(f)!=expected_hash:p.error(f'IL2CSHARP_{name} does not identify the matching second v31 build')
+        if not f.is_file() or sha256(f)!=expected_hash:p.error(f'IL2CSHARP_{name} does not identify the matching second v31 build')
         env['IL2CSHARP_'+name]=str(f.resolve())
     # Never launch the SDK ourselves. The compiled gates set a per-test CLI
     # home, including for --version. No changes to PATH or machine settings.
@@ -68,14 +70,16 @@ def check(root,git,sha,dirty,files,folder,report,env,args):
         old=json.loads(report.read_text(encoding='utf8'))
         if old.get('sha')==sha and old.get('selected')==selected and not old.get('dirty'):rows=old['modules']
     def checkpoint():
-        data=dict(sha=sha,dirty=dirty,selected=selected,modules=rows);tmp=report.with_suffix('.tmp');tmp.write_text(json.dumps(data,indent=2)+'\n',encoding='utf8');tmp.replace(report)
+        data = dict(sha=sha, dirty=dirty, selected=selected, modules=rows)
+        with replacement_text(report) as stream:
+            stream.write(json.dumps(data, indent=2) + '\n')
     checkpoint()
     start=time.monotonic()
     for f in files:
         if rows.get(f.name,{}).get('ok'):continue
         if args.minutes is not None and time.monotonic()-start>=args.minutes*60:break
         t=time.monotonic();log=folder/(f.stem+'.log')
-        with log.open('w',encoding='utf8') as output:
+        with replacement_text(log) as output:
             run=subprocess.run([sys.executable,'-m','pytest','-q','--tb=short',f'tests/{f.name}'],cwd=root,env=env,stdout=output,stderr=subprocess.STDOUT)
         text=log.read_text(encoding='utf8',errors='replace').splitlines();summary=text[-1] if text else 'no summary'
         match=re.search(r'\b(\d+) passed\b',summary)

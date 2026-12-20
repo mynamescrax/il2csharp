@@ -31,11 +31,11 @@ class FakeBin:
     def __init__(self):
         self.qwords = {}
 
-    def va2off(self, va):
+    def va2off(self, va, width=1):
         return None
 
-    def qword(self, va):
-        return self.qwords.get(va, 0)
+    def read_qword_array(self, va, count):
+        return [self.qwords.get(va + i * 8, 0) for i in range(count)]
 
 
 def setup(specs, insts):

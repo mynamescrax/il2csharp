@@ -8,7 +8,7 @@ from il2cpp.csharp import FA_INITONLY,FA_STATIC,FA_LITERAL,field_attrs,source_fi
 from il2cpp.equivalent_binary import _amd64
 from il2cpp.names import safe_ident
 from il2cpp.prelude import HAVE_ICED
-from il2cpp.text import reg_name,sdisp
+from il2cpp.text import reg_name
 from il2cpp.x64 import KLASS_STATIC_FIELDS
 
 if HAVE_ICED:

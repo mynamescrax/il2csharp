@@ -3,7 +3,10 @@ import argparse
 import json
 from pathlib import Path
 
-from corpus_common import load
+if __package__:
+    from .corpus_common import check_destinations, load
+else:
+    from corpus_common import check_destinations, load
 
 
 def main():
@@ -18,15 +21,21 @@ def main():
                            help="exact MethodDef rows (unambiguous snapshot identity)")
     ap.add_argument("--save")
     args = ap.parse_args()
+    if args.save:
+        check_destinations([args.metadata, args.binary], [args.save])
     il = load(args.source, args.metadata, args.binary)
     from il2cpp import Lifter
     from il2cpp import Decompiler
 
     dec = Decompiler(Lifter(il))
     results = []
+    requested = set(args.mi or args.va)
+    missing = requested.copy()
     for m in il.meta.methods:
-        if not m.addr or (m.index not in args.mi if args.mi is not None else m.addr not in args.va):
+        key = m.index if args.mi is not None else m.addr
+        if not m.addr or key not in requested:
             continue
+        missing.discard(key)
         td = il.meta.typedefs[m.declaring]
         result = {
             "mi": m.index, "va": hex(m.addr),
@@ -40,9 +49,13 @@ def main():
         result["asm"] = [f"{ins.ip:#x} {ins}" for ins in insns]
         result["body"] = dec.lift_method(m, td)
         results.append(result)
+    if missing:
+        names = (str(i) if args.mi else hex(i) for i in sorted(missing))
+        ap.error("no native body for: " + ", ".join(names))
     text = json.dumps(results, indent=2, ensure_ascii=False)
     if args.save:
-        Path(args.save).write_text(text + "\n", encoding="utf-8")
+        with Path(args.save).open('x', encoding='utf-8') as stream:
+            stream.write(text + "\n")
     else:
         print(text)
 

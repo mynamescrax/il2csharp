@@ -81,6 +81,16 @@ def test_lea_over_integer_is_integer_arithmetic():
     assert e.text == '(n + 0x3)'
 
 
+def test_dword_lea_of_untyped_join_stays_a_number():
+    # A 32-bit destination consumes the low dword even if a loop merge
+    # lost the source's kind while discovering the back edge.
+    for kind in ('?', 'ptr'):
+        lift = lifter({'RAX': Expr('v32', None, kind)})
+        execute(lift, '448d40f4')  # lea r8d,[rax-12]
+        e = lift.regs['R8']
+        assert (e.kind, e.ty, e.text) == ('int', INT, '(v32 - 0xc)')
+
+
 def test_lea_past_typed_pointer_uses_a_byte_cursor():
     lift = lifter({'RAX': Expr('simMsg', PTR_OBJ, 'ptr')})
     execute(lift, '4c8d781c')  # lea r15,[rax+1Ch]
@@ -126,9 +136,11 @@ def test_byte_cursor_binds_with_its_type():
 
 def test_long_operand_binds_typed_instead_of_minting_a_twin():
     big = 'n' + '0' * 170
-    lift = lifter({'RAX': Expr(big, INT, 'int'), 'RBX': Expr('k', INT, 'int')})
-    execute(lift, '4801d8')  # add rax,rbx
-    assert lift.regs['RAX'].text == 't0 + k'
-    assert 't' in lift.regs['RAX'].text
-    assert INT in lift._var_types.values()
-    assert len(lift.out) == 1
+    # ADD RAX,RBX after dword writes consumes two zero-extended operands.
+    for code, ty, operand in [('01d8', INT, '%s'),
+                              ('4801d8', (0, 10 << 16), 'unchecked((long)(uint)(%s))')]:
+        lift = lifter({'RAX': Expr(big, INT, 'int'), 'RBX': Expr('k', INT, 'int')})
+        execute(lift, code)
+        assert lift.regs['RAX'].text == 't0 + ' + operand % 'k'
+        assert lift._var_types == {'t0': ty}
+        assert [line for _, line, _ in lift.out] == ['var t0 = ' + operand % big + ';']

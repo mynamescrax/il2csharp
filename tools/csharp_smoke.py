@@ -5,7 +5,6 @@ This is deliberately NOT a build of final_out or an equivalence test.
 """
 import argparse
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from iced_x86 import Decoder
 from il2cpp import Block, Decompiler
 from il2cpp import Emitter, Expr, Lifter, MethodDef
+from tools.compile_corpus import dotnet_env
 
 INT = (0, 0x08 << 16)
 FLOAT = (0, 0x0C << 16)
@@ -62,6 +62,7 @@ def fixture():
     lift.dry = lift.asm_comments = lift._copying = False
     lift.rt_init_meta = lift.rt_alloc = None
     lift.rt_arrnew, lift.rt_wbarrier = set(), set()
+    lift.rt_names = {}
     lift.vt_recv_slot = lift.vt_recv = None
     lift._call_name = lambda va: "sub_2000/*shared body, 2 candidates*/"
     return lift
@@ -128,12 +129,13 @@ def generated_fragments():
     lift = fixture()
     first = lift._array_allocation("new string[2]", ARRAY, 0x1000, None)
     lift.regs["RBX"] = first
+    mark = NS(ip=0x1040, near_branch_target=0x3000)
+    lift.rt_gc_mark = {mark.near_branch_target}
     for offset, value in (("20", '"left"'), ("28", '"right"')):
         lift.regs["RDX"] = Expr(value, STRING, "str")
         execute(lift, "488953" + offset + "488d4b" + offset)
         address = lift.regs["RCX"]
-        dst, src = lift._wb_operands([address.text, value], [address, lift.regs["RDX"]])
-        lift._wb_finish(0x1040, dst, src, None)
+        lift._write_barrier(mark, [address.text, value], [address, lift.regs["RDX"]], None)
     second = lift._array_allocation("new string[2]", ARRAY, 0x1080, None)
     array_body = "\n".join(line for _, line, _ in lift.out)
 
@@ -214,6 +216,11 @@ static class Program
 """
 
 
+def write_new(path, text):
+    with path.open('x', encoding='utf-8') as stream:
+        stream.write(text)
+
+
 def generated_unsafe_project(out):
     """Exercise the actual project writer, not a hand-maintained XML copy."""
     emitter = Emitter.__new__(Emitter)
@@ -221,10 +228,10 @@ def generated_unsafe_project(out):
     emitter.meta = NS(typedefs=[])
     emitter.write_assembly_split(NS(name="UnsafeSmoke.dll", type_start=0, type_count=0))
     project = out / "UnsafeSmoke" / "UnsafeSmoke.csproj"
-    (project.parent / "UnsafeSmoke.cs").write_text(
+    write_new(project.parent / "UnsafeSmoke.cs",
         "public static class UnsafeSmoke {\n"
         "    public static unsafe int Read(int* value) => *value;\n"
-        "}\n", encoding="utf-8")
+        "}\n")
     return project
 
 
@@ -236,27 +243,28 @@ def main():
                     help="path to dotnet with the .NET 8 SDK installed")
     ap.add_argument("--emit-only", action="store_true", help="generate without compiling")
     args = ap.parse_args()
-    out = Path(args.out).resolve()
+    out = Path(args.out)
+    if out.is_symlink() or out.exists() and (not out.is_dir() or any(out.iterdir())):
+        ap.error('--out must be a new or empty directory')
+    out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     fragments = generated_fragments()
-    (out / "Program.cs").write_text(source(fragments), encoding="utf-8")
-    (out / "Smoke.csproj").write_text(
+    write_new(out / "Program.cs", source(fragments))
+    write_new(out / "Smoke.csproj",
         '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
         '<OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework>'
         '<EnableDefaultCompileItems>false</EnableDefaultCompileItems>'
         '</PropertyGroup><ItemGroup><Compile Include="Program.cs" />'
-        '</ItemGroup></Project>\n', encoding="utf-8")
-    (out / "NuGet.Config").write_text(
-        '<configuration><packageSources><clear /></packageSources></configuration>\n',
-        encoding="utf-8")
+        '</ItemGroup></Project>\n')
+    write_new(out / "NuGet.Config",
+              '<configuration><packageSources><clear /></packageSources></configuration>\n')
     unsafe_project = generated_unsafe_project(out)
     report = {"scope": "synthetic instruction-generated C# only; NOT final_out",
               "fragments": fragments, "compiled": False, "executed": False,
               "generated_unsafe_project_compiled": False}
     code = 0
     if not args.emit_only:
-        env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1",
-                   DOTNET_NOLOGO="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1")
+        env = dotnet_env()
         try:
             run = subprocess.run(
                 [args.dotnet, "run", "--project", str(out / "Smoke.csproj"),
@@ -264,8 +272,11 @@ def main():
                 capture_output=True, text=True, timeout=180, env=env)
             log = run.stdout + run.stderr
             code = run.returncode
-            passed = code == 0 and "PASS:" in run.stdout
+            passed = code == 0 and any(line.startswith("PASS:") for line in run.stdout.splitlines())
             report.update(compiled=passed, executed=passed, exit_code=code)
+            if not passed and not code:
+                code = 1
+                report['error'] = 'Smoke program did not report success.'
             build = subprocess.run(
                 [args.dotnet, "build", str(unsafe_project),
                  "--configuration", "Release", "--verbosity", "quiet"],
@@ -278,8 +289,8 @@ def main():
             code, log = 1, str(exc) + "\n"
             report["error"] = str(exc)
             print(log, end="")
-        (out / "run.log").write_text(log, encoding="utf-8")
-    (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        write_new(out / "run.log", log)
+    write_new(out / "report.json", json.dumps(report, indent=2) + "\n")
     return code
 
 

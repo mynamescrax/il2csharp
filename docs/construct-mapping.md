@@ -11,16 +11,17 @@ What gets resolved inside bodies:
 | Native construct                  | Recovered as                                    |
 |-----------------------------------|-------------------------------------------------|
 | direct/indirect calls             | `Type.Method(args)` — real names from metadata, args trimmed to the real signature, instance-style `recv.Method(...)` |
-| generic shared methods            | `List<StructMultiKey<object,object>>.Add(...)` via method specs + generic instances |
+| generic shared methods            | Match the MethodSpec to the native target and the hidden `MethodInfo` position. On Win64 that position can be on the stack. A tail jump reuses the return address, which shifts stack arguments by eight bytes. |
 | ambiguous shared-body returns     | retains the honest `sub_<va>/*shared body, N candidates*/` callee while using a return type only when every owner proves the same closed type and supported ABI; restores `void` effects, direct `bool` conditions, XMM0 scalar results, and observed sret-buffer assignments |
 | instance/static field access      | `this.health`, `this._forward` — offsets mapped through the *whole inheritance chain* |
 | field declarations                | visibility, `static`, `readonly` and `const` come from the field's own CLI `FieldAttributes` (the low 16 bits of its `Il2CppType` word), not an offset-threshold/name-shape guess — 7,085 fields tree-wide were misclassified under the old heuristic (real statics printed as instance fields exactly at the `< 0x10` threshold, instance fields on generic type definitions — which have no per-definition offset table — printed `static`, 14 unparsed RVA-data blobs printed `const`); the same fix applies to type declarations (`TypeAttributes` visibility is a *different* bit table than member visibility, and nested `NestedPublic`/`NestedPrivate` types were reading the wrong one entirely) |
-| metadata usage slots (v27.1+)     | `typeof(X)`, string **literals** (`"save.data"`), static-field refs, method refs |
+| metadata usage slots              | Pre-v27 usage lists map destination indices through the native registration. Later versions use tagged cells. Recover `typeof(X)` for a class, `typeof(X).TypeHandle` for an `Il2CppType*`, string literals, field references and method references. Taking a cell's address and loading its contents are separate operations. |
 | klass-structure derefs            | the *indirect* static pattern resolves through the class layout: `[typeof(X)+0xb8]` → `typeof(X).__static_fields` → `[blob+off]` → `typeof(X).staticName` (`typeof(<>c).<>9__15_0`, `typeof(AstarPath).active`); static-blob *addresses* do too: `typeof(X).__static_fields + 0x2c` folds to `typeof(X).field` through the decoded field-offset map; init-guard flags render `typeof(X).initialized`; vtable slot reads render `typeof(X).vtable[n]` |
 | object/array allocation helpers   | `new Player()`, `new bool[16]`                   |
 | GC write barriers                 | `this.field = value;`; a barrier whose target is an address composite rather than a field re-reads as the WHOLE write (`(v + 2 << 4) + t` → `*((v + 2 << 4) + t) = 0;`, never a deref of the first term only) — including when the barrier is the very last thing a void method does, compiled as a tail `jmp` straight into the barrier helper rather than a `call`+`ret` pair (5,797 sites tree-wide rendered the raw `il2cpp_codegen_write_barrier(...)` call unconverted before this was handled) |
-| `.ctor` chains                    | `new T(args)` folding, `base..ctor()`            |
-| constructor rendering             | `.ctor`/`.cctor` emit as `public ClassName()` / `static ClassName()` with `: base(...)` / `: this(...)` initializers promoted out of the body (implicit for object/valuetype parents) |
+| constructors                      | Complete a fresh allocation once as `new T(args)`. Promote a proven constructor chain to `: base(...)` or `: this(...)`, preserving the argument types, order and shared inputs. Report an unrecovered body when a prelude cannot safely move into the initializer. |
+| instance field initializers       | Move a shared sequence of parameter-independent writes into field declarations only in declaration order. Compare all constructors that directly initialize the base. A `this(...)` chain runs those initializers once. |
+| span arguments and reads          | Check the core-library `Span<T>` or `ReadOnlySpan<T>` layout and accessors before recovering lengths and checked indexing. A full-array span also needs a matching `T[]` constructor, data pointer and length. Keep the original null exception. |
 | C# type names                     | `System.Int32` → `int`, `System.String` → `string`, … (exact full-name match, so game types like `System.Int32Enum` survive), applied inside generic arguments and array suffixes; reflection-style nested names `Outer+Inner`/`Outer/Inner` render `Outer.Inner` |
 | using directives                  | each file opens with the sorted, de-duplicated namespaces it actually references (fields, signatures, bases, bodies), validated against the metadata's real namespace set |
 | explicit local declarations       | no `var`: every local declares its tracked type (`int num1 = 0;`, `List<object> list1 = …;` with arity markers stripped), `object` when untracked |
@@ -29,16 +30,19 @@ What gets resolved inside bodies:
 | kill-on-write expression binding  | a store to `this.timeJumping` first binds every live expression that reads it: `var num1 = (deltaTime + this.timeJumping); this.timeJumping = num1; if (num1 <= …)` — without it the re-rendered text silently reads the *post*-store value |
 | use-count expression binding | an expression rendered a second time is materialized to a temp at its definition: `var num1 = Random.Range(0, arr.Length); if (num1 != this.cur) …; this.curTrackIndex = num1;` — without it the call text prints at every use, reading like three separate calls |
 | local type inference              | call arguments carry their parameter's metadata type (Win64 slots reconstructed exactly, sret/byref-aware), as do `return` statements and stores into typed fields; **instruction classes type what calls never mention**: GPR arithmetic/logic ⇒ int (SSE ⇒ float, `setcc` ⇒ bool), so counters, masks and sums rename `objN` → `num/flag/real`; a byref parameter types the local or stack slot whose address it receives, and a loop phi inherits its back-edge type over unknown entry edges; a hinted local renames `objN` → `num/flag/real` and a deref through it resolves to a member; a shared-generic-body call (`GetComponent<T>()` and friends) compiles down to its own unsubstituted signature, so its declared return type is the literal `T` — recovered instead from the concretely-typed field/local the result is immediately stored into (2,511 → 451 raw `T objN = …` sites tree-wide), and the call itself is re-annotated with the same recovered type (`this.GetComponent<Camera>()`) when it lost its own `<T>`; a static field read (`typeof(X).Instance` and any other static field) carries its real declared type the same way an instance field does, so a further deref off the result folds to a real member name (`Instance.someField`) instead of raw pointer arithmetic |
-| virtual/interface dispatch        | vtable-slot resolution through metadata (`call [klass+0x138+16*slot]`), with the same arg trimming and accessor folding as direct calls — `this.text.text = this.num.ToString("N0")` |
+| virtual/interface dispatch        | Track both pointers of `VirtualInvokeData` (`klass+0x138+16*slot` on the tested Win64 layout). Resolve the slot only for the object that supplied the class pointer. A structure return buffer precedes the receiver. Drop a stack `MethodInfo` only when its class, slot and argument position agree. |
 | jump tables                       | `switch (x) { case 0: { … break; } }` with **inlined case bodies** — MSVC rel32 and abs64 table styles, shared targets folded into one section, the table's index bias folded back into the case labels |
 | property accessors                | `get_X()` → `this.X`, `set_X(v)` → `this.X = v;`, statics → `Type.X` — and through *any* receiver expression (untyped `*(x + 0x40)` pointees, `&local` byrefs, explicit-interface dotted names): the accessor's metadata alone declares the receiver an instance of the declaring type; indexer accessors fold the same way (`recv.get_Item(k)` → `recv[k]`). Auto-property backing fields fold the same way: `<Y>k__BackingField` renders as `.Y` in reads, writes and splice arguments once the declaring type's matching backing-field declaration is in scope (`typeof(X).<Instance>k__BackingField` → `typeof(X).Instance`) — the residue (3,526 sites) is string-literal occurrences (reflection / `RuntimeHelpers.InitializeArray` data strings), raw type-header declarations, and generic/`<>c` path shapes |
 | boolean tests                     | `if (!flag)`, `if (Input.GetMouseButton(0))` via return/field types |
-| string concatenation              | `String.Concat(a, "/", b)` → `(a + "/" + b)`, or **interpolation** when literals mix with expressions: `String.Concat("Score: ", x.ToString("N0"))` → `$"Score: {x:N0}"` (braces doubled, `ToString(fmt)` folded into a format hole; shapes with nested quotes stay `+`-joined); `String.Format("{0} x {1}", a, b)` → `$"{a} x {b}"` with format/alignment suffixes kept and `ToString(fmt)` args folded |
+| string concatenation and formatting | Retain `String.Concat` and `String.Format` calls. Overload choice, evaluation order, nulls, culture and repeated format arguments can affect the result. |
 | locals                            | phi-merged variables retain visible definitions; numeric/Boolean locals use `numN`/`realN`/`flagN`, concrete object-family locals use type-derived names (`gameObject1`, `list1`, `byteArray1`), and only genuinely untracked values keep `objN` |
 | final object-local cleanup         | runs only after all semantic/structural passes; uses already emitted concrete types, checks body and metadata-parameter collisions, skips literals/comments, and refines `object` only for single-definition array/string/exact-`typeof` right-hand sides without ref/out/in/address escape |
-| lazy class-init / metadata-init guards | swallowed (recognized structurally) — including the *inline cold twin* `cmp dword [klass+0xE4],0; je il2cpp_runtime_class_init; ret` (tail-jmp-reached, so invisible to any call census; named per-destination by `_is_class_init_twin`), pointer-form and reversed-operand guards, and the cold-call assignment `objN = il2cpp_runtime_class_init(X);` folding straight to `objN = X;` |
-| noreturn throw raisers           | IL2CPP's exception raisers are named from the exception-class string their builder `lea`s (RIP-relative data): `raise_IndexOutOfRangeException()`, `raise_NullReferenceException()` — arity 0, replacing bare `sub_1804356a0`/`sub_1804356b0` (~7,151 sites); `_thunk_final` also follows `sub rsp,X; call T; int3` noreturn forwarders (the trailing `int3`/`ud2` is the load-bearing gate) |
-| null-check throw stubs            | pruned — IL2CPP guards every member access with a branch to a throw helper; those paths are compiler scaffolding |
+| lazy class-init / metadata-init guards | A register compared with the metadata flag must be zero on every incoming path. A conditional reload needs a matching saved value. Preserve `RuntimeHelpers.RunClassConstructor(typeof(T).TypeHandle)` at the original use. Remove a repeated check only after a completed initializer for the same closed type dominates it. Both `0xE0` and `0xE4` occur on v31; a verified runtime wrapper establishes the offset. |
+| class tests and casts | A non-null receiver, a depth comparison and an exact hierarchy lookup at `T.depth - 1` can establish `value is T`. On the tested v31 layout, the depth and table are at `+0x130` and `+0xc8`. Sample a field used by both tests at the original load. Narrow that value on the successful edge, including calls with a matching formal parameter. A merge with another edge requires separate evidence that the other value is null. |
+| shared comparisons | A complete pointer comparison leaf with two managed references and a unanimous Boolean return can render as `object.ReferenceEquals(a, b)`. No candidate method is selected. |
+| shared struct reads | A closed value-type method and a static wrapper can have the same machine code. Recover simple integer field loads and additions only from a complete, typed stack copy with matching input and result layouts. |
+| exception helpers                 | Verify the lookup of an exception class, allocation, initialization and transfer to the raise routine before emitting `throw new ...`. A direct jump can be an alias. A wrapper with a call needs separate evidence for its effects and termination. |
+| null checks                       | Preserve reachable failure paths. A proved null reference followed by an unconditional field access can become `throw new System.NullReferenceException();`. |
 | counting loops                    | `for (int num1 = 0; num1 < arr.Length; num1++)` recovered from the header test + the back-edge counter copy |
 | branch structure                  | `if`/`else` joined at the immediate postdominator, `while`/`do-while`, `break`; nonempty native loop headers replay inside every iteration, and proved shared-entry gates / consumed linear tails avoid inward jumps; unresolved CFG shapes retain explicit `goto` |
 | proved scalar sqrt                | `SQRTSS`/`SQRTSD` and only structurally proved low-lane `SQRTPD` diamonds render `Math.Sqrt`; the unregistered domain helper is identified by its XMM0 double spill/reload, scalar root, and `"sqrt"` literal, including direct calls and tail jumps; unpaired packed SIMD remains conservative |
@@ -46,11 +50,10 @@ What gets resolved inside bodies:
 | float/int constants               | literal values from the constant pool; **constant folding + normalisation** — negative immediates flip the operator (`x + -1` → `x - 1`), literal pairs evaluate, identities against 0/1 drop, and displacements sign-extend (`0xfffffffffffffff8` renders as `- 0x8`) |
 | constant-pool types               | `movss` → `0.5f`, `movsd` → `1.25d`, packed 128-bit → `(float2)(0.5f, 0.6f)`, GPR int loads → decimal/hex literals. Float32 literals render shortest round-trip (`0.07f`, not `0.07000000029802322f`). **Non-finite floats have no literal form in C#** and render as the framework constants (`float.NaN`, `double.PositiveInfinity`, `float.NegativeInfinity` — all four are `const` fields, so they are legal in a `const double X = …;` initializer) |
 | float-vector call args            | scalar const-pool loads carry their bytes for lane readers, so a GPR-carried `?` argument at a closed all-float vector slot materialises from proved lanes (`clamp(x, (float2)(0.0f, 0.0f), …)` for tails and resolved direct calls; integer-carried lanes such as index unpacking decline by construction since they carry no parts) |
-| runtime class caches              | the il2cpp startup caches well-known `Il2CppClass*` pointers (Type, Int32, String, Object, …) in BSS cells filled by name; a byte-scan over the code sections recovers the fill sites, so reads render `typeof(System.Type)` and their init guards get swallowed |
-| icall thunk caches                | BSS cells caching native function pointers resolved from signature strings (`"UnityEngine.Camera::get_main_Injected()"`) map to the managed method — the lazy-fill guard (`mov rax,[cell]; test; jne; lea,[sig]; call; mov [cell],rax`) is swallowed (full path, incl. resolved-call rendering, in the `icall thunk caches` row below) |
+| runtime class caches              | A verified class lookup and store into an uninitialized data cell can supply `typeof(T)`. Conflicting stores invalidate the identity. |
 | native string constants           | `lea reg,[rel wstr]` (Steamworks/GDK interface names) renders `&"steam_api64"` |
 | expression simplification         | precedence-aware parentheses: `(a + (b * c))` → `a + b * c`, grouping kept exactly where precedence requires it (`a - (b + c)` stays) |
-| dead code                         | assignments to locals nothing reads are dropped (SSA-destruction copies, instruction observations); impure right sides (calls) stay because they execute for effect |
+| dead code                         | Drop unread copies and pure temporary assignments. Retain calls, allocations and reads that can throw, even when the result is unused. |
 | ternary / small switches          | `if (c) { x = a; } else { x = b; }` → `x = c ? a : b;` (else-if chains fold to nested conditionals); a switch with ≤ 2 case labels renders as if/else-if |
 | null-conditional                  | `if (x != null) { x.M(); }` → `x?.M();`, and a ternary with a `null` else-arm over `x != null` renders `x = x?.member;` |
 | lock statements                   | the compiled `Monitor.Enter(obj, &taken)` + duplicated `if (taken != 0) Monitor.Exit(obj)` finally guards fold to `lock (obj) { … }` — each Enter owns the guards up to the next Enter, duplicated guards vanish, the last closes the block |
@@ -58,9 +61,10 @@ What gets resolved inside bodies:
 | foreach                           | `for (int i = 0; i < arr.Length; i++)` whose counter only feeds element reads (`arr[i]`, `*(arr + i*size + hdr)`) renders `foreach (T e in arr)` with the element type from the array's tracked type |
 | property/event bodies             | `get_X`/`set_X` accessor bodies move inside the property declaration (`public T X { get { … } }`); add_/remove_ accessors are represented by the event, not duplicated as methods |
 | serialisation attributes          | `[Serializable]` from the type's metadata flag; `[SerializeField]` on non-public instance fields (real `FieldAttributes` visibility, not a name-casing guess) of MonoBehaviour/ScriptableObject descendants — whether Unity would actually serialize this *particular* field isn't knowable without the custom-attribute blob, so it stays a well-scoped guess, just a better-scoped one than name casing |
-| try/catch/finally (SEH)           | the PE's `.pdata`/UNWIND_INFO is parsed and the **compressed `__CxxFrameHandler4` ehdata** decoded, including `dispIPtoStateMap` (read against the real `ehdata4_export.h` layout, not guessed): every try block's catch/finally funclets (pads) are recovered **exactly** as delta-chained RVAs, and a try whose protected range decodes to one contiguous IP span gets its **exact** open/close block from that span rather than a heuristic; a try with several disjoint spans (reached from more than one switch/goto entry point) falls back to the structural scan (wrapper-slot zeroing, `mov qword [rsp+K],0`, pad tail `mov rcx,[rsp+K]; test; jne rethrow`) — bridging its disjoint spans into one open/close pair was tried and reverted, since it can swallow a *sibling* try's span. **Multiple independent try regions in one method now render as independent clauses** (`self._seh_regions`, outer-to-inner ordered) instead of only the first; pads are seeded into the CFG (entered by the exception dispatcher, never by flow), lifted, and rendered as `try { … } finally { … }` / `catch { … }` — the compiled finally's normal-path duplicate is dropped by normalised statement match, the rethrow helper renders `throw;` and the raise helper `throw obj;`. Typed catches render `catch (Exception)`: the managed filter is the inlined IsInst fast path in the pad head (depth +0x130 / hierarchy +0xC8 against a usage-slot klass, both mismatch branches sharing the rethrow target) — no call may sit inside the filter window, which keeps the using/foreach dispose guards out. **Known gap (nearly closed):** a region's close point can land at a block that's also an `if`/`else` merge point, and the interaction renders `try { … } else { … }` (invalid C#, missing `catch`/`finally`) — the `try { } else { }` shape is now 0 sites tree-wide; one switch-reached +3-open artifact survives in CustomAttributeTypedArgument.ToString (see `docs/reference.md` §6, Known artifacts) — found by a per-*method* brace check rather than the per-file one below, which can mask it (a `try{}`/`else{}` pair's own brace counts are individually balanced, so a file-level total can still read 0) |
-| shared-body call resolution       | MSVC folds byte-identical method bodies (6.3% of direct-method addresses tree-wide) and IL2CPP shares one body across generic instantiations (18% of generic addresses); printing whichever candidate registered first at that address is how a `Guid.cs` method ended up calling `ReadOnlySpan<Obi.BurstCollisionMaterial>`. A collision is resolved when the receiver's declaring type — walked up its **base chain**, not just matched exactly, since `this` in a `: base()` constructor is always the *derived* type — identifies exactly one candidate, or when a shared generic call's hidden instantiation argument (a decoded metadata usage slot, kind 6/MethodRef) matches one candidate's rendered name exactly. Otherwise the honest `sub_x/*shared body, N candidates*/` marker prints instead of a guess (16,916 sites tree-wide) — but even then, **every candidate names a call into the literal same compiled machine code**, so they consume the same argument registers no matter which metadata identity is the true one: the argument list is trimmed to the largest declared arity among all candidates, a provable bound rather than a guess, instead of keeping every GPR slot plus whatever stale float-register value happened to survive from earlier in the method as a bogus extra "argument" (a major source of undefined-temp spam — read-before-def dropped 6.8% tree-wide, in one fix, from this alone). Method-only twins that render identically collapse to the first row (same owner-qualified name, static/instance shape, exact parameter types, same return — unobservable pick, not an owner guess; constructors, generics and sret decline) |
-| is-pattern                        | the inlined il2cpp IsInst fast path — `objType.typeHierarchyDepth < typeof(T).typeHierarchyDepth` and `objType.typeHierarchy[T.depth - 1] != typeof(T)` (klass members at **+0x130**/**+0xc8** in the v31 layout, named from the compiled check) — folds to `!(recv is T)` through the `klass = recv.getClass()` link |
+| try/catch/finally (SEH)           | Decode Windows x64 unwind records and compressed `__CxxFrameHandler4` data. Use protected spans, typed filters and continuation targets to recover clauses. To merge a duplicate cleanup, match the operations, exit edges and saved return value. A cleanup call must preserve the return register used at the join. Disjoint ranges and shared handlers can still be incomplete. |
+| shared-body call resolution       | Multiple MethodDefs and generic instantiations may share one native entry. A unique receiver, a matching registered MethodSpec or identical closed signatures can resolve the call. Other sites keep the `sub_x/*shared body, N candidates*/` marker. Argument and return recovery use independent ABI evidence. |
+| memory arithmetic | Read-modify-write operations keep the source expression grouped. When flags are live, preserve the pre-write operands and updated value. A carry input is read before a store can change it. Unsupported atomic updates report an incomplete lift. |
+| partial stores and stack copies | A subword write can update part of a scalar or its underlying enum storage. A wider reload can combine surviving bytes only with complete coverage. An overlapping write invalidates a saved value or address. |
 | icall thunk caches                | BSS cells caching `resolve_icall` results are recovered **by fill-site scan** (`lea rcx,[rel sig]; call resolve; mov [rel CELL],rax`): every cell maps to its managed method (2,285/2,285, nested `A/B::m` signatures included), cell reads carry the MethodDef into `_call` so the site renders on the ordinary resolved-call path (arity trim, arg typing, `ref`, sret) instead of `f(...) /*indirect*/(...)`; the lazy-fill guard is swallowed, stray `resolve_icall` calls render the resolved method, and indirect tail calls whose value is the return render `return <call>;` |
 | P/Invoke declarations (DllImport) | a `[DllImport]` method has no managed body: IL2CPP compiles it to a stub that caches the resolved function pointer in a RIP-relative cell (`mov rax,[cell]; test rax,rax; jne`) and passes a fully populated `PInvokeArguments` (module name + character length as UTF-16, entry point + length, calling convention, charset, parameter size, `isNoMangle`) to `il2cpp_codegen_resolve_pinvoke`, so the row prints the original `[System.Runtime.InteropServices.DllImport(...)] static extern ...;` instead of the marshalling plumbing (fixture: 1,944 of 1,951 flagged rows; `EntryPoint`/`CallingConvention`/`CharSet`/`ExactSpelling` print only when the binary recorded a value C# can spell, and `SetLastError` is not a struct field at all, so it is unrecoverable) |
 | static inner-component reads      | static value-type storage in the blob is unboxed, so `[blob + fieldBase + inner]` resolves through the owning field's own value type (`typeof(Vector3).zeroVector.z`, `simpleVert.normal.y`); nested layouts recurse (UIElements `BindingId` = nested `PropertyPath` + `m_Path`, 0x98 bytes: `__static_N` 1,906 -> 273), and valuetype-underlying GENERICINST statics reconstruct their inflated layout from the open def + class args (`TMP_TextProcessingStack<MaterialReference>` = 0x58, proven by the cctor copy and the next static's offset: genericinst-vt 25 -> 0, honest tokens 62 -> 24) |
@@ -83,11 +87,18 @@ What gets resolved inside bodies:
 | legal type declarations           | interfaces misread as classes (ECMA mandates abstract+interface together) render `partial interface` with modifier-free members (DIM bodies kept); abstract+sealed utility classes (all member-static, census-proven) render `static partial class`; user delegates render `delegate R Name(params);` via Invoke; static-ness propagates to properties/events |
 | nullary interface dispatch        | the interface-offset dispatcher is proved structurally, never by address (one `movzx` interface-count at +0x12E, one interface-table load at +0xB0, one `add 0x138` + one `shl 4` method-entry fold, an indirect tail jmp, a miss-path call); members that never read R9 render the managed call (`graph.CanUpdateAsync(obj)`), with the return closed through the interface instantiation and results materialized at the call instruction so `IDisposable` sites fold into `obj?.Dispose()` (55 Assembly-CSharp helper sites -> 0); R9-reading (parameterized) members decline here |
 | parameterized interface dispatch  | the R9-forwarding twin renders one-argument managed calls under a first-touch rule (a read proves the caller passed R9, a write manufactures it) with lazy per-member arity proof: single GPR-class parameters resolve, zero-parameter targets drop the spray (more `?.Dispose()` folds), and multi-parameter targets, untyped R9, byref first parameters and single-field-struct returns keep the marker (542 sites -> managed calls) |
-| IsInst `as` (typeof klass)        | the IsInst helper is proved structurally, never by address (klass-in-RDX/object-in-RCX prologue with null check, `Class::IsAssignableFrom` call, exactly one indirect `call [rax+10h]`, the System.Object short-circuit, return; thunk and body both land); a literal `typeof(T)` klass argument renders `obj as T` with the exact hardware semantics (9 Assembly-CSharp calls); opaque klass expressions keep the marker |
-| IsInst `as` (element klass)       | `[arrklass+0x40]` is `Il2CppClass.element_class`, so `sub_x(obj, elemclass(arr))` renders `obj as E` when the array is statically `E[]` with a closed nameable reference element AND a same-method newarr proves the runtime klass is exactly `E[]` (array covariance lets params/fields/statics/`as`-refinements hold a `D[]`, so only allocations prove); merges compose per-path proofs and dry unanimous merges carry the proof through loop back-edges (5,884 -> 4,666 sites, -1,218; the rest, plus generic-instance/nested-array elements, keep the marker) |
+| IsInst `as` (typeof klass)        | Match the Win64 helper after normalizing its address operands. Check the `il2cpp_class_is_assignable_from` target, the two COM paths and the class cell. A verified class argument can render `obj as T`. |
+| array element classes and covariance | An array allocation of known type can prove `typeof(E)` for a complete element-class load. A variable declared `E[]` can hold an array of a derived type. Recognize its store check only when the tested reference, class load, mismatch exception and complete write agree. |
 | Interlocked.CompareExchange       | the `lock cmpxchg [rcx],rdx` helper (comparand staged in RAX from R8, `cmovne` keeping the observed value, the barrier call) renders `System.Threading.Interlocked.CompareExchange(ref loc, value, comparand)` with the value argument's type (21 Assembly-CSharp sites -> 0) |
-| out-of-line class-init            | the 56-byte class-init helper (`Class::Init` call, `[klass+0xD8]` fast-path compare, int3 tail) is named `il2cpp_runtime_class_init`, routing sites through the existing bookkeeping which drops the call and propagates the klass value (3 Assembly-CSharp sites, 861 tree-wide) |
-| interface resolve helper          | the 137-byte interface slow-path resolve body (callers inline the fast loop and land here on miss) is named `il2cpp_interface_get_method(obj, iface, slot)` with arity 3, dropping the sprayed 4th argument; the return stays the native method-entry pair pointer (26 Assembly-CSharp calls, 2,446 tree-wide) |
+| out-of-line class-init            | The 56-byte `Class::Init` helper with its `klass+0xD8` test returns the original class. The `void` runtime static-constructor entry has a different return contract and keeps its observable effect. |
+| boxing | A proven `il2cpp_value_box` call takes a snapshot of the identified value type. Each box has its own identity, including two boxes of the same scalar. Private or readonly fields require a verified accessible constructor when the value must be rebuilt from separate stores. |
+| unboxing | Track the checked reference and expected type through both branches of the `element_class` comparison. Verify the invalid-cast exit and the exported unbox call. A scalar load, field read, comparison or complete return-buffer copy can use the cast value. A later mutation through the original pointer prevents this fold. |
+| spans                             | A closed `Span<T>` or `ReadOnlySpan<T>` from the core library needs matching field layouts and getter signatures. A checked load becomes `span[i]` only when the bound, index, stride and width agree. |
+| scalar bit transfers              | Integer and floating register moves preserve the bit pattern via `BitConverter`, including negative zero and NaN payloads. Numeric conversion instructions retain their distinct cast semantics. |
+| Win64 struct copies               | Large by-value arguments travel as addresses of private copies. Track the address separately from values read through it. A sequence of vector stores can become one assignment when the source, destination, offsets and complete byte coverage agree, including padding. Save old values before an aliasing write. |
+| struct initialization             | Recover a field initializer only from complete, writable fields and an implicit default constructor. A zero fill requires an exact byte count and a known destination. The supported Visual C++ runtime implementation also requires verified code, data references and every jump table entry. |
+| arrays of structs                 | Combine the full-width index calculation with the addressing scale and array header. Resolve a field only at its exact width and offset. Private loop cursors can advance by several elements and access different fields within each iteration. |
+| interface resolve helper          | the 137-byte interface slow-path resolve body (callers inline the fast loop and land here on miss) is named `il2cpp_interface_get_method(obj, iface, slot)` with arity 3, dropping the sprayed 4th argument; a supported subsequent indirect call can resolve to the interface method (26 Assembly-CSharp calls, 2,446 tree-wide) |
 | unanimous conversions             | a shared address whose every candidate is the same static one-parameter `op_Implicit`/`op_Explicit` with distinct returns executes identical machine code, so a caller-proven `(T)` cast naming exactly one return resolves it: `T.op_Implicit(float-arg)` (5 Angle/StyleFloat sites; bare-object/double/multi-arg/generic shapes keep the marker) |
 | bounds-checked element address    | the `cmp edx,[rcx+0x18]; jae fail` helpers over the SZARRAY layout (`RCX+0x20+index*stride`, stride extracted not assumed) are named `il2cpp_array_addr(arr, idx)` with arity 2, trimming spray residues (764 TextMeshPro/TextCore sites; the stride rides along for the `&arr[i]` follow-up) |
 
@@ -108,15 +119,16 @@ What gets resolved inside bodies:
    data slots, recovering typeof/string/method/field references statically.
 5. **Decompiler** — recursive-descent decode (the method's real extent, not a
    linear prefix), CFG construction, jump-table pre-wiring, non-returning-path
-   pruning, dominator/postdominator analysis, natural-loop detection, two-pass
-   symbolic execution with phi-merges (types carried through merges), SSA
+   pruning, dominator/postdominator analysis, natural-loop detection,
+   symbolic execution with typed merges and provisional values for back edges, SSA
    destruction with phi coalescing, structural if/else/while/do-while/switch
    recovery, `for` sugaring, switch-to-if, constant folding, ternary
    detection, dead-local elimination, property-accessor and boolean
    rendering, typed local renaming — on top of the iced-x86 instruction
    semantics with typed expression propagation, il2cpp idiom recognition and
-   pattern-calibrated runtime-helper identification. Methods whose CFGs are
-   too large fall back to linear lifting automatically.
+   pattern-calibrated runtime-helper identification. Unproved stack effects,
+   reachable gaps, overlapping instructions and oversized graphs report
+   `IncompleteLift`. The emitter counts these methods as failures.
 
 Method bodies are produced by a built-in **structured decompiler**: the native
 code is disassembled into a control-flow graph, executed symbolically per basic
@@ -143,22 +155,32 @@ private void FixedUpdate()
 }
 ```
 
-Not every construct survives structuring perfectly: locals whose type never
-propagates stay `objN`, occasional `*(ptr + 0x18)` accesses remain, and a
-single store into a genuinely unrenderable indexed home keeps the honest
-`?addr` elision; goto into a nested block
-— the merge-block-inlined-into-one-arm shape — is eliminated where the
-hoist is provably sound (batch 15: 56,657 → 21,322 sites); the residue is
-state machines, switch-section arms, and other shapes whose fall-through
-paths would change behavior (see `work/lib/classify_into2.py`, SOUND = 0),
-rendered as `goto L_<va>` with a label, plus a few methods that fall back
-to linear lifting. Every method keeps its `// RVA/VA` address so you can
-cross-check in a debugger or Ghidra.
+Unresolved expressions and raw pointer arithmetic can remain in the
+output. A sweep checks each body for brace errors, dangling labels, jumps
+into nested scopes and missing argument expressions. Those checks cannot
+establish type correctness or behavioral equivalence. Use the syntax and
+compilation checks in the [README](../README.md#testing) separately.
 
 ### Things worth knowing about the internals
 
+* **The metadata version does not uniquely identify the native ABI.**
+  For example, Unity 2019.2, 2019.4.0 and 2019.4.21 all use v24 but
+  have 14, 16 and 17 pointer-sized words respectively in
+  `Il2CppCodeRegistration` on x64. Unity 2020.2 and 2020.3 use v27
+  with 14 and 15 words. Unity 2021.3 and 2022.1 use v29 with 15 and
+  17 words. Look for the adjustor-thunk fields in both the registration
+  and each module. Their presence also changes the generic method
+  table stride from 12 to 16 bytes. `tests/test_legacy_registration.py`
+  builds synthetic examples of these layouts, including the change from
+  a TypeDef index to a type pointer in `Il2CppGenericClass`. The reference
+  definitions are in `il2cpp-class-internals.h`, `il2cpp-runtime-metadata.h`
+  and `il2cpp-metadata.h` or `vm/GlobalMetadataFileInternals.h` for each
+  [Unity release](https://github.com/MlgmXyysd/libil2cpp/tree/master/libil2cpp).
+  In particular, Unity 2020.3 and 2021.1 both use v27 with 15 registration
+  words, but the `Il2CppType` byref bit moved from bit 30 to bit 29.
+  Check the registered value types before decoding parameter modifiers.
 * **`Il2CppClass` offsets are per-Unity-generation constants** (`KLASS_STATIC_FIELDS`,
-  `KLASS_INITIALIZED`, `KLASS_VTABLE` in `il2cpp/runtime/types.py` + `il2cpp/x64.py`). The vtable is
+  `KLASS_INITIALIZED`, `KLASS_VTABLE` in `il2cpp/x64.py`). The vtable is
   the trailing `VirtualInvokeData[]` at **0x138** on Unity 6000.0 / v31 — a
   different field from `static_fields` at 0xB8. Conflating them silently shifts
   every virtual call by 8 slots, which resolves to a real but wrong method name.
@@ -171,27 +193,17 @@ cross-check in a debugger or Ghidra.
   against byte counts (`in (4, 8)`) matches nothing. The constant-pool
   render sat dead behind exactly that comparison for an unknown stretch of
   time, and every pool constant rendered `data_NNN` (`il2cpp/lifter/insn.py`).
-* **BSS metadata caches are recovered from their fill sites, not their
-  bytes** — the cells live in the virtual tail of .data (no file image), so
-  `il2cpp/runtime/registration.py:scan_runtime_class_cache` byte-scans the code sections for
-  `mov [rip+CELL], rax` stores and reads the name from the nearest
-  preceding `lea` whose target resolves to a typedef; the shared
-  names-table lea (`"System\0Void\0…"`) fails resolution and is skipped
-  naturally. `decode_slot` serves the map only when the slot qword is
-  unreadable, so readable usage slots are untouched.
-* **The class-init cold twin is invisible to any call census.** MSVC emits
-  `cmp dword [rcx+0E4h],0; je <warm export>; ret` (Unity 6000.0 / v31 klass
-  offset) that is reached almost exclusively by **tail jumps**, never by a
-  `call` — the call-site census counts 175 rendered uses, the tail-jump
-  census 2,539. `_is_class_init_twin` (`il2cpp/lifter/calls.py`) therefore names it lazily inside
-  `_call_name` (per destination, memoized), and the recognition must use
-  iced's real immediate kind: `cmp dword [mem],0` disassembles with
-  `IMMEDIATE8TO32` (=12), not `IMMEDIATE8`, so an `IMMEDIATE8` pattern match
-  silently misses every one of them. Class-attr constants referenced inside
-  `_is_class_init_twin` also need an explicit `self.` — inside a method
-  body a bare name hits module globals and `NameError`s instead.
+* **BSS metadata caches require a verified writer.** These cells occupy the
+  virtual tail of a data section. `scan_runtime_class_cache` in
+  `il2cpp/runtime/fields.py` checks the arguments to the class lookup,
+  the call target and the destination of its result. Conflicting writes,
+  including partial writes to the cell, invalidate the annotation.
+* **Static initialization can be reached by a tail jump.** `discover_class_init`
+  in `il2cpp/initguard.py` checks the wrapper's zero comparison, conditional
+  transfer to the exported routine and return. Conflicting layout evidence
+  disables this recognition for that binary.
 * **The backing-field / static-address folds are text-level and
-  quote-aware.** `_member_fold` (`il2cpp/dec/textpass.py`) folds `<Y>k__BackingField` tokens to `.Y`
+  quote-aware.** `_member_fold` (`il2cpp/dec/sugar.py`) folds `<Y>k__BackingField` tokens to `.Y`
   (matching the declaring type's own declaration, base-chain aware) and
   `typeof(X).__static_fields + N` addresses to `typeof(X).field` (via the
   decoded `static_off_names` offset map) in every non-string chunk of a
@@ -279,13 +291,11 @@ cross-check in a debugger or Ghidra.
   expressions to a temp before the store (all store paths: `_write_mem`,
   `_rmw_mem`, write barrier, struct-return, property setter), and the
   decompiler does the same at merges for phi-copy writes (`phi_pre` lines on
-  the in-edges). Two documented gaps remain, both pointer-aliasing rather than
-  text problems: a **call** can mutate a field without any store being visible
-  (killing every field-reading expression at every call would flood the output
-  with temps), and two registers can hold the **same pointer under different
-  phi names** (equal only on some paths), so a store through one leaves text
-  written through the other stale. `tools/scan_stale.py` counts residual sites of
-  the textual shape.
+  the in-edges). Calls can mutate fields, array elements and by-reference
+  arguments. The lifter also preserves reads in the upper lanes of packed
+  registers. Raw pointers and path-dependent aliases can still lose their
+  provenance. `tools/scan_stale.py` checks for repeated expressions within
+  individual methods.
 * **A second rendering binds an expression to a temp at its definition
   (use-count binding, `il2cpp/lifter/state.py`).** The register file is a dict subclass whose reads
   count renderings per *expression object* (two calls with identical text are
@@ -328,26 +338,15 @@ cross-check in a debugger or Ghidra.
   numbering flows into output text, so iterating a `set` of strings (merge
   keys, `VOLATILE`) makes output differ between runs — the merge loops sort
   their keys and `VOLATILE` is a tuple for this reason.
-* **The decompiler path never runs `Lifter.lift()`**, so per-method Lifter
-  state (`vt_recv*`, `cur_va`, `flags`) is reset in `il2cpp/dec/build.py:fresh_regs()` instead —
-  `_call` (`il2cpp/lifter/calls.py`) reads `vt_recv_slot` unconditionally and would crash otherwise
-  (masked in production by the legacy-lift fallback, which hides the crash but
-  silently emits a flat body).
-* **Any exception in `Decompiler.lift_method` silently downgrades to the
-  legacy linear lift** — and that still counts as `lifted`, never `failed`,
-  in every stats line the tool prints. This is not hypothetical: a regex
-  with 5 capturing groups being unpacked into 6 values
-  (`_NULLTERN_RX`/`_null_ternary_sugar`) crashed silently on some null-ternary
-  shapes and was live for an unknown stretch of time — measured impact
-  ~0.51% of methods (extrapolates to ~590 tree-wide), each rendering with
-  raw `s_N` slots, visible labels and no type inference instead of a real
-  structured body, with zero visibility in the "0 failed" count. Fixed by
-  making the decl-type prefix group capturing; a full-corpus sweep with the
-  fix found only 2 remaining fallbacks, both an intentional `cfg too large`
-  cap on one pathological method, not bugs. Worth re-running that sweep
-  after any change to the post-processing pipeline: iterate every method,
-  wrap `lift_method` in try/except, count — no file writes needed, so it's
-   fast (`work/lib/sweep_audit.py` has the pattern).
+* **Both lifting paths share entry setup and decoding.** `_seed_registers`
+  in `il2cpp/lifter/state.py` resets the frame, register and call state.
+  The structured path invokes it for each pass through the graph.
+* **Check `failed` and `fallbacks` separately.** The emitter reports an
+  `IncompleteLift` as a failure. Other structured backend errors can invoke
+  the linear fallback. A successful fallback increments both `lifted` and
+  `fallbacks`; `--strict` returns a nonzero status. Use `--verbose` for
+  MethodDef rows and addresses. The direct sweep exercises the structured
+  path without the fallback.
 
 ## Validation
 
@@ -362,7 +361,7 @@ mismatches), `validation_reports/audit_batch3.json` (landing evidence),
 and the older `review84`/`review123` sets plus `promotion_r9.json` for
 history. At Review 84 the same strict build held with **358 tests**.
 
-Two independent corpus gates, run against the built tree:
+The two corpus checks take different inputs:
 
 - **tree-sitter parse gate** (`work/lib/ts_gate.py`; the portable
   equivalent is `tools/validate_corpus.py parse`): parses every
@@ -400,38 +399,26 @@ Two independent corpus gates, run against the built tree:
    fix 97 regenerated with declaration-only deltas (24 snapshots, all bare→typed
    declarations); fix 97e regenerated with 0 body changes).
 
-Both run offline over the output tree; no game binary, no rebuild.
+`parse` reads an emitted tree. `sweep` needs the metadata and binary and
+lifts methods in memory. Both return a nonzero status on a structural failure.
+`compare` reports crashes in newly added methods as well as regressions
+in existing methods. Use fresh report paths and keep the accompanying
+manifests local. See the [commands in the README](../README.md#testing).
 
-A third, newer gate compiles the whole tree with Roslyn (`dotnet
-build`, .NET 10 SDK, all assemblies as one project with the
-per-assembly `__SharedBodyStubs` classes deduplicated probe-only):
-it sees what the parse gate cannot — undeclared names, bad
-conversions, illegal declarations. Method: count root breaks, not
-error instances (one bad line cascades hundreds of follow-ons);
-first-error-per-file histogram ranks the defect classes. Trajectory
-on the parse layer: **10,778 error instances / 48 files → 40 / 2
-(fix 111) → 0 (fix 112)**; full tree 87,224 / 5,461 → 68,528 /
-4,097 (fix 113). What remains is ranked in `docs/todo.md` (missing
-types, bodiless methods, `unsafe` modifiers, unimplemented members,
-then the body layer). Two caveats this probe taught us: declaration
-errors suppress method-body binding, so goto/definite-assignment
-errors stay masked until declarations are fixed (an isolated
-into-block `goto` is CS0159-hard-illegal — labels are block-scoped
-for `goto`); and per-assembly `.csproj` files exist but carry no
-cross-assembly references yet, so the probe sidesteps them with one
-project.
+`tools/compile_gate.py` uses the SDK's Roslyn parser to report syntax and
+binding diagnostics separately. `tools/compile_corpus.py` combines a tree
+into one diagnostic assembly, merging the generated helper declarations
+in a temporary directory. Both operate offline. Neither executes input
+assemblies or recovered code. A declaration error can mask errors inside
+method bodies, so review the affected methods when the counts change.
 
 ## Not (yet) done
 
 Ordered by how much they cost readability:
 
-1. **The remaining `data_` population (~17k token-lines).** The
-   icall-cell band is gone (`resolve_icall` sites render managed
-   methods) and the image-base composites fold to one named table
-   (`*(data_<va> + i*4)` — the il2cpp-section invoker/thunk tables).
-   What's left: .text function-pointer leas (`&data_1800xxxx` —
-   native/icall thunks), BSS init-guard cells whose fills match no
-   known idiom, and readable .rdata tables.
+1. **Unresolved addresses.** Function pointers, unrecognized initialization
+   cells and read-only tables can remain as `data_` names. An image base
+   alone does not identify an invoker table.
 2. **SEH, round four.** try/catch/finally lands (see the table), the
    compressed IP2State stream is decoded for exactly-one-span trys
    (most of them), and independent try regions in one method render as
@@ -447,17 +434,12 @@ Ordered by how much they cost readability:
    is unnamed (the clause header types it; the body's uses render raw).
 3. **Enumerator-based foreach** (needs state machines); the array-index
    shape and the `is`-pattern landed.
-4. **Stack-frame model.** Spill slots render as `s_N` and get passed by address;
-   proven homes render named (`&dictionary23`, never raw `&s_N`) and
-   typed-slot member derefs already resolve (ported with the klass
-   branches). A `mov r64,rsp`
-   frame copy keeps the frame offset, so `[copy+N]` traffic names the same
-   slot as `[rsp+M]` (RBP frames keep their own disp keys, byte-identically).
-5. **Type inference, round three.** Stack params (5th+ integer) the Win64
-   reconstruction skips; the `?addr` family (untracked *base* registers —
-   the index is known, the pointer it scales isn't) is down to 2 elided
-   stores in the promoted tree and renders none in fresh lifts, which also
-   cleared the copy-idiom `mem[]` spills around them.
+4. **Stack frames.** RSP and verified RBP frame aliases share one offset
+   map. Reused storage, dynamic adjustments and conflicting incoming
+   frame states can still prevent recovery.
+5. **Type inference.** The first stack argument starts at entry RSP + 40
+   on Win64. Unknown callees, shared signatures and missing register values
+   can still leave gaps in argument lists.
 6. Attribute data blobs (`[Header]`, `[Tooltip]`, … — `[Serializable]` comes
    from the type flag and `[SerializeField]` from the field's real
    visibility, but the blob contents themselves — and so which specific
@@ -468,32 +450,21 @@ Ordered by how much they cost readability:
 9. **Runtime-helper residue.** Nine intrinsic families now render managed
    calls (nullary + parameterized interface dispatch, IsInst `as` for
    `typeof` and newarr-proven element klasses, `Interlocked`,
-   class-init elision, interface resolve, unanimous conversions,
+   class initialization, interface resolve, unanimous conversions,
    bounds-checked element address). Open slices: bounds `&arr[i]`
    render, multi-parameter dispatch, untyped-R9 sites,
    single-field-struct returns, non-newarr klass provenance,
    generic-instance/nested-array elements, field-store identity. Live
    status and counts in `docs/todo.md`.
 
-Deliberately not done: **LINQ inversion** (`for` → `arr.Sum()`), **nameof**
-reconstruction, **tuple deconstruction** — each guesses at source that may
-never have existed (a literal matching a symbol name is usually a tag, not a
-nameof; a manual sum loop may never have been LINQ). A decompiler that
-invents plausible source is worse than one that's honestly imperative. The
-Cpp2IL-style x64→CIL→ILSpy round-trip stays a documented alternative, not a
-next step: on optimized MSVC x64 the state machines and method boundaries
-those patterns depend on are already destroyed, and the stack-exact CIL
-intermediate it requires is where silent wrongness would live.
+The lifter leaves imperative loops and tuple assignments explicit. It
+cannot tell whether the original source used LINQ, tuple deconstruction
+or `nameof`. The emitter can spell a matching string as `nameof` when
+the corresponding enum member is in scope.
 
 ## Review 80 compiler smoke
 
-`python tools/csharp_smoke.py --out work/csharp-smoke --dotnet dotnet` generates
-small C# fragments from the real lifter, compiles and runs them, and builds an
-actual emitter-generated unsafe project. Requires a .NET SDK, not the game.
-It is deliberately separate from the tree-sitter gate and is not a build of
-`final_out/`. The runtime smoke includes the real CFG loop emitter. It last ran
-for Review 80; it was not rerun for Reviews 81–113 (a .NET 10 SDK is present
-in this environment as of fix 111, but the smoke's compiled-pattern checks
-cover different ground than the whole-tree Roslyn probe above, which is the
-current compilation gate). See `docs/reviews/REVIEW84.md`, `docs/reviews/REVIEW87.md`,
-and `docs/todo.md` for current validation and compilation blockers.
+`python tools/csharp_smoke.py --out work/csharp-smoke --dotnet dotnet`
+generates small synthetic C# fragments from the lifter, compiles and
+runs them, and builds an emitter-generated unsafe project. Use a fresh
+output path. The check requires a .NET SDK and runs without game files.

@@ -43,6 +43,23 @@ def test_type_name_cache_absent_and_dotted_forms():
     assert not hasattr(Decompiler, "_TDNAME_CACHE")
 
 
+def test_duplicate_types_never_pick_an_arbitrary_assembly_by_name():
+    d = _decompiler_with([('A', 'Widget'), ('A', 'Widget'), ('A', 'Unique'),
+                          ('B', 'Unique'), ('B', 'Only'), ('', 'Unique')])
+    for i, td in enumerate(d.L.meta.typedefs):
+        td.index = i
+    names = [(t.namespace + '.' + t.name).lstrip('.') for t in d.L.meta.typedefs]
+    d.L.il = NS(type_name=lambda ty: names[ty[0]])
+    assert d._td_idx_by_name('A.Widget') is None
+    assert d._td_idx_by_name('A.Unique') == 2
+    assert d._td_idx_by_name('Only') is None
+    mapping = d._eq_typedef_map()
+    assert mapping.get('A.Widget') is None and mapping.get('Widget') is None
+    assert mapping.get('Unique') is None
+    assert mapping['A.Unique'] == 2 and mapping['B.Unique'] == 3
+    assert mapping['Only'] == 4 and mapping['B.Only'] == 4
+
+
 # --------------------------------------------------------------- A1b/A1c
 def test_emitter_caches_are_not_class_attributes():
     assert not hasattr(Emitter, "_us_cache")
@@ -88,31 +105,31 @@ def test_pe_registration_failure_is_reported_without_android_fallback(monkeypatc
 
 # ----------------------------------------- audit batch 3: the five missed
 def test_runtime_caches_are_not_class_attributes():
-    for name in ("_tn_cache", "_slot_cache", "_fo_cache",
+    for name in ("_tn_cache", "_slot_cache", "_chain_cache", "_bases_cache",
                  "_sf_infl_cache", "_mod_ptr_cache"):
         assert not hasattr(Il2Cpp, name), name
 
 
 def _il_with_typedefs(pairs):
-    """Il2Cpp with just the typedef table `_field_owner`/`type_name` read."""
+    """Il2Cpp with just the typedef table `decode_slot`/`type_name` read."""
     il = Il2Cpp.__new__(Il2Cpp)
     il.meta = NS(typedefs=[NS(namespace=ns, name=nm, field_start=fs,
                               field_count=fc)
-                           for (ns, nm), fs, fc in pairs])
+                           for (ns, nm), fs, fc in pairs],
+                 type_fields=lambda td: range(td.field_start, td.field_start + td.field_count))
     il.typedef_full = lambda i: '%s.%s' % (il.meta.typedefs[i].namespace,
                                            il.meta.typedefs[i].name)
     return il
 
 
-def test_field_owner_cache_is_per_instance():
-    a = _il_with_typedefs([(("Alpha", "Widget"), 0, 5)])
-    assert a._field_owner(0) == "Alpha.Widget"
-
-    b = _il_with_typedefs([(("Other", "Thing"), 0, 1),
-                           (("Alpha", "Widget"), 1, 5)])
-    # field 0 belongs to Other.Thing in B; a shared cache answered
-    # Alpha.Widget -- another binary's owner, with no marker
-    assert b._field_owner(0) == "Other.Thing"
+def test_field_usage_cache_is_per_instance():
+    for ns, name in [('Alpha', 'Widget'), ('Other', 'Thing')]:
+        il = _il_with_typedefs([((ns, name), 0, 1)])
+        il.types = [(0, 0x11 << 16)]
+        il.meta.field_refs = [(0, 0)]
+        il.meta.fields = [NS(name='item', type=0)]
+        il.bin = NS(qword=lambda va: 0x80000001)
+        assert il.decode_slot(0x1000)['text'] == f'{ns}.{name}.item'
 
 
 def test_type_name_cache_is_per_instance():

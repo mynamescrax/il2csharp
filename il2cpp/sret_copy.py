@@ -1,4 +1,4 @@
-"""A complete 8+4 byte struct-return copy before a reference getter."""
+"""Proven complete copies of Win64 struct-return buffers."""
 import re
 
 from il2cpp.binary import PE
@@ -8,7 +8,73 @@ from il2cpp.shared_getter import getter_alias
 from il2cpp.text import reg_name, sdisp
 
 if HAVE_ICED:
-    from iced_x86 import MemorySizeExt, Mnemonic as M, OpKind as K, Register as R
+    from iced_x86 import MemorySizeExt, Mnemonic as M, OpKind as K, Register as R, RegisterExt
+
+
+def copied_sret_return(lift, seq, pos):
+    """An immediately returned local struct may be copied through several registers."""
+    echo = dict.get(lift.regs, 'RAX')
+    if (not pos or not seq[pos - 1].is_call_near or not echo or echo.kind != 'ptr' or
+            lift._last_sret != (seq[pos - 1].ip, echo) or getattr(echo, '_stack_offset', None) is None or
+            not re.fullmatch(r'&t\d+', echo.text) or lift.slot_types.get(echo.text[1:]) != echo.ty or
+            not echo.ty or not lift.il._closed_type_key(echo.ty) or
+            lift.il._closed_type_key(lift.slot_types.get('__ret')) != lift.il._closed_type_key(echo.ty)):
+        return None
+    transfer = return_transfer(lift, seq, pos, lift.il._sf_field_size(echo.ty, 0))
+    return (transfer[0], echo.text[1:]) if transfer else None
+
+
+def return_transfer(lift, seq, pos, width):
+    """Prove that [RAX] is copied completely to __ret. The compiler may
+    echo the destination in RAX any time after the final source load.
+    """
+    if not width or not 0 < width <= 64 or not 0 < pos < len(seq) or seq[-1].mnemonic != M.RET or seq[-1].op_count:
+        return None
+    lanes, copied = {}, 0
+    dest, echoed = None, False
+    for j in range(pos, min(len(seq), pos + 17)):
+        i = seq[j]
+        if (seq[j - 1].next_ip != i.ip or i.has_segment_prefix or i.has_lock_prefix or
+                i.ip in getattr(lift, 'skip_ips', ()) or i.memory_index != R.NONE or i.mnemonic not in
+                (M.MOV, M.MOVSS, M.MOVSD, M.MOVUPS, M.MOVAPS, M.MOVDQU, M.MOVDQA)):
+            return None
+        off, n = sdisp(i.memory_displacement), MemorySizeExt.size(i.memory_size)
+        if i.op1_kind == K.MEMORY and i.op0_kind == K.REGISTER:
+            if echoed or not n or off < 0 or off + n > width:
+                return None
+            reg = RegisterExt.full_register(i.op0_register)
+            if (i.memory_base != R.RAX or R.RAX in lanes or reg == R.RSP or reg == dest or
+                    i.op0_register in (R.AH, R.BH, R.CH, R.DH)):
+                return None
+            lanes[reg] = i.op0_register, off, n
+        elif i.op0_kind == K.MEMORY and i.op1_kind == K.REGISTER:
+            if not n or off < 0 or off + n > width:
+                return None
+            if not dest:
+                dest = i.memory_base
+            target = dict.get(lift.regs, reg_name(dest))
+            if (not RegisterExt.is_gpr64(dest) or dest in lanes or not target or
+                    target.kind != 'ptr' or target.text != '&__ret' or target.ty != lift.slot_types.get('__ret')):
+                return None
+            bits = ((1 << n) - 1) << off
+            if (i.memory_base != dest or copied & bits or
+                    lanes.get(RegisterExt.full_register(i.op1_register)) != (i.op1_register, off, n)):
+                return None
+            copied |= bits
+        elif i.mnemonic == M.MOV and i.op0_register == R.RAX and i.op1_kind == K.REGISTER:
+            if echoed or dest and i.op1_register != dest:
+                return None
+            dest, echoed = i.op1_register, True
+            lanes.pop(R.RAX, None)
+        else:
+            return None
+        if echoed and copied == (1 << width) - 1:
+            for e in seq[j + 1:-1]:
+                if not (e.mnemonic == M.ADD and e.op0_register == R.RSP and e.op1_kind in (K.IMMEDIATE8TO64, K.IMMEDIATE32TO64)
+                        or e.mnemonic == M.POP and e.op0_register in (R.RBX, R.RSI, R.RDI, R.RBP, R.R12, R.R13, R.R14, R.R15)):
+                    return None
+            return j, dest
+    return None
 
 
 def _window(blocks, block, idx):

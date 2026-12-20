@@ -91,3 +91,19 @@ def test_directory_search_does_not_pair_with_parent_game(tmp_path):
     touch(tmp_path, "GameAssembly.dll")
     meta = touch(tmp_path, "unrelated/global-metadata.dat")
     assert find_game_files(str(tmp_path / "unrelated")) == (meta, None)
+
+
+def test_directory_collects_both_input_kinds_in_one_walk(tmp_path, monkeypatch):
+    import os
+    meta = touch(tmp_path, "Data/Metadata/global-metadata.dat")
+    binary = touch(tmp_path, "x64/GameAssembly.dll")
+    seen = []
+    walk = os.walk
+
+    def counted(start, *a, **kw):
+        seen.append(start)
+        return walk(start, *a, **kw)
+
+    monkeypatch.setattr(os, 'walk', counted)
+    assert find_game_files(tmp_path) == (meta, binary)
+    assert seen == [str(tmp_path)]

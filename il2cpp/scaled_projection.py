@@ -8,11 +8,10 @@ from il2cpp.array_origin import _graph,_definitions
 from il2cpp.copied_getter import _field_getter
 from il2cpp.field_slice import field_offset
 from il2cpp.equivalent_binary import _amd64
-from il2cpp.expr import Expr,acc_get,_R4_TY
+from il2cpp.expr import Expr, acc_get
 from il2cpp.metadata import source_params
 from il2cpp.names import repr_f32,safe_ident
 from il2cpp.packed_call import _float_fields
-from il2cpp.packed_projection import _field
 from il2cpp.prelude import HAVE_ICED
 from il2cpp.saved_binary import _frame_at
 from il2cpp.sret_copy import _own_field

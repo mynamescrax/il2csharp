@@ -1,13 +1,13 @@
 # il2csharp
 
-`il2csharp` is an IL2CPP → C# decompiler with real method bodies:
-`global-metadata.dat` + `GameAssembly.dll` / `libil2cpp.so` in, a C# source
-tree out, with every method body reconstructed from the native x64 code and
-cross-referenced against IL2CPP metadata.
+`il2csharp` recovers C# from IL2CPP metadata and a native binary. It lifts
+Windows x64 method bodies from `GameAssembly.dll`. With other supported
+64-bit binaries, including `libil2cpp.so`, use `--probe` to inspect the
+registrations or `--decls-only` to recover declarations.
 
-**Current source (2026-11-26):** On the second *Shift At Midnight* v31 build,
+**Historical fixture results (2026-11-26):** On the second *Shift At Midnight* v31 build,
 the strict game-script rebuild lifted 6,791 bodies into 503 files with no
-failures or fallbacks. All files passed the syntax gate. The latest census
+failures or fallbacks. All files passed the syntax gate. That census
 still has **360 unresolved shared calls** and **3,125 `object objN`
 declarations**. See [recovery notes and compiled behavior checks](docs/todo.md#shift-at-midnight-second-v31-build-2026-11-25).
 
@@ -20,9 +20,7 @@ the remaining compiler backlog live in [`docs/todo.md`](docs/todo.md).
 
 ## Example
 
-Unlike signature-only dumpers (Il2CppDumper) or heavyweight binary
-decompilers (Ghidra headless), every method gets an actual reconstructed
-body:
+Recovered calls retain their managed names when the target is known:
 
 ```csharp
 public static void ResetSave(int saveSlot) // RVA: 0x1805adb30
@@ -36,7 +34,7 @@ public static void ResetSave(int saveSlot) // RVA: 0x1805adb30
 ## Quick start
 
 Requires Python 3.9+ and [`iced-x86`](https://pypi.org/project/iced-x86/)
-for body lifting (bodies are skipped gracefully without it):
+for body lifting. The probe and declaration modes work without `iced-x86`.
 
 ```text
 pip install -r requirements.txt
@@ -48,21 +46,35 @@ python il2csharp.py --demo --strict
 temporary directory and runs them through the normal decompiler. Open
 `il2csharp_out_demo/Assembly-CSharp/Demo/ScoreRules.cs` to see the recovered
 arithmetic, branch and byte-order conversion. A successful strict run reports
-**3 type files, 9 lifted bodies, 0 failures** across two assemblies. Use `-o`
-to pick a different output folder.
+**3 type files, 9 lifted bodies, 0 failures** across two assemblies. Output
+must be a new or empty directory. Use `-o` to pick another folder on a rerun.
 
 For a game, run `python il2csharp.py <target> -o <outdir>`.
 `<target>` is a game folder (containing `<Data>/il2cpp_data` and
 `GameAssembly.dll`) or a direct path to `global-metadata.dat` / the binary.
-Common options: `--only Assembly-CSharp`, `--metadata FILE --binary FILE`,
-`--decls-only`, `--strict`, `--asm`, `--probe`, `--workers N` (parallel
-assembly emission; 0 = half the cores, max 8); run with `--help` for the
-full list.
+If the folder contains multiple candidates, supply `--metadata FILE` and
+`--binary FILE` explicitly. Renamed files are supported.
+
+* `--only Assembly-CSharp` filters assemblies by case-insensitive substring.
+  Each comma-separated filter must match. `--types NAME` filters by full
+  type name; matching nested types keep their enclosing file.
+* `--strict` makes a structured-lifting fallback fail the run. A failed
+  body or type already returns a nonzero status. `--asm` includes reachable
+  instructions as comments.
+* `--workers N` assigns groups of type files to worker processes. The default
+  is 1; 0 chooses half the CPUs, capped at 8. `--max-methods` and `--bodies`
+  require serial emission.
+* `--json` writes one machine-readable record to stdout and sends errors
+  to stderr. `--manifest FILE` saves the summary to a new file. Both work
+  with `--probe`, which reports metadata, method counts and modules without
+  creating a source tree. `--probe` rejects `--asm`, `--bodies` and `--emit-h`.
+  Both `--manifest` and `--bodies` reject existing files.
 
 ## Output
 
-One `.cs` file per type, laid out like a project and openable in an IDE via
-the generated `.csproj` files:
+Each top-level type gets one `.cs` file. Nested types stay with their parent.
+Names that collide after sanitizing receive deterministic suffixes. Open each
+assembly through its generated `.csproj`:
 
 ```text
 <out>/
@@ -72,18 +84,30 @@ the generated `.csproj` files:
   mscorlib/
     System/Collections/Generic/List_1.cs
   script.json                      # Il2CppDumper-style address map
-  stringliteral.json               # all managed string literals
+  stringliteral.json               # all strings in the metadata literal table
+  il2cpp.h                         # optional: --emit-h
+  bodies.json                      # optional: --bodies
 ```
 
-Each type file carries full declarations (fields with offsets, properties,
-events) and every method its lifted body with a `// RVA/VA` comment.
+The JSON maps and optional header cover the input binary, even in a
+filtered build. `--bodies [FILE]` collects only the selected lifted bodies.
+Relative body paths are under the output directory. If different bodies
+share a native address, that address is omitted and the summary reports
+`ambiguous_bodies`. The C11/C++ header uses registered instance offsets
+and sizes; comments mark omitted fields when a layout is incomplete.
 
 ## Supported targets
 
 * Metadata **v24.2 – v31 and v39** (Unity 2019 – Unity 6.4); primary testing
   on v31 (Unity 6000.0.69f1) and v39 (Unity 6000.3.10f1, Windows x64).
-* **PE32+ (x64)** `GameAssembly.dll`; basic ELF64 `libil2cpp.so`.
-* x64 codegen (Windows and Linux/Android conventions).
+  Some Unity releases reuse a metadata version across incompatible native
+  layouts. If the registration tables support conflicting interpretations,
+  discovery stops with a diagnostic.
+* **Windows x64 PE32+** `GameAssembly.dll` for symbolic body recovery.
+* **Little-endian ELF64** `libil2cpp.so` and ARM64 PE for probing and
+  declarations, subject to registration discovery. System V x64 and ARM64
+  calling conventions are unsupported for symbolic lifting. The experimental
+  Python ARM64 disassembly adapter uses `pip install -r requirements-arm64.txt`.
 
 ## What gets recovered
 
@@ -92,9 +116,11 @@ A short sample of the native-construct coverage:
 * calls — direct, virtual, delegate and icall thunks render
   `Type.Method(args)` / `recv.Method(...)` with real metadata names;
 * properties, indexers, events, `lock`, `using`, `foreach`, `is`,
-  null-conditional, ternaries and string interpolation;
-* `new`/array allocation, field and element stores, GC write barriers,
-  Win64 struct returns (sret);
+  null-conditional and ternary expressions. `String.Format` and
+  `String.Concat` calls stay explicit to preserve overloads and evaluation order;
+* object and array allocation, boxing and checked unboxing, field and
+  element stores, array covariance checks, GC write barriers, checked span
+  reads, Win64 struct copies and hidden return buffers;
 * metadata usage slots (`typeof(X)`, string literals, static-field refs),
   jump tables, `try`/`catch`/`finally` (SEH), counting loops;
 * constant typing/folding, precedence-aware parentheses, dead-local
@@ -105,16 +131,17 @@ Full mapping with ground-truth notes:
 
 ## How it works
 
-1. **Metadata frontend** parses every table of `global-metadata.dat`.
+1. **Metadata frontend** reads the versioned tables of `global-metadata.dat`.
 2. **Binary frontend** locates the registration structs structurally, then
    decodes codegen modules, generic method tables, field offsets and
    vtables.
-3. **Lifter** symbolically executes the real x64 instruction extent over
-   iced-x86 (two passes for phi merges), carrying an IL2CPP type tuple and
-   a coarse kind per value.
+3. **Lifter** follows reachable x64 instructions with iced-x86. It analyzes
+   each block once when its predecessors are already final. For loops it
+   predicts incoming values, checks them against the completed back edges,
+   and retries with explicit locals if those values disagree.
 4. **Decompiler** builds a CFG, recovers loops/conditionals/SEH regions,
    then runs a fixed-order statement pipeline (`for`, `switch`, `lock`,
-   `using`, `foreach`, interpolation, DCE, renaming).
+   `using`, `foreach`, dead-code elimination, renaming).
 5. **Emitter** writes one file per type plus project files and JSON maps.
 
 Architecture details: [`CLAUDE.md`](CLAUDE.md) and
@@ -150,14 +177,28 @@ python -m pytest -q                 # + fixture-backed (needs testgame/)
 The demo tests compare serial and parallel output byte-for-byte and check
 the recovered bodies and address map. With a .NET 8+ SDK installed, they
 also build both generated projects offline and run score and timer checks
-against the emitted C#. Only that behavior check needs .NET.
+against the emitted C#. Other behavior tests and `tools/compile_gate.py`
+also use the SDK. Header layout tests use GCC and G++ when installed.
+On Windows, see [the .NET test environment](docs/windows-dotnet-path.md)
+before invoking the SDK.
 
 Corpus gates on a built tree:
 
 ```text
 python tools/validate_corpus.py parse  <built-tree> --report parse.json
 python tools/validate_corpus.py sweep  --metadata <file> --binary <file> --report sweep.json
+python tools/compile_gate.py --tree <assembly-folder>
+python tools/compile_corpus.py <built-tree> --report compile.json
 ```
+
+Set `PYTHONHASHSEED=0` before comparing sweeps. Choose fresh report paths:
+the sweep also writes `.methods.jsonl.gz` and `.tail-args.jsonl.gz` beside
+its report, and `compile_corpus.py` writes a `.log.gz` diagnostic log.
+Keep these files local. A lift exception, unbalanced braces, a duplicate
+or missing label, a jump into a nested block or an empty argument causes
+the sweep to fail. The syntax gate runs the Roslyn parser without
+building the generated projects. The compilation check combines sources
+into one diagnostic assembly and never runs the recovered code.
 
 Latest r11 evidence: `validation_reports/promotion_r11.json` (aggregate
 `735f2e9a…1707f`, 0 mismatches); r10 audit evidence: `validation_reports/audit_batch3.json`.
@@ -165,12 +206,12 @@ Gate history and methodology: [`docs/reference.md`](docs/reference.md).
 
 ## Limitations
 
-* The recovered tree **does not compile yet** (last whole-tree Roslyn
-  probe: 10,602 errors in the fix-123 era; the remaining classes are
-  ranked in `docs/todo.md`).
-* Shared-body collisions keep an honest
-  `sub_x/*shared body, N candidates*/` marker when identity cannot be
-  proven.
+* A successful lift does not guarantee compilable or equivalent C#.
+  See `docs/todo.md` for the remaining compiler errors on historical builds.
+  The Roslyn gate reports syntax errors separately from binding diagnostics.
+* A shared body can have several valid owners. Some complete leaf operations
+  can be expressed directly. Other unresolved calls keep a
+  `sub_x/*shared body, N candidates*/` marker.
 * Some constructs are only partially recovered (multi-span SEH trys,
   enumerator-based `foreach`, unresolved stack-frame slots, scratch
   `data_`/`sub_` names).

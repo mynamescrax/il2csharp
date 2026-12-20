@@ -48,6 +48,15 @@ def test_scalar_sse_arithmetic_preserves_high_lanes():
     assert lift._piece_value(result, 4, 4, F32).text == 'y'
 
 
+def test_movq_drops_source_lanes_above_the_low_qword_and_zeroes_the_rest():
+    lift = struct_lifter()
+    lift.regs.update(XMM0=_packed_floats('x', 'y', 'z', 'w'), XMM1=_packed_floats('a', 'b', 'c', 'd'))
+    execute(lift, 'f30f7ec1')  # movq xmm0,xmm1
+    result = lift.regs['XMM0']
+    assert [lift._piece_value(result, i * 4, 4, F32).text for i in range(4)] == ['a', 'b', '0.0f', '0.0f']
+    assert lift._piece_value(lift.regs['XMM1'], 8, 4, F32).text == 'c'
+
+
 def test_phi_preserves_unanimous_high_lane():
     lift = struct_lifter()
     phi = Expr('v99', F32, 'float')
@@ -99,6 +108,117 @@ def test_kill_on_write_freezes_stale_high_lane():
     high = lift._piece_value(frozen, 4, 4, F32)
     assert high.text.startswith('t')
     assert any('= old.y;' in line[1] for line in lift.out)
+
+
+def test_store_freezes_the_high_lane_even_when_the_low_lane_is_unrelated():
+    lift = struct_lifter()
+    packed = _packed_floats('x', 'old.y', 'z')
+    frozen = lift._kill_one(packed, 'old.y', {})
+    assert frozen.text == 'x'
+    assert lift._piece_value(frozen, 4, 4, F32).text.startswith('t')
+    assert lift._piece_value(frozen, 8, 4, F32).text == 'z'
+    assert lift._piece_value(packed, 4, 4, F32).text == 'old.y'
+    assert [s for _, s, _ in lift.out] == ['var t0 = old.y;']
+
+
+def test_equal_scalar_snapshots_cannot_collapse_different_packed_values():
+    lift = struct_lifter()
+    seen = {}
+    x = _packed_floats('old.x', 'first')
+    y = _packed_floats('old.x', 'second')
+    a, b = [lift._kill_one(e, 'old.x', seen) for e in (x, y)]
+    assert lift._piece_value(a, 4, 4, F32).text == 'first'
+    assert lift._piece_value(b, 4, 4, F32).text == 'second'
+    assert lift._kill_one(x, 'old.x', seen) is a
+    assert [s for _, s, _ in lift.out] == ['var t0 = old.x;']
+
+
+def test_call_saves_all_aliases_of_a_packed_lane_once():
+    lift = struct_lifter()
+    lane = Expr('owner.field', F32, 'float')
+    packed = Expr('?', None, 'bits')
+    packed._parts = [(4, lane, 0, 4), (12, lane, 0, 4)]
+    lift.regs.update(XMM0=lane, XMM1=packed, XMM2=packed)
+    lift._kill_stale()
+    assert [s for _, s, _ in lift.out] == ['var t0 = owner.field;']
+    assert lift.regs['XMM1'] is lift.regs['XMM2']
+    for offset in (4, 12):
+        assert lift._piece_value(lift.regs['XMM1'], offset, 4, F32) is lift.regs['XMM0']
+
+
+def test_freezing_one_method_reference_cannot_relabel_another():
+    lift = lifter()
+    first, second = [Expr('read', None, 'methodinfo') for _ in range(2)]
+    first._mi, second._mi = 1, 2
+    seen = {}
+    a = lift._kill_one(first, 'read', seen)
+    b = lift._kill_one(second, 'read', seen)
+    assert (a._mi, b._mi) == (1, 2)
+    assert lift._kill_one(first, 'read', seen) is a
+    assert len(lift.out) == 2
+
+
+def test_slice_cannot_read_adjacent_bytes_from_the_original_value():
+    lift = struct_lifter()
+    base = Expr('v', V3, 'obj')
+    for start in (0, 4):
+        fragment = lift._fragment(base, start, 4)
+        assert lift._piece_value(fragment, 0, 4, F32).text == ('v.x' if not start else 'v.y')
+        assert lift._piece_value(fragment, 4, 4, F32) is None
+        assert lift._piece_value(fragment, -4, 4, F32) is None
+
+
+def test_spilled_struct_byref_is_an_address_instead_of_its_first_member():
+    lift = struct_lifter()
+    ty = (V3[0], V3[1] | (1 << 29))
+    size = lift.il._sf_field_size
+    lift.il._sf_field_size = lambda ft, depth: 8 if ft == ty else size(ft, depth)
+    lift.regs['RCX'] = Expr('&target', ty, 'byref')
+    execute(lift, '48894c2420 488b542420')
+    value = lift.regs['RDX']
+    assert (value.text, value.kind, value.ty) == ('&target', 'byref', ty)
+    assert lift._field_expr(value, 4, 4).text == 'target.y'
+
+
+def test_forwarded_sret_requires_every_result_byte_from_the_same_call():
+    from iced_x86 import Decoder
+    from il2cpp.sret_copy import copied_sret_return
+    lift = struct_lifter()
+    echo = Expr('&t12', V3, 'ptr')
+    echo._stack_offset = -24
+    lift.regs = {'RAX': echo, 'RBX': Expr('&__ret', V3, 'ptr')}
+    lift._last_sret = 0x1000, echo
+    lift.slot_types = {'__ret': V3, 't12': V3}
+
+    def recover(code):
+        data = 'e810000000 ' + code + ' 488bc3 4883c440 5b c3'
+        return copied_sret_return(lift, list(Decoder(64, bytes.fromhex(data), ip=0x1000)), 1)
+
+    good = 'f20f1000 8b4008 f20f1103 894308'
+    assert recover(good) == (5, 't12')
+    def early(code):
+        seq = list(Decoder(64, bytes.fromhex('e810000000 ' + code + ' 4883c440 5b c3'), ip=0x1000))
+        return copied_sret_return(lift, seq, 1)
+    assert early('f20f1000 8b4808 488bc3 f20f1103 894b08') == (5, 't12')
+    assert early('f20f1000 8b4808 f20f1103 488bc3 894b08') == (5, 't12')
+    assert early('f20f1000 488bc3 8b4808 f20f1103 894b08') is None
+    assert early('f20f1000 8b4008 488bc3 f20f1103 894308') is None
+    assert early('f20f1000 8b4808 488bc1 f20f1103 894b08') is None
+    assert early('f20f1000 8b4808 488bc3 f20f1103') is None
+    for bad in (
+        'f20f1000 8b4004 f20f1103 894308',  # overlapping source
+        'f20f1000 8b4008 f20f1103 894304',  # overlapping destination
+        'f20f1000 8b4008 f20f1103',         # short copy
+        'f20f1000 8b4008 f20f110b 894308',  # another XMM value
+        '8b4008 f20f1000 f20f1103 894308',  # RAX overwritten before last load
+        'f20f1000 8b4008 31c0 f20f1103 894308',
+    ):
+        assert recover(bad) is None
+    lift.slot_types['__ret'] = F32
+    assert recover(good) is None
+    lift.slot_types['__ret'] = V3
+    lift.regs['RAX'] = Expr('&t12', V3, 'ptr')
+    assert recover(good) is None
 
 
 def test_boolean_xor_one_is_logical_negation():
@@ -335,21 +455,17 @@ def test_copy_prop_folds_same_and_object():
     assert _cp_lines(['object obj7 = obj4;',
                       'use(obj7, obj4);']) == ['use(obj4, obj4);']
 
-def test_flush_pending_calls_with_tied_defpos():
-    # 129 build fallbacks: two pending calls sharing one defpos idx
-    # crashed `sorted` on Expr-vs-Expr compare. Ties keep insertion
-    # order now (stable key sort), deterministically.
-    from il2cpp.expr import Expr as _E
-    lift = lifter()
-    blk = NS(stmts=[])
-    e1 = _E('Foo()', None, 'obj')
-    e1._defpos = (blk, 0)
-    e2 = _E('Bar()', None, 'obj')
-    e2._defpos = (blk, 0)
-    lift.out = []
-    lift._pending_calls = [(e1, 1, None), (e2, 2, None)]
-    lift._flush_pending_calls(None)
-    assert blk.stmts == ['Foo();', 'Bar();']
+def test_identical_native_calls_have_distinct_ordered_results():
+    from test_stack_args import make_call_lifter, INT
+    lift, ins = make_call_lifter([], {}, returns=INT, name='F')
+    lift._insn(ins, [ins], 0, None, ins.next_ip)
+    first = lift.regs['RAX']
+    lift._insn(ins, [ins], 0, None, ins.next_ip)
+    second = lift.regs['RAX']
+    assert first.text != second.text
+    assert [line for _, line, _ in lift.out] == [
+        'var %s = Example.F();' % value.text for value in (first, second)]
+
 
 def test_kill_one_preserves_method_identity():
     # 8 sweep failures: a killed methodinfo temp lost `_mi` (kind kept),

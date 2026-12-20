@@ -21,8 +21,13 @@ Anything else declines and keeps the honest scan rendering.
 from iced_x86 import (InstructionInfoFactory, OpAccess, RegisterExt, Mnemonic,
                       OpKind, FlowControl, Register as IReg)
 
+from il2cpp.text import sdisp
+from il2cpp.x64 import KLASS_VTABLE
+
 _VOL = {IReg.RAX, IReg.RCX, IReg.RDX, IReg.R8, IReg.R9, IReg.R10, IReg.R11}
 _ARGR = {IReg.RCX, IReg.RDX, IReg.R8, IReg.R9}
+_CALL_ARGS = _ARGR | {IReg.ZMM0, IReg.ZMM1, IReg.ZMM2, IReg.ZMM3}
+_CALL_CLOBBERS = _VOL | {IReg.ZMM0, IReg.ZMM1, IReg.ZMM2, IReg.ZMM3, IReg.ZMM4, IReg.ZMM5}
 _WR = {OpAccess.WRITE, OpAccess.READ_WRITE, OpAccess.COND_WRITE,
        OpAccess.READ_COND_WRITE}
 _RD = {OpAccess.READ, OpAccess.READ_WRITE, OpAccess.COND_READ,
@@ -54,56 +59,185 @@ def _gpr_writes(ins):
     return out
 
 
-def _dead_at(blocks, start, regs, budget=400):
-    """True when none of `regs` is read on any path from block `start`
-    before being fully overwritten."""
-    work = [(start, frozenset(regs))]
-    seen = set()
-    steps = 0
-    while work:
-        bid, live = work.pop()
-        if (bid, live) in seen:
+def _virtual_tail_unused(block, skip):
+    """Volatile registers unused by a Win64 IL2CPP vtable tail jump."""
+    if not block.insns:
+        return None
+    last = block.insns[-1]
+    if last.mnemonic != Mnemonic.JMP or last.has_segment_prefix:
+        return None
+    if last.op0_kind == OpKind.REGISTER:
+        if not RegisterExt.is_gpr64(last.op0_register):
+            return None
+    elif last.op0_kind == OpKind.MEMORY:
+        if last.memory_index != IReg.NONE or not RegisterExt.is_gpr64(last.memory_base):
+            return None
+    else:
+        return None
+    klass = {}
+    vtable = {}
+    seq = 0
+    for ins in block.insns[:-1]:
+        if ins.ip in skip:
             continue
-        seen.add((bid, live))
-        steps += 1
-        if steps > budget:
+        fc = ins.flow_control
+        if fc in (FlowControl.CALL, FlowControl.INDIRECT_CALL):
+            for reg in _CALL_CLOBBERS:
+                klass.pop(reg, None)
+                vtable.pop(reg, None)
+            continue
+        if fc != FlowControl.NEXT:
+            return None
+        new_klass = new_vtable = None
+        if (ins.mnemonic == Mnemonic.MOV and ins.op0_kind == OpKind.REGISTER and
+                RegisterExt.is_gpr64(ins.op0_register) and ins.op1_kind == OpKind.MEMORY and
+                ins.memory_index == IReg.NONE and not ins.has_segment_prefix and
+                RegisterExt.is_gpr64(ins.memory_base) and ins.memory_base not in (IReg.RSP, IReg.RBP)):
+            disp = sdisp(ins.memory_displacement)
+            if disp == 0:
+                seq += 1
+                new_klass = (ins.op0_register, seq)
+            elif (KLASS_VTABLE <= disp < KLASS_VTABLE + 16 * 0x10000 and disp % 8 == 0 and
+                  ins.memory_base in klass):
+                slot, off = divmod(disp - KLASS_VTABLE, 16)
+                new_vtable = (ins.op0_register, (klass[ins.memory_base], slot, off))
+        for ur in _FAC.info(ins).used_registers():
+            if ur.access in _WR:
+                full = RegisterExt.full_register(ur.register)
+                klass.pop(full, None)
+                vtable.pop(full, None)
+        if new_klass is not None:
+            klass[new_klass[0]] = new_klass[1]
+        elif new_vtable is not None:
+            vtable[new_vtable[0]] = new_vtable[1]
+    if last.op0_kind == OpKind.REGISTER:
+        target = vtable.get(last.op0_register)
+        if not target or target[2] != 0:
+            return None
+        kid, slot, _ = target
+        forbidden = {last.op0_register}
+    else:
+        disp = sdisp(last.memory_displacement)
+        if (not KLASS_VTABLE <= disp < KLASS_VTABLE + 16 * 0x10000 or (disp - KLASS_VTABLE) % 16 or
+                last.memory_base not in klass):
+            return None
+        kid, slot = klass[last.memory_base], (disp - KLASS_VTABLE) // 16
+        forbidden = set()
+    hits = [r for r in (IReg.RDX, IReg.R8, IReg.R9)
+            if r not in forbidden and vtable.get(r) == (kid, slot, 8)]
+    if len(hits) != 1:
+        return None
+    mi = hits[0]
+    used = {IReg.RCX, IReg.RDX}
+    if mi == IReg.R8:
+        used |= {IReg.ZMM1, IReg.R8}
+    elif mi == IReg.R9:
+        used |= {IReg.ZMM1, IReg.R8, IReg.ZMM2, IReg.R9}
+    return _CALL_CLOBBERS - used
+
+
+def _byte_mask(reg):
+    # One bit per byte. AH is disjoint from AL, and iced reports EAX
+    # zero-extending writes as full RAX writes.
+    if reg in (IReg.AH, IReg.BH, IReg.CH, IReg.DH):
+        return 2
+    return (1 << RegisterExt.size(reg)) - 1
+
+
+def _dead_at(blocks, start, regs, budget=400, *, flags=0, lift=None, first=0):
+    """No path may read the discarded registers or flags before replacing them."""
+    work = [(start, frozenset((RegisterExt.full_register(r), _byte_mask(r)) for r in regs), flags, first)]
+    skip = getattr(lift, 'skip_ips', ())
+    result, fp = 0xff, True
+    if lift is not None:
+        ty = lift.il.types[lift._current_method.return_type]
+        if ty and not ty[1] & (1 << 29):
+            te = lift.il._type_enum(ty)
+            fp = te in (12, 13)
+            width = {1: 0, 2: 1, 3: 2, 4: 1, 5: 1, 6: 2, 7: 2, 8: 4, 9: 4, 12: 0, 13: 0}.get(te, 8)
+            result = (1 << width) - 1
+    seen = set()
+    while work:
+        state = work.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        if len(seen) > budget:
             return False
+        bid, incoming, flags, offset = state
         b = blocks[bid]
-        live = set(live)
-        for ins in b.insns:
-            if not live:
+        live = dict(incoming)
+        for ins in b.insns[offset:] if offset else b.insns:
+            if not live and not flags:
                 break
+            if ins.ip in skip:
+                continue
             fc = ins.flow_control
-            info = _FAC.info(ins)
-            for ur in info.used_registers():
-                if ur.access in _RD and RegisterExt.is_gpr(ur.register) \
-                        and RegisterExt.full_register(ur.register) in live:
+            if flags:
+                if ins.rflags_read & flags:
+                    return False
+                if ins.mnemonic in (Mnemonic.CMP, Mnemonic.TEST, Mnemonic.SUB, Mnemonic.ADD, Mnemonic.INC,
+                                    Mnemonic.DEC, Mnemonic.XOR, Mnemonic.AND, Mnemonic.OR):
+                    flags &= ~ins.rflags_modified
+            used = _FAC.info(ins).used_registers()
+            for ur in used:
+                if ur.access in _RD and live.get(RegisterExt.full_register(ur.register), 0) & _byte_mask(ur.register):
                     return False
             if fc in (FlowControl.CALL, FlowControl.INDIRECT_CALL):
-                if live & _ARGR:
-                    return False
-                live -= _VOL
+                if not live.keys().isdisjoint(_CALL_ARGS):
+                    # These helpers have verified Win64 signatures. A name
+                    # alone cannot prove the inputs of an arbitrary callee.
+                    from il2cpp.initguard import is_class_initializer
+                    if lift is None or not ins.is_call_near:
+                        return False
+                    target = ins.near_branch_target
+                    if target in getattr(lift, 'rt_isinst', ()):
+                        if IReg.RCX in live or IReg.RDX in live:
+                            return False
+                    elif target not in getattr(lift, 'rt_exceptions', ()) and (
+                            IReg.RCX in live or not is_class_initializer(lift, target)):
+                        return False
+                for reg in _CALL_CLOBBERS:
+                    live.pop(reg, None)
+                flags = 0
                 continue
             if fc == FlowControl.RETURN:
-                if IReg.RAX in live:
+                if live.get(IReg.RAX, 0) & result or fp and IReg.ZMM0 in live:
                     return False
-                live = set()
+                live.clear()
+                flags = 0
                 break
-            for ur in info.used_registers():
-                if ur.access == OpAccess.WRITE and RegisterExt.is_gpr(ur.register) \
-                        and RegisterExt.size(ur.register) >= 4:
-                    live.discard(RegisterExt.full_register(ur.register))
-        if not live:
+            for ur in used:
+                if ur.access != OpAccess.WRITE:
+                    continue
+                reg = RegisterExt.full_register(ur.register)
+                if reg in live:
+                    live[reg] &= ~_byte_mask(ur.register)
+                    if not live[reg]:
+                        del live[reg]
+        if not live and not flags:
             continue
         t = b.term[0] if b.term else 'stop'
         if t in ('ret', 'abort'):
-            if t == 'ret' and IReg.RAX in live:
+            if t == 'ret' and (live.get(IReg.RAX, 0) & result or fp and IReg.ZMM0 in live):
                 return False
             continue
         if t == 'stop' or not b.succs:
+            # A registered Win64 tail receives no argument in RAX, R10 or
+            # R11. An indirect jump, unknown target or live input declines.
+            if lift is not None and t == 'stop' and b.insns:
+                if (b.insns[-1].is_jmp_short_or_near and
+                        live.keys() <= {IReg.RAX, IReg.R10, IReg.R11}):
+                    rows = lift.il.addr_candidates.get(b.insns[-1].near_branch_target)
+                    if rows and all(k in ('method', 'generic') for k, _ in rows):
+                        continue
+                if getattr(lift.meta, 'version', 0) == 31:
+                    unused = _virtual_tail_unused(b, skip)
+                    if unused and live.keys() <= unused:
+                        continue
             return False
         for s in b.succs:
-            work.append((s, frozenset(live)))
+            work.append((s, frozenset(live.items()), flags, 0))
     return True
 
 

@@ -2,11 +2,9 @@
 
 One precompiled alternation replaced two copies of a character loop
 (`dec/highlevel.py` `_mask_literals`, `dec/textpass.py` `_mask_line_spans`).
-`_oracle_mask` below is that old loop, kept as the differential oracle. It
-differs from the original in exactly one place: the original skipped two
-characters at a trailing backslash inside an unterminated literal and
-returned a mask one NUL longer than the line (0 lines of the r11 tree);
-the oracle clamps, because "same length" is the contract.
+`_oracle_mask` is the independent character loop. It clamps a trailing
+backslash to preserve offsets and ends // at a C# line terminator, since
+stub collection passes the complete source file to the scanner.
 """
 import random
 
@@ -33,8 +31,12 @@ def _oracle_mask(line, in_block_comment):
             in_block_comment = False
             continue
         if line.startswith('//', i):
-            out.append(NUL * (n - i))
-            break
+            end = i + 2
+            while end < n and line[end] not in '\r\n\x85\u2028\u2029':
+                end += 1
+            out.append(NUL * (end - i))
+            i = end
+            continue
         if line.startswith('/*', i):
             in_block_comment = True
             out.append(NUL * 2)
@@ -150,10 +152,11 @@ def test_resume_after_close_scans_the_rest_for_literals():
     assert st is False
 
 
-def test_newline_inside_a_comment_is_swallowed():
-    line = 'a // b\nc "d"'
+@pytest.mark.parametrize('newline', ['\n', '\r\n', '\r', '\x85', '\u2028', '\u2029'])
+def test_line_comments_do_not_hide_code_on_the_next_line(newline):
+    line = 'a // b' + newline + 'c "d"'
     masked, st = mask_literals(line, False)
-    assert masked == 'a ' + _blank(line[2:])
+    assert masked == 'a ' + _blank('// b') + newline + 'c ' + _blank('"d"')
     assert (masked, st) == _oracle_mask(line, False)
 
 

@@ -19,11 +19,12 @@ class FakeBin:
         self.offsets = {}
         self.qwords = {}
 
-    def va2off(self, va):
-        return self.offsets.get(va)
+    def va2off(self, va, width=1):
+        off = self.offsets.get(va)
+        return off if off is not None and off + width <= len(self.d) else None
 
-    def qword(self, va):
-        return self.qwords.get(va, 0)
+    def read_qword_array(self, va, count):
+        return [self.qwords.get(va + i * 8, 0) for i in range(count)]
 
 
 def setup(return_types, candidates=None):
@@ -146,7 +147,7 @@ def test_void_consensus_is_a_real_type_not_an_unknown():
 
 
 def test_unsupported_compound_return_class_declines_even_when_payload_matches():
-    function_pointer = (0x9000, 0x1A << 16)
+    function_pointer = (0x9000, 0x1B << 16)
     il = setup([function_pointer, function_pointer])
     assert il.shared_return_type(0x1234) is None
 

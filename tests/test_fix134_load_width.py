@@ -101,24 +101,24 @@ def test_generic_call_paren_survives_member_fold():
     assert out[4] == 'w = (obj2.name);'
 
 
-def test_oversized_temp_comment_drops_width_markers():
-    # fix 134f: the `var vN = 0; // <expr>` spill comment is opaque to
-    # textpass, so the lifter strips the marker itself
-    from il2cpp.lifter.state import _StateMixin
+def test_static_field_argument_keeps_call_parentheses_and_comment_spelling():
+    from il2cpp.dec.sugar import _SugarMixin
+    d = _SugarMixin()
+    d._static_field_name = lambda owner, offset: 'field' if owner == 'Demo' else None
+    blob = 'typeof(Demo).__static_fields'
+    source = ['return Lib.Find<T>(' + blob + ');', 'return get()(' + blob + ');',
+              '/* ' + blob, '(tmp).Method(); */ Use(' + blob + ');',
+              'Log(@"' + blob + '");', 'Use(' + blob + ' + 4 + index);']
+    assert d._member_fold(source) == ['return Lib.Find<T>(Demo.field);', 'return get()(Demo.field);',
+                                      source[2], '(tmp).Method(); */ Use(Demo.field);', *source[4:]]
 
-    class _L:
-        dry = False
 
-        def __init__(self):
-            self.lines = []
+def test_oversized_temp_preserves_expression_and_width_for_textpass():
+    from il2cpp import Lifter
 
-        def new_var(self):
-            return 'v9'
-
-        def emit(self, _a, text, _b):
-            self.lines.append(text)
-    lst = _L()
-    e = _StateMixin._mk(lst, '(__w_int)*(v50 + 0x18) + ' + 'a' * 240)
-    assert e.text == 'v9'
-    assert '__w_' not in lst.lines[0]
-    assert lst.lines[0].startswith('var v9 = 0; // *(v50 + 0x18) + aaa')
+    lift = Lifter.__new__(Lifter)
+    lift.var_n, lift.out = 9, []
+    text = '(__w_int)*(v50 + 0x18) + ' + 'a' * 240
+    e = lift._mk(text)
+    assert e.text == 't9'
+    assert lift.out == [(0, 'var t9 = ' + text + ';', None)]

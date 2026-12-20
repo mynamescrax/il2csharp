@@ -20,9 +20,7 @@ SENTINEL_TOKEN = 0x06000001
 
 def _build(version, name=b'Foo', return_type=SENTINEL_RT,
            token=SENTINEL_TOKEN):
-    """A minimal but real global-metadata.dat: header, one method row,
-    one string.  Every other table is present (per version) with size 0,
-    which is exactly what a v29 file's parser walks first."""
+    """A single method, its declaring type and image, and one string."""
     strings = name + b'\x00'
     tables = []
     off = 8
@@ -44,7 +42,9 @@ def _build(version, name=b'Foo', return_type=SENTINEL_RT,
     assert len(row) == mstride
 
     string_off = method_off + mstride
-    buf = bytearray(string_off + len(strings))
+    owner_off = string_off + len(strings)
+    image_off = owner_off + 88
+    buf = bytearray(image_off + 40)
     struct.pack_into('<I', buf, 0, 0xFAB11BAF)
     struct.pack_into('<i', buf, 4, version)
     for tname, toff in tables:
@@ -53,10 +53,17 @@ def _build(version, name=b'Foo', return_type=SENTINEL_RT,
             offset, size = method_off, mstride
         elif tname == 'string':
             offset, size = string_off, len(strings)
+        elif tname == 'typeDefinitions':
+            offset, size = owner_off, 88
+        elif tname == 'images':
+            offset, size = image_off, 40
         struct.pack_into('<i', buf, toff, offset)
         struct.pack_into('<i', buf, toff + 4, size)
     buf[method_off:method_off + mstride] = row
     buf[string_off:string_off + len(strings)] = strings
+    struct.pack_into('<16i8HII', buf, owner_off, 0, -1, 0, -1, -1, 0, -1, 1,
+                     -1, 0, *([-1] * 6), 1, *([0] * 7), 0, 0x02000001)
+    struct.pack_into('<10i', buf, image_off, 0, 0, 0, 1, -1, 0, -1, 1, -1, 0)
     return bytes(buf)
 
 
@@ -67,6 +74,7 @@ def test_method_table_return_type_parses(tmp_path, version):
 
     m = Metadata(str(path))
 
+    assert m.type_methods(m.typedefs[0]) == [0]
     assert len(m.methods) == 1
     md = m.methods[0]
     assert md.name == 'Foo'
@@ -91,6 +99,16 @@ def test_v31_row_carries_return_parameter_token(tmp_path):
     md = m.methods[0]
     assert (md.name, md.return_type, md.token) == (
         'Foo', SENTINEL_RT, SENTINEL_TOKEN)
-    strided = _build(31)
     # 36-byte stride: the string table sits right after the row.
-    assert len(strided) == 8 + 31 * 8 + 36 + len(b'Foo\x00')
+    assert m.toff('string') == m.toff('methods') + 36 == 8 + 31 * 8 + 36
+
+
+def test_method_without_a_declaring_type_is_rejected(tmp_path):
+    data = bytearray(_build(31))
+    for table in ('typeDefinitions', 'images'):
+        col = [name for name, _ in HEADER_TABLES].index(table)
+        struct.pack_into('<ii', data, 8 + 8 * col, 0, 0)
+    path = tmp_path / 'global-metadata.dat'
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match='method ownership'):
+        Metadata(path)

@@ -1,6 +1,7 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.arm64 import is_arm64_binary
-from il2cpp.binary import ELF, load_binary
+import json
+from pathlib import Path
+from il2cpp.binary import body_backend_error, load_binary
 from il2cpp.emitter import Emitter
 from il2cpp.headers import HeaderEmitter
 from il2cpp.metadata import Metadata
@@ -27,15 +28,6 @@ def find_game_files(path=None, *, metadata=None, binary=None):
             raise ValueError('multiple %s files found; select one with %s: %s' % (
                 label, flag, ', '.join(paths)))
         return paths[0] if paths else None
-
-    def scan(root, names):
-        found = []
-        for directory, dirs, files in os.walk(root):
-            dirs.sort()
-            for name in sorted(files):
-                if name.casefold() in names:
-                    found.append(os.path.join(directory, name))
-        return found
 
     gmd, bp = explicit(metadata, 'metadata'), explicit(binary, 'binary')
     root = None
@@ -64,11 +56,16 @@ def find_game_files(path=None, *, metadata=None, binary=None):
                 root = os.path.dirname(data_dir)
     if root is None:
         return gmd, bp
-    if gmd is None:
-        gmd = pick(scan(root, {'global-metadata.dat'}), 'metadata', '--metadata')
-    if bp is None:
-        bp = pick(scan(root, {'gameassembly.dll', 'libil2cpp.so'}), 'binary', '--binary')
-    return gmd, bp
+    metadata_files, binaries = [], []
+    for directory, _, files in os.walk(root):
+        for name in files:
+            lower = name.casefold()
+            if not gmd and lower == 'global-metadata.dat':
+                metadata_files.append(os.path.join(directory, name))
+            elif not bp and lower in ('gameassembly.dll', 'libil2cpp.so'):
+                binaries.append(os.path.join(directory, name))
+    return (gmd or pick(metadata_files, 'metadata', '--metadata'),
+            bp or pick(binaries, 'binary', '--binary'))
 
 
 # -- assembly emission ---------------------------------------------------
@@ -77,33 +74,22 @@ _W = {}
 
 
 def _load_runtime(gmd, bp, verbose):
-    """Read metadata + binary and resolve every method's native address.
-
-    Mirrors the phase `main` runs before the image loop, factored out
-    because a parallel build repeats it once per worker process. It keeps
-    that phase whole: a worker that loaded less than the serial build would
-    silently emit fewer bodies.
-    """
+    """Load the same runtime for workers and offline validation."""
     meta = Metadata(gmd)
     bin_ = load_binary(bp)
     if bin_ is None:
         raise ValueError('unsupported binary format')
+    return meta, _resolve_runtime(meta, bin_, verbose)
+
+
+def _resolve_runtime(meta, bin_, verbose):
     il = Il2Cpp(meta, bin_)
     il.verbose = verbose
     il.assign_images()
-    try:
-        il.find_registrations()
-    except RuntimeError:
-        # The Android loader assumes a different registration struct shape
-        # and lands on a silently wrong registration for a PE; same gate as
-        # `main`.
-        if not isinstance(bin_, ELF):
-            raise
-        il.find_registrations_android()
-    il.load_function_bounds()
+    il.find_registrations()
     il.resolve_method_addrs()
-    il._mod_ptr_cache.clear()  # free raw pointer arrays
-    return meta, il
+    getattr(il, '_mod_ptr_cache', {}).clear()
+    return il
 
 
 def _worker_init(gmd, bp, out_dir, asm_comments, with_bodies, max_methods,
@@ -111,37 +97,12 @@ def _worker_init(gmd, bp, out_dir, asm_comments, with_bodies, max_methods,
     """One runtime and one Emitter per worker process, reused for every
     image that process is handed (the load costs ~4 s, an image ~12 s)."""
     meta, il = _load_runtime(gmd, bp, verbose)
+    _W.clear()
     _W['meta'] = meta
     _W['em'] = Emitter(il, out_dir, asm_comments=asm_comments,
                        with_bodies=with_bodies, max_methods=max_methods,
                        verbose=verbose, type_filter=type_filter,
                        publicize=publicize, raw_addr=raw_addr)
-
-
-def _worker_emit(image_name):
-    """Emit one image and report per-image deltas.
-
-    Deltas, not totals: the parent's running totals are then the serial
-    ones, so `--workers N` prints the same log as `--workers 1`.
-    """
-    em, meta = _W['em'], _W['meta']
-    img = next((i for i in meta.images if i.name == image_name), None)
-    if img is None:
-        return {'files': 0, 'lifted': 0, 'failed': 0, 'fallbacks': 0,
-                'emit_failed': 0, 'lifter': em.lifter is not None,
-                'error': 'image not found in metadata'}
-    before = (em.lifted, em.failed, em.fallbacks, em.emit_failed)
-    error = None
-    try:
-        files = em.write_assembly_split(img)
-    except Exception as ex:
-        files, error = 0, '%s: %s' % (type(ex).__name__, ex)
-    after = (em.lifted, em.failed, em.fallbacks, em.emit_failed)
-    return {'files': files, 'lifted': after[0] - before[0],
-            'failed': after[1] - before[1],
-            'fallbacks': after[2] - before[2],
-            'emit_failed': after[3] - before[3],
-            'lifter': em.lifter is not None, 'error': error}
 
 
 def _auto_workers():
@@ -158,7 +119,7 @@ def _auto_workers():
     return max(1, min(8, (os.cpu_count() or 2) // 2))
 
 
-def _worker_count(args, images):
+def _worker_count(args):
     """Resolve --workers, declining the combinations that cannot hold."""
     if args.workers < 0:
         return 0, '--workers must be >= 0'
@@ -176,30 +137,6 @@ def _worker_count(args, images):
         # live in another process, so a pool would write the empty dict.
         return 1, '--bodies is collected parent-side; running --workers 1'
     return workers, None
-
-
-def _weighted_order(images, meta):
-    """Submission order for the pool: heaviest image first.
-
-    The executor hands queued work to workers in submission order, so the
-    image submitted last sets the tail. Counting native methods per image
-    (`MethodDef.image` is filled by the parent's `assign_images`) is the
-    cheap predictor of emit cost; ties keep metadata order because the
-    sort is stable, and a caller without a metadata table gets that order
-    unchanged.
-    """
-    if meta is None or not images:
-        return list(images)
-    try:
-        counts = {}
-        for m in meta.methods:
-            if m.addr and m.image >= 0:
-                counts[m.image] = counts.get(m.image, 0) + 1
-        index = {img.name: i for i, img in enumerate(meta.images)}
-        return sorted(images,
-                      key=lambda img: -counts.get(index.get(img.name, -1), 0))
-    except (AttributeError, TypeError):
-        return list(images)
 
 
 # Chunked pool: a worker is handed a contiguous slice of one image's file
@@ -249,9 +186,9 @@ def _worker_emit_chunk(image_name, lo, hi, expect):
     plan = plans.get(image_name)
     if plan is None:
         plan = plans[image_name] = em._plan_top_files(img)
-    if len(plan) != expect:
-        res['error'] = 'file plan mismatch: worker %d files, parent %d' % (
-            len(plan), expect)
+    if len(plan) != expect or not 0 <= lo < hi <= expect:
+        res['error'] = 'file plan mismatch: worker %d files, parent %d, range [%d, %d)' % (
+            len(plan), expect, lo, hi)
         return res
     before = (em.lifted, em.failed, em.fallbacks, em.emit_failed)
     subs = set()
@@ -288,21 +225,16 @@ def _emit_pool_by_chunk(images, em, args, gmd, bp, workers, quiet, t0):
                 args.max_methods, args.verbose, args.types,
                 getattr(args, 'publicize', False),
                 getattr(args, 'raw_addr', False))
-    plans = {}
-    total_w = 0
-    for img in images:
-        plan = em._plan_top_files(img)
-        ws = [em._top_weight(td) for td, _base in plan]
-        plans[img.name] = (plan, ws)
-        total_w += sum(ws)
+    weights = {img.name: [em._top_weight(td) for td, _ in em._plan_top_files(img)] for img in images}
+    total_w = sum(map(sum, weights.values()))
     target = max(_MIN_CHUNK_WEIGHT, total_w // (workers * _CHUNKS_PER_WORKER))
     jobs = []
     ranges = {}
     for idx, img in enumerate(images):
-        plan, ws = plans[img.name]
+        ws = weights.pop(img.name)
         ranges[img.name] = _chunk_ranges(ws, target)
         for k, (lo, hi) in enumerate(ranges[img.name]):
-            jobs.append((-sum(ws[lo:hi]), idx, k, img.name, lo, hi, len(plan)))
+            jobs.append((-sum(ws[lo:hi]), idx, k, img.name, lo, hi, len(ws)))
     jobs.sort()         # heaviest slice first; ties keep image/slice order
     if not quiet:
         print('workers: %d processes | %d images | %d slices' % (
@@ -320,7 +252,7 @@ def _emit_pool_by_chunk(images, em, args, gmd, bp, workers, quiet, t0):
             error = None
             for k in range(len(ranges[img.name])):
                 try:
-                    r = futures[(img.name, k)].result()
+                    r = futures.pop((img.name, k)).result()
                 except Exception as ex:
                     error = error or '%s: %s' % (type(ex).__name__, ex)
                     continue
@@ -355,52 +287,7 @@ def _emit_pool_by_chunk(images, em, args, gmd, bp, workers, quiet, t0):
     return total
 
 
-def _emit_pool_by_image(images, em, args, gmd, bp, workers, quiet, t0):
-    """Whole images across worker processes (heaviest image first).
-
-    The pre-chunking schedule, kept for an emitter that cannot plan its
-    files (no `_plan_top_files`); the Emitter itself takes the chunked
-    path below."""
-    from concurrent.futures import ProcessPoolExecutor
-    initargs = (gmd, bp, args.out, args.asm, not args.decls_only,
-                args.max_methods, args.verbose, args.types,
-                getattr(args, 'publicize', False),
-                getattr(args, 'raw_addr', False))
-    # say the width before the pool exists: a run killed part-way (a machine
-    # under memory pressure will kill the parent, not a worker) otherwise
-    # leaves a log that never mentions how wide it got
-    if not quiet:
-        print('workers: %d processes | %d images' % (workers, len(images)),
-              flush=True)
-    total = {'files': 0, 'lifted': 0, 'failed': 0, 'fallbacks': 0,
-             'emit_failed': 0, 'lifter': True, 'errors': []}
-    # heaviest first: the tail is the last image handed to a worker
-    scheduled = _weighted_order(images, getattr(em, 'meta', None))
-    with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init,
-                             initargs=initargs) as pool:
-        futures = {img.name: pool.submit(_worker_emit, img.name)
-                   for img in scheduled}
-        for img in images:          # report in metadata order, like serial
-            r = futures[img.name].result()
-            if r['error']:
-                total['errors'].append('%s: %s' % (img.name, r['error']))
-            total['files'] += r['files']
-            total['lifted'] += r['lifted']
-            total['failed'] += r['failed']
-            total['fallbacks'] += r['fallbacks']
-            total['emit_failed'] += r['emit_failed']
-            total['lifter'] = total['lifter'] and r['lifter']
-            if not quiet:
-                print('  %-52s %5d types  (%d bodies, %d failed)' % (
-                    img.name, r['files'], total['lifted'], total['failed']),
-                    flush=True)
-    if not quiet:
-        print('workers: %d processes | wall %d ms' % (workers, time_ms() - t0),
-              flush=True)
-    return total
-
-
-def _emit_assemblies(images, em, args, gmd, bp):
+def _emit_assemblies(images, em, args, gmd, bp, *, schedule=None):
     """Emit every image, serially or across worker processes.
 
     An image owns its output directory, its `__SharedBodyStubs.cs` and its
@@ -408,7 +295,7 @@ def _emit_assemblies(images, em, args, gmd, bp):
     depend on the schedule. Returns the serial counters either way.
     """
     quiet = getattr(args, 'quiet', False)
-    workers, note = _worker_count(args, images)
+    workers, note = schedule or _worker_count(args)
     if note and not quiet:
         print('note: ' + note)
     t0 = time_ms()
@@ -426,9 +313,60 @@ def _emit_assemblies(images, em, args, gmd, bp):
                 'failed': em.failed, 'fallbacks': em.fallbacks,
                 'emit_failed': em.emit_failed, 'lifter': em.lifter is not None,
                 'errors': []}
-    if hasattr(em, '_plan_top_files'):
-        return _emit_pool_by_chunk(images, em, args, gmd, bp, workers, quiet, t0)
-    return _emit_pool_by_image(images, em, args, gmd, bp, workers, quiet, t0)
+    return _emit_pool_by_chunk(images, em, args, gmd, bp, workers, quiet, t0)
+
+
+def select_images(images, only):
+    if only is None:
+        return images
+    terms = {s.strip().casefold() for s in only.split(',') if s.strip()}
+    selected, matched = [], set()
+    for img in images:
+        hits = {t for t in terms if t in img.name.casefold()}
+        if hits:
+            selected.append(img)
+            matched.update(hits)
+    if not selected or terms - matched:
+        raise ValueError('--only matched no assembly: ' + (', '.join(sorted(terms - matched)) or only))
+    return selected
+
+
+def _check_outputs(args, em, images, gmd, bp):
+    """Reserve each assembly subtree and check standalone files before any write."""
+    out = Path(args.out).resolve()
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ValueError('choose a new or empty output directory: %s' % out)
+    directories = {out / em._asm_paths(img)[0] for img in images}
+    if len(directories) != len(images):
+        raise ValueError('duplicate assembly output directory')
+    paths = [out / 'script.json', out / 'stringliteral.json']
+    if args.emit_h:
+        paths.append(out / 'il2cpp.h')
+    bodies = None
+    if args.bodies:
+        requested = Path(args.bodies)
+        bodies = (out / requested).resolve()
+        if not requested.is_absolute() and (requested.anchor or not bodies.is_relative_to(out)):
+            raise ValueError('relative --bodies path must stay under the output directory')
+        paths.append(out / requested)
+    if args.manifest:
+        paths.append(Path(args.manifest))
+    seen = [Path(gmd).resolve(), Path(bp).resolve()]
+    for requested in paths:
+        if requested.is_symlink() or requested.exists():
+            raise ValueError('output file already exists: %s' % requested)
+        path = requested.resolve()
+        if (path == out or path in out.parents or path in directories or
+                directories.intersection(path.parents) or
+                any(parent.is_file() for parent in path.parents)):
+            raise ValueError('invalid or reserved output path: %s' % path)
+        for other in seen:
+            if path == other or path in other.parents or other in path.parents:
+                raise ValueError('output path conflicts with %s: %s' % (other, path))
+        seen.append(path)
+    if args.types is not None and (not args.types or not any(em._plan_top_files(img) for img in images)):
+        raise ValueError('--types matched no type: %s' % args.types)
+    return str(bodies) if bodies else None
 
 
 def main(argv):
@@ -441,7 +379,7 @@ def main(argv):
                     help='decompile a built-in synthetic x64 sample (no game needed)')
     ap.add_argument('--metadata', help='explicit global-metadata.dat path (renamed files supported)')
     ap.add_argument('--binary', help='explicit GameAssembly.dll / libil2cpp.so path')
-    ap.add_argument('-o', '--out', help='output directory (default: il2csharp_out, '
+    ap.add_argument('-o', '--out', help='new or empty output directory (default: il2csharp_out, '
                     'or il2csharp_out_demo for --demo)')
     ap.add_argument('--only', default=None, help='comma-separated assembly name filters (substring match)')
     ap.add_argument('--types', default=None, help='case-insensitive full type-name substring; nested matches retain the owner file')
@@ -469,16 +407,25 @@ def main(argv):
     ap.add_argument('--json', action='store_true',
                     help='print a one-line JSON summary on stdout')
     ap.add_argument('--manifest', metavar='FILE',
-                    help='write the same JSON summary to FILE')
+                    help='write the same JSON summary to a new file')
     ap.add_argument('--bodies', nargs='?', const='bodies.json', metavar='FILE',
-                    help='write address-keyed C# bodies for Sunshine --rival '
+                    help='write address-keyed C# bodies to a new file for Sunshine --rival '
                          '(default: <out>/bodies.json)')
     args = ap.parse_args(argv[1:])
+    args.quiet = args.quiet or args.json
+    if args.bodies == '' or args.manifest == '':
+        ap.error('--bodies and --manifest require nonempty filenames')
 
     if args.max_methods is not None and args.max_methods < 0:
         ap.error('--max-methods must be nonnegative')
     if args.workers < 0:
         ap.error('--workers must be >= 0 (0 picks half the cores, max 8)')
+    if args.probe and (args.asm or args.bodies or args.emit_h):
+        ap.error('--probe cannot emit --asm, --bodies or --emit-h')
+    if args.decls_only and (args.asm or args.bodies):
+        ap.error('--asm and --bodies require body lifting')
+    if args.types is not None:
+        args.types = args.types.strip()
     if args.out is None:
         args.out = 'il2csharp_out_demo' if args.demo else 'il2csharp_out'
     if args.demo:
@@ -498,14 +445,16 @@ def main(argv):
 
 
 def _run(args):
+    def error(*parts):
+        print('error:', *parts, file=sys.stderr if args.json else sys.stdout)
+        return 1
+
     try:
         gmd, bp = find_game_files(args.target, metadata=args.metadata, binary=args.binary)
     except (OSError, ValueError) as ex:
-        print('error:', ex)
-        return 1
+        return error(ex)
     if not gmd:
-        print('error: could not locate global-metadata.dat under', args.target)
-        return 1
+        return error('could not locate global-metadata.dat under', args.target)
     def say(*parts):
         if not args.quiet:
             print(*parts)
@@ -514,94 +463,83 @@ def _run(args):
     try:
         meta = Metadata(gmd)
     except (OSError, ValueError, struct.error) as ex:
-        print('error: could not read metadata:', ex)
-        return 1
+        return error('could not read metadata:', ex)
     say('metadata v%d | %d types | %d methods | %d images | %d string literals' % (
         meta.version, len(meta.typedefs), len(meta.methods), len(meta.images),
         len(meta.string_literals)))
     if not bp:
-        print('error: no binary found (need GameAssembly.dll / libil2cpp.so)')
-        return 1
+        return error('no binary found (need GameAssembly.dll / libil2cpp.so)')
     try:
         bin_ = load_binary(bp)
     except (OSError, ValueError, struct.error) as ex:
-        print('error: could not read binary:', ex)
-        return 1
+        return error('could not read binary:', ex)
     if bin_ is None:
-        print('error: unsupported binary format')
-        return 1
+        return error('unsupported binary format')
+    if not (args.probe or args.decls_only):
+        reason = body_backend_error(bin_)
+        if reason:
+            return error('%s; use --decls-only or --probe' % reason)
     say('binary loaded: %d sections, %d exports%s' % (len(bin_.sections), len(bin_.exports), (' | relocs: %d' % bin_.reloc_applied) if getattr(bin_, 'reloc_applied', 0) else ''))
-    il = Il2Cpp(meta, bin_)
-    il.verbose = args.verbose
     t0 = time_ms()
     try:
-        il.assign_images()
-        try:
-            il.find_registrations()
-        except RuntimeError:
-            # The Android loader assumes a different registration struct
-            # shape. Probed on the x64 PE it does not fail: it lands on a
-            # code_reg_va 0x10 off the classic answer with the same module
-            # count and the same resolved method coverage, so trying it on
-            # a PE trades a clean error for a silently wrong registration.
-            if not isinstance(bin_, ELF):
-                raise
-            il.find_registrations_android()
-        il.load_function_bounds()
-        il.resolve_method_addrs()
+        il = _resolve_runtime(meta, bin_, args.verbose)
     except (OSError, ValueError, IndexError, KeyError, struct.error,
             RuntimeError) as ex:
-        print('error: could not read code/metadata registrations:', ex)
-        return 1
-    getattr(il, '_mod_ptr_cache', {}).clear()  # free raw pointer arrays
+        return error('could not read code/metadata registrations:', ex)
     n_addr = sum(1 for m in meta.methods if m.addr)
     say('registrations ok | %d/%d methods have native code | %d ms' % (
         n_addr, len(meta.methods), time_ms() - t0))
 
-    if args.probe:
-        for name, mod in sorted(il.modules.items()):
-            print('  %-50s methods=%d' % (name, mod.method_pointer_count))
-        return 0
+    try:
+        if args.probe:
+            modules = {name: mod.method_pointer_count for name, mod in sorted(il.modules.items())}
+            summary = dict(metadata_version=meta.version, types=len(meta.typedefs),
+                           methods=len(meta.methods), native_methods=n_addr, modules=modules)
+            _write_summary(args, summary, say)
+            if not args.json:
+                for name, count in modules.items():
+                    print('  %-50s methods=%d' % (name, count))
+            return 0
+        return _write_outputs(args, il, gmd, bp, say)
+    except (OSError, ValueError) as ex:
+        return error(ex)
 
-    if not args.decls_only:
-        if is_arm64_binary(bin_) and not HAVE_CAPSTONE:
-            say('warning: Capstone not installed; ARM64 bodies disabled (pip install capstone)')
-        elif not is_arm64_binary(bin_) and not HAVE_ICED:
-            say('warning: iced-x86 not installed; x64 bodies disabled (pip install iced-x86)')
 
-    only = [t.strip().lower() for t in args.only.split(',')] if args.only else None
-    images = [img for img in meta.images
-              if not only or any(t in img.name.lower() for t in only)]
-    if only and not images:
-        print('error: --only matched no assembly:', args.only)
-        return 1
+def _write_summary(args, summary, say):
+    if args.manifest:
+        os.makedirs(os.path.dirname(os.path.abspath(args.manifest)) or '.', exist_ok=True)
+        with open(args.manifest, 'x', encoding='utf-8') as fh:
+            json.dump(summary, fh, indent=1)
+        say('manifest:', os.path.abspath(args.manifest))
+    if args.json:
+        print(json.dumps(summary, separators=(',', ':')))
 
+
+def _write_outputs(args, il, gmd, bp, say):
+    images = select_images(il.meta.images, args.only)
+    schedule = _worker_count(args)
+    # the parent keeps an Emitter for the two whole-tree files; with a pool
+    # running it needs no Lifter of its own
+    em = Emitter(il, args.out, asm_comments=args.asm,
+                 with_bodies=not args.decls_only and schedule[0] == 1,
+                 max_methods=args.max_methods, verbose=args.verbose,
+                 type_filter=args.types, publicize=args.publicize,
+                 raw_addr=args.raw_addr, collect_bodies=bool(args.bodies))
+    bodies_path = _check_outputs(args, em, images, gmd, bp)
     os.makedirs(args.out, exist_ok=True)
     if args.emit_h:
         t0 = time_ms()
         hpath = os.path.join(args.out, 'il2cpp.h')
         n_types = HeaderEmitter(il, hpath).write()
         say('il2cpp.h: %d types in %d ms -> %s' % (n_types, time_ms() - t0, hpath))
-    workers, _note = _worker_count(args, images)
-    # the parent keeps an Emitter for the two whole-tree files; with a pool
-    # running it needs no Lifter of its own
-    em = Emitter(il, args.out, asm_comments=args.asm,
-                 with_bodies=not args.decls_only and workers == 1,
-                 max_methods=args.max_methods, verbose=args.verbose,
-                 type_filter=args.types, publicize=args.publicize,
-                 raw_addr=args.raw_addr)
     t0 = time_ms()
-    stats = _emit_assemblies(images, em, args, gmd, bp)
+    stats = _emit_assemblies(images, em, args, gmd, bp, schedule=schedule)
     em.write_script_json(os.path.join(args.out, 'script.json'))
     em.write_string_literals(os.path.join(args.out, 'stringliteral.json'))
     for err in stats['errors']:
-        print('error:', err)
-    bodies_path = None
-    if args.bodies:
-        bodies_path = args.bodies if os.path.isabs(args.bodies) else os.path.join(args.out, args.bodies)
-        parent = os.path.dirname(os.path.abspath(bodies_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
+        print('error:', err, file=sys.stderr if args.json else sys.stdout)
+    if bodies_path:
+        os.makedirs(os.path.dirname(bodies_path), exist_ok=True)
         em.write_bodies(bodies_path)
         say('bodies: %d -> %s' % (len(em.bodies), bodies_path))
     elapsed = time_ms() - t0
@@ -615,19 +553,15 @@ def _run(args):
         'ms': elapsed,
         'bodies': os.path.abspath(bodies_path) if bodies_path else None,
     }
-    if args.manifest:
-        import json
-        os.makedirs(os.path.dirname(os.path.abspath(args.manifest)) or '.', exist_ok=True)
-        with open(args.manifest, 'w', encoding='utf-8') as fh:
-            json.dump(summary, fh, indent=1)
-        say('manifest:', os.path.abspath(args.manifest))
+    if getattr(em, 'body_conflicts', None):
+        summary['ambiguous_bodies'] = len(em.body_conflicts)
+    if stats['errors']:
+        summary['errors'] = stats['errors']
     say('done: %d type files in %d ms | bodies lifted: %d, failed: %d | '
         'structured fallbacks: %d, type emit failures: %d' % (
         stats['files'], elapsed, stats['lifted'], stats['failed'],
         stats['fallbacks'], stats['emit_failed']))
-    if args.json:
-        import json
-        print(json.dumps(summary, separators=(',', ':')))
+    _write_summary(args, summary, say)
     failed = bool(stats['failed'] or stats['emit_failed'] or stats['errors'])
     if args.strict and not args.decls_only:
         failed = failed or bool(stats['fallbacks']) or not stats['lifter']
@@ -636,7 +570,7 @@ def _run(args):
 
 def time_ms():
     import time
-    return int(time.time() * 1000)
+    return time.monotonic_ns() // 1_000_000
 
 if __name__ == '__main__':
     sys.exit(main(sys.argv))

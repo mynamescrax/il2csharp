@@ -12,7 +12,7 @@ from il2cpp.sret_copy import _own_field
 from il2cpp.text import reg_name,sdisp
 
 if HAVE_ICED:
-    from iced_x86 import Mnemonic as M,OpKind as K,Register as R,RegisterExt
+    from iced_x86 import Mnemonic as M, OpKind as K, Register as R
     _SAVED={R.RBX,R.RSI,R.RDI,R.R12,R.R13,R.R14,R.R15}
 
 

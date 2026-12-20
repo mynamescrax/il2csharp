@@ -17,6 +17,13 @@ def test_parameter_view_reserves_future_names_and_preserves_raw_rows():
     assert [p.name for p in rows] == names
 
 
+def test_single_parameter_cannot_reuse_the_return_buffer_name():
+    row = ParamDef('__ret', 123, 42)
+    view = source_params(SimpleNamespace(method_params=lambda _: [row]), None)
+    assert view[0].name == 'arg1' and row.name == '__ret'
+    assert (view[0].token, view[0].type) == (123, 42)
+
+
 def test_register_and_stack_discards_compile_as_distinct_values(tmp_path, monkeypatch):
     image, owner, field, methods = demo.TYPES[0]
     # eax = fifth stack argument - edx + ecx. The third/fourth argument

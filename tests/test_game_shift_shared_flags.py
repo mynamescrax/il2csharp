@@ -133,8 +133,7 @@ def test_fps_conversion_declines_changed_receiver_or_copy(shift_runtime):
     meta,il=shift_runtime; md=meta.methods[25284]; lift=Lifter(il); dec=Decompiler(lift)
     dec.eh=il.eh_regions(md.addr); seq,skip=dec._decode(md)
     dec.entry_ip=md.addr; dec.last_ip=seq[-1].next_ip
-    dec._flat_insns=seq; dec._flat_ip_idx={i.ip:j for j,i in enumerate(seq)}
-    blocks,_=dec._make_blocks(seq,skip,dec._scan_jump_table_leaders(seq))
+    blocks,_=dec._make_blocks(seq,skip,dec._scan_jump_table_leaders())
     frame=fixed_frame(lift,md,blocks,set(),immediate=True)
     assert frame==(0x79,0xc0,0xd8)
     key=0x1806e0122; plan=conversion_uses(lift,blocks,frame)[key]
@@ -638,8 +637,7 @@ def test_inventory_curve_join_rejects_incomplete_edge(shift_runtime,site,code):
     d.entry_ip=md.addr; d.last_ip=insns[-1].next_ip
     # Include the native switch targets: without those block boundaries
     # the epilogue appears to fall through into an unrelated switch case.
-    d._flat_insns=insns; d._flat_ip_idx={i.ip:j for j,i in enumerate(insns)}
-    blocks,_=d._make_blocks(insns,skip,d._scan_jump_table_leaders(insns)); l._blocks=blocks
+    blocks,_=d._make_blocks(insns,skip,d._scan_jump_table_leaders()); l._blocks=blocks
     frame=probed_frame(l,md,blocks,set()); assert frame==(0x100,0x2878)
     td=meta.typedefs[md.declaring]
     arms,consumed=joined_updates(l,md,td,blocks,frame)
@@ -661,8 +659,7 @@ def test_inventory_active_gas_rejects_bad_spill_and_stack_callback(shift_runtime
     meta,il=shift_runtime; md=meta.methods[25657]; l=Lifter(il); d=Decompiler(l)
     d.eh=il.eh_regions(md.addr); seq,skip=d._decode(md)
     d.entry_ip=md.addr; d.last_ip=seq[-1].next_ip
-    d._flat_insns=seq; d._flat_ip_idx={i.ip:j for j,i in enumerate(seq)}
-    blocks,_=d._make_blocks(seq,skip,d._scan_jump_table_leaders(seq)); l._blocks=blocks
+    blocks,_=d._make_blocks(seq,skip,d._scan_jump_table_leaders()); l._blocks=blocks
     td=meta.typedefs[md.declaring]; frame=probed_frame(l,md,blocks,set()); arms,_=joined_updates(l,md,td,blocks,frame)
     key=0x1806fd8d1; plans,loads=prefixes_before_join(l,md,td,blocks,frame,arms); plan=plans[key]
     assert 0x1806fd8b7 in loads

@@ -1,10 +1,10 @@
 from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.binary import ELF
+from il2cpp.binary import ELF, PE
 from il2cpp.lifter import Lifter
 
 def is_arm64_binary(bin_):
-    """True for ARM64 ELFs (Android libil2cpp.so, e_machine 183)."""
-    return isinstance(bin_, ELF) and getattr(bin_, 'e_machine', 0) == 183
+    return ((isinstance(bin_, ELF) and getattr(bin_, 'e_machine', 0) == 183) or
+            (isinstance(bin_, PE) and getattr(bin_, 'machine', 0) == 0xaa64))
 
 
 class AInsn:
@@ -35,9 +35,7 @@ class AInsn:
 
 
 class Arm64Lifter(Lifter):
-    """ARM64 bodies. Scaffold milestone: capstone decode + linear
-    asm-comment lift; Arm64Decompiler drives real-CFG structured lifts
-    next, then per-mnemonic symbolic execution replaces the comments."""
+    """Optional disassembly adapter. The CLI has no symbolic ARM64 backend."""
 
     def __init__(self, il2, asm_comments=False):
         self.il = il2
@@ -47,26 +45,10 @@ class Arm64Lifter(Lifter):
         self.dry = False
         self._cur_ip = 0
         self._copying = False
-        self._init_runtime_ids_arm64()
-
-    def _init_runtime_ids_arm64(self):
-        self.rt_init_meta = None
-        b = self.bin
-        self.rt_value_box = next(
-            (va for va, nm in b.exports.items() if nm == 'il2cpp_value_box'), None)
 
     # AAPCS64 argument slots (x0-x7; the sret hidden PtrOut in x8 is
     # modelled when call semantics land)
     ARG_REGS64 = ['X%d' % i for i in range(8)]
-
-    def _setup_entry(self, m, td):
-        # scaffold: shared per-method state only; register binding lands
-        # with the symbolic-execution milestone
-        self._var_types = {}
-        self._type_hints = {}
-        self._gp_blocked = set()
-        self._last_tabread = None
-        self.hidden_method_info = m.generic_container != -1
 
     def _decode_method(self, m):
         """Capstone AArch64 decode of [m.addr, next_method_start)."""
@@ -80,9 +62,7 @@ class Arm64Lifter(Lifter):
                 nxt = self.il.next_method_start(va)
             except Exception:
                 nxt = None
-        hard = va + 0x40000
-        bound = min(nxt or hard, hard)
-        end = min(bound, va + 0x10000)
+        end = min(nxt or va + 0x10000, va + 0x10000)
         code = b.read(va, end - va)
         if not code:
             return []
@@ -91,8 +71,6 @@ class Arm64Lifter(Lifter):
         out = []
         for ins in cs.disasm(code, va):
             out.append(self._a_insn(ins, FlowControl, OpKind, CS_OP_IMM))
-            if len(out) >= 20000:
-                break
         return out
 
     @staticmethod

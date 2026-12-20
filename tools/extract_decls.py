@@ -13,6 +13,7 @@ silently skips is dishonest.
 """
 import argparse
 import os
+from pathlib import Path
 import re
 import sys
 
@@ -458,14 +459,14 @@ class Extractor:
 def extract_tree(root, assembly):
     ex = Extractor()
     nfiles = 0
-    for dirpath, _, files in os.walk(root):
-        for f in files:
+    for dirpath, dirs, files in os.walk(root):
+        dirs.sort()
+        for f in sorted(files):
             if not f.endswith(".cs"):
                 continue
             if f == "__SharedBodyStubs.cs":
                 continue
-            p = os.path.join(dirpath, f)
-            src = open(p, "rb").read()
+            src = (Path(dirpath) / f).read_bytes()
             tree = ex.parser.parse(src)
             ex.walk(src, tree.root_node, "", [])
             nfiles += 1
@@ -482,9 +483,11 @@ def main():
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     lines, nfiles, nskip = extract_tree(args.tree, args.assembly)
+    if not nfiles:
+        ap.error("no C# source files in the requested tree")
     text = "\n".join(lines) + "\n"
     if args.out:
-        with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+        with open(args.out, "x", encoding="utf-8", newline="\n") as f:
             f.write(text)
     else:
         sys.stdout.write(text)

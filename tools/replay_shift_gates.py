@@ -17,8 +17,14 @@ import tempfile
 import time
 import zipfile
 
-from check_shift_methods import digest,serial
-from compare_shift_sample import BINARY,METADATA,_sha
+if __package__:
+    from .check_shift_methods import BINARY, METADATA, serial
+    from .compare_shift_sample import _sha
+    from .corpus_common import replacement_text, sha256
+else:
+    from check_shift_methods import BINARY, METADATA, serial
+    from compare_shift_sample import _sha
+    from corpus_common import replacement_text, sha256
 
 
 def gates(text):
@@ -54,9 +60,9 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--source',required=True);ap.add_argument('--gates-at',default='HEAD');ap.add_argument('--selection',type=Path,required=True)
     ap.add_argument('--minutes',type=float,help='time budget, checked between tests');ap.add_argument('--fresh',action='store_true');args=ap.parse_args()
     paths=[os.environ.get('IL2CSHARP_'+v) for v in ('BINARY','METADATA')]
-    if not all(paths) or [digest(Path(x)) for x in paths]!=[BINARY,METADATA]:ap.error('set IL2CSHARP_BINARY and IL2CSHARP_METADATA to the matching second Shift pair')
+    if not all(paths) or [sha256(x) for x in paths]!=[BINARY,METADATA]:ap.error('set IL2CSHARP_BINARY and IL2CSHARP_METADATA to the matching second Shift pair')
     rows=gates(args.selection.read_text('utf8'));root=Path(__file__).resolve().parents[1];source=_sha(root,args.source);tests=_sha(root,args.gates_at)
-    identity=digest(args.selection);out=root/'work'/'shift_gate_replays'/(source[:12]+'-'+tests[:12]+'-'+identity[:10]);out.mkdir(parents=True,exist_ok=True);report=out/'summary.json'
+    identity=sha256(args.selection);out=root/'work'/'shift_gate_replays'/(source[:12]+'-'+tests[:12]+'-'+identity[:10]);out.mkdir(parents=True,exist_ok=True);report=out/'summary.json'
     with serial(root/'work'/'shift_method_checks'), tempfile.TemporaryDirectory(prefix='replay-',dir=out) as tmp:
         t=Path(tmp);archive(root,source,['il2cpp','il2csharp.py','tools','pytest.ini'],t);archive(root,tests,['tests'],t)
         env=dict(os.environ,PYTHONHASHSEED='0',PYTHONPATH=str(t),PYTEST_ADDOPTS='',DOTNET_ADD_GLOBAL_TOOLS_TO_PATH='false',DOTNET_PROCESSOR_COUNT='1',MSBUILDDISABLENODEREUSE='1',UseSharedCompilation='false',IL2CSHARP_BINARY=str(Path(paths[0]).resolve()),IL2CSHARP_METADATA=str(Path(paths[1]).resolve()))
@@ -69,10 +75,12 @@ def main():
             if node in res and res[node]['result']!='other (inspect log)':continue
             if args.minutes is not None and time.monotonic()-start>=60*args.minutes:break
             log=out/(node.split('/')[1].replace('::','--')+'.log')
-            with log.open('w',encoding='utf8') as f:
+            with replacement_text(log) as f:
                 run=subprocess.run([sys.executable,'-m','pytest','-q','--tb=short',node],cwd=t,env=env,stdout=f,stderr=subprocess.STDOUT)
             text=log.read_text('utf8',errors='replace');result=classify(run.returncode,text);res[node]=dict(result=result,scope=label,methods=mis,code=run.returncode)
-            print(f'{node}: {result}',flush=True);draft=report.with_suffix('.tmp');draft.write_text(json.dumps(dict(header,results=res),indent=2)+'\n',encoding='utf8');draft.replace(report)
+            print(f'{node}: {result}', flush=True)
+            with replacement_text(report) as stream:
+                stream.write(json.dumps(dict(header, results=res), indent=2) + '\n')
     print(f'{len(res)}/{len(rows)} gates; {dict(Counter(r["result"] for r in res.values()))}; {report}')
     # Expected old-source mismatches are measurements, not runner errors.
     return 0 if len(res)==len(rows) and all(r['result']!='other (inspect log)' for r in res.values()) else 1
