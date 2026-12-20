@@ -1,7 +1,8 @@
 from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.expr import _acc_close
 from il2cpp.names import _NONASCII_RX, _escape_unicode
 from il2cpp.stmt_text import _fix_cond_line, _rsplit_op
-from il2cpp.text import _ATOM_PREC, _fold_bin, _outer_parens, mask_literals as _mask_line_spans, sub_code
+from il2cpp.text import _ATOM_PREC, _fold_bin, _has_top_ternary, _outer_parens, mask_literals as _mask_line_spans, sub_code
 
 
 _BEFORE_DEREF = re.compile(r'(?:\b(?:return|throw)|\((?:s?byte|u?short|u?int|u?long|char|float|double|[\w.:<>\[\],]+\*+)\))$')
@@ -127,8 +128,7 @@ class _TextPassMixin:
     _TYPEOF_KSTORE_RX = re.compile(
         r'^(\s*)typeof\(([^()]*)\)\s*\.\s*[A-Za-z_][\w$]*\s*=\s*[^=].*;')
     _LVAL_OFF_RX = re.compile(
-        r'^((?:[A-Za-z_$][\w$]*|typeof\([^()]*\))(?:\.[A-Za-z_$][\w$]*)*)'
-        r'\s*\+\s*((?:\([^=]*?\)|[^=;])+?)\s*=')
+        r'^(?:[A-Za-z_$][\w$]*|typeof\([^()]*\))(?:\.[A-Za-z_$][\w$]*)*\s*\+(?![+=])\s*')
     _DATA_ADDR_RX = re.compile(r'&(data_[0-9a-fA-F]+)')
     _TYPEOF_STORE_0_RX = re.compile(r'^(\s*)typeof\([^)]*\)\s*=\s*[^=].*;')
     _DEFAULT_OP_RX = re.compile(r'(?<![:\w])\bdefault(?=\s*[><=!&|+*/%]|\s*\.)')
@@ -138,10 +138,19 @@ class _TextPassMixin:
     _UNK_DEFAULT_RX = re.compile(r'\bunknown\.([A-Za-z_]\w*)\s*:\s*default\b')
     _DEFAULT_STORE_RX = re.compile(r'^(\s*)default\s*=.*;$')
     _RAW_BYTE_DISCARD_RX = re.compile(r'^\(\(byte\*\)[^()=]*\)(?:\[0\])?;')
-    _COLON_DEFAULT_RX = re.compile(r':\s*default\b')
+    # Generated fallback arms have a space before the colon; keep `arg: default`.
+    _COLON_DEFAULT_RX = re.compile(r'(?<=\s):\s*default(?=[);,]|$)')
+    # Null operators and nullable type suffixes cannot open a conditional arm.
+    _SELECT_MARK_RX = re.compile(r'(?<!\?)\?(?![?.\[]|\s*(?:[>,);=:\]]|$))')
+    _NULLABLE_DECL_RX = re.compile(r'^\s*[\w@.:]+(?:<[^=;()]*>)?(?:\[,*\])*\?\s+@?\w+\s*=(?![=>])')
     _UNK_WORD_RX = re.compile(r'[A-Za-z_]\w*$')
     _UNK_TAIL_RX = re.compile(r'\s*(?:[<>=|+*/%^\[\].&:-]|!(?==))|\s*[.,);}]|\s*$|\s*\?')
     _ASSIGN_SEMI_RX = re.compile(r';|(?<![=!<>])=(?!=)')
+
+    def _select_mask(self, line):
+        code, _ = _mask_line_spans(line, False)
+        decl = self._NULLABLE_DECL_RX.match(code)
+        return '\0' * decl.end() + code[decl.end():] if decl else code
 
     def _fix_select(self, ln: str) -> str:
         """`(c ? Y)` (lifter select with no false branch) -> `(c ? Y : default)`.
@@ -156,25 +165,13 @@ class _TextPassMixin:
         # below already re-checks `:` per paren GROUP (`ln[k:j]`), which is
         # the actually-correct, narrower rule this docstring describes.
         n = len(ln)
-        mk, _ = _mask_line_spans(ln, False)
+        mk = self._select_mask(ln)
         i = 0
         while i < n:
-            qi = mk.find('?', i)
-            if qi < 0:
+            mark = self._SELECT_MARK_RX.search(mk, i)
+            if not mark:
                 break
-            nxt1 = mk[qi + 1] if qi + 1 < n else ''
-            prv1 = mk[qi - 1] if qi > 0 else ''
-            if nxt1 == '?':
-                # `??` -- the second `?` is part of the operator too
-                i = qi + 2
-                continue
-            if nxt1 in ('.', '[') or prv1 == '?':
-                # `?.`/`?[`/`??` are null operators, not the lifter's
-                # no-false-arm select mark (the same guard
-                # `_strip_dangling_default` uses); appending a false arm
-                # inside the parens corrupts the expression.
-                i = qi + 1
-                continue
+            qi = mark.start()
             k = qi - 1
             depth = 0
             while k >= 0:
@@ -215,9 +212,31 @@ class _TextPassMixin:
                 continue
             ln = ln[:j] + ' : default' + ln[j:]
             n = len(ln)
-            mk, _ = _mask_line_spans(ln, False)
+            mk = self._select_mask(ln)
             i = j + len(' : default')
         return ln
+
+    def _byte_address(self, inner):
+        # A trailing offset can belong to the false arm alone.
+        if _has_top_ternary(inner):
+            return '((byte*)(%s))' % inner
+        offset = self._DEREF_OFF.search(inner)
+        if offset:
+            inner = '%s %s %s' % (inner[:offset.start()].rstrip(), offset[1], offset[2])
+        return '((byte*)%s)' % inner
+
+    def _offset_store(self, code):
+        base = self._LVAL_OFF_RX.match(code)
+        if not base:
+            return None
+        op = self._ASSIGN_SEMI_RX.search(code, base.end())
+        if not op or op[0] != '=' or op.start() == base.end():
+            return None
+        # An assignment inside the offset cannot end the address.
+        offset = code[base.end():op.start()]
+        if any(offset.count(a) != offset.count(b) for a, b in ('()', '[]', '{}')):
+            return None
+        return op.start()
 
     def _unsafify(self, text: str) -> str:
         """Rewrite residual native pointer syntax into parseable unsafe C#.
@@ -226,70 +245,35 @@ class _TextPassMixin:
         `((byte*)E)[0]`; a raw-offset STORE lvalue `E + N = v` becomes
         `((byte*)E + N)[0] = v`. Only the outermost offset is peeled per
         pass; nested derefs re-enter through the loop."""
-        if '*' not in text and ' + ' not in text and '(__w_' not in text:
+        if '*' not in text and '(__w_' not in text and (' + ' not in text or '=' not in text):
             return text
         for _ in range(16):
-            m = text
-            if '*' in text:
+            before = text
+            if '*)*' in text:
                 text = sub_code(self._CAST_NCONST_RX, r'(\1)\2', text)
-                code = _mask_line_spans(text, False)[0]
+            code = _mask_line_spans(text, False)[0]
+            if '*' in code:
                 text = sub_code(self._DSTAR_RX,
                                 lambda h: '((byte*)%s)[0]' % h[1] if _unary_star(code, h.start()) else h[0],
                                 text, code)
             text = self._widen_marked(text)
-            if text == m:
-                m2 = self._LVAL_OFF_RX.match(text) if '+' in text and '=' in text else None
-                if m2:
-                    text = '((byte*)%s + %s)[0] = %s' % (m2.group(1), m2.group(2),
-                                             text[m2.end():].lstrip())
-                elif '*(' in text:
-                    masked, _ = _mask_line_spans(text, False)
-                    mm = next((h for h in self._RAW_DEREF_RX.finditer(masked)
-                               if _unary_star(masked, h.start())), None)
-                    if mm:
-                        i = mm.start() + 1
-                        depth = 0
-                        j = i
-                        while j < len(text):
-                            ch = masked[j]
-                            if ch == '(':
-                                depth += 1
-                            elif ch == ')':
-                                depth -= 1
-                                if depth == 0:
-                                    break
-                            j += 1
-                        if j < len(text):
-                            inner = text[i + 1:j]
-                            om = self._DEREF_OFF.search(inner)
-                            if om:
-                                off = om.group(2)
-                                sign = om.group(1)
-                                base = inner[:om.start()].rstrip()
-                                repl = '((byte*)%s %s %s)[0]' % (base, sign, off)
-                                text = text[:mm.start()] + repl + text[j + 1:]
-                            # a bare `=` guards against converting an
-                            # inner that's actually an assignment/
-                            # statement blob, not a real dereference
-                            # target -- but `[=;]` also matches the `=`
-                            # inside `==`/`!=`/`<=`/`>=`, so any deref
-                            # target containing a plain COMPARISON (a
-                            # CMOV-derived ternary's condition, e.g.
-                            # `*(obj6 + 0x0) == obj7 ? obj6 : 0`, batch
-                            # 27) silently skipped conversion, leaving the
-                            # raw `*(...)` form -- not just imprecise
-                            # output, that raw form is a genuine parse
-                            # error whenever the paren-matched inner isn't
-                            # a bare identifier (ground-truthed:
-                            # `XmlWriterSettings.cs`). Only a real
-                            # assignment operator -- `=` not part of one
-                            # of those four comparison operators -- or a
-                            # statement-terminating `;` should still
-                            # block the conversion.
-                            elif not self._ASSIGN_SEMI_RX.search(inner):
-                                text = text[:mm.start()] + '((byte*)%s)[0]' % inner + text[j + 1:]
-                    if text == m:
-                        break
+            if text != before:
+                continue
+            store = self._offset_store(code) if '+' in code and '=' in code else None
+            if store is not None:
+                address = self._byte_address(text[:store].rstrip())
+                text = '%s[0] = %s' % (address, text[store + 1:].lstrip())
+            elif '*(' in code:
+                deref = next((h for h in self._RAW_DEREF_RX.finditer(code)
+                              if _unary_star(code, h.start())), None)
+                if deref:
+                    start = deref.end()
+                    end = _acc_close(code, start)
+                    if end >= 0 and not self._ASSIGN_SEMI_RX.search(code, start, end):
+                        address = self._byte_address(text[start:end])
+                        text = text[:deref.start()] + address + '[0]' + text[end + 1:]
+            if text == before:
+                break
         # fix 134: a marker that never met its deref spells nothing
         if '(__w_' in text:
             masked, _ = _mask_line_spans(text, False)
@@ -312,29 +296,13 @@ class _TextPassMixin:
             if not mm:
                 break
             ty = mm.group(1)
-            i = mm.end() - 1
-            depth = 0
-            j = i
-            while j < len(text):
-                ch = masked[j]
-                if ch == '(':
-                    depth += 1
-                elif ch == ')':
-                    depth -= 1
-                    if depth == 0:
-                        break
-                j += 1
-            if j >= len(text):
+            start = mm.end()
+            end = _acc_close(masked, start)
+            if end < 0:
                 text = text[:mm.start()] + text[mm.end() - 2:]
                 continue
-            inner = text[i + 1:j]
-            om = self._DEREF_OFF.search(inner)
-            if om:
-                base = inner[:om.start()].rstrip()
-                repl = '((%s*)((byte*)%s %s %s))[0]' % (ty, base, om.group(1), om.group(2))
-            else:
-                repl = '((%s*)((byte*)%s))[0]' % (ty, inner)
-            text = text[:mm.start()] + repl + text[j + 1:]
+            repl = '((%s*)%s)[0]' % (ty, self._byte_address(text[start:end]))
+            text = text[:mm.start()] + repl + text[end + 1:]
         return text
 
     @staticmethod
@@ -460,75 +428,34 @@ class _TextPassMixin:
         # them (`? ? ?` -> `unknown unknown unknown`) collapses to one.
         for _ in range(3):
             raw = [sub_code(self._UNK_PAIR_RX, 'unknown', ln) if 'unknown' in ln else ln for ln in raw]
-        # `?.NAME : default` is the selective-shock `?` receiver: the rewrite
-        # above already produced `unknown.NAME`; drop the dangling ` : default`
-        # ternary tail that would leave an unparseable `expr : default` in an
-        # argument list (RuntimeHelpers.InitializeArray family). A real
-        # ternary keeps its `?` outside strings, so a `: default` whose
-        # enclosing statement region has none is a dangling tail.
+        # An unknown receiver can itself be the true arm of a real conditional.
         raw = [sub_code(self._UNK_DEFAULT_RX, 'unknown.\\1', ln)
-               if 'unknown.' in ln and 'default' in ln else ln for ln in raw]
+               if 'unknown.' in ln and 'default' in ln and '?' not in ln else ln for ln in raw]
 
         def _strip_dangling_default(ln: str) -> str:
             if 'default' not in ln or ':' not in ln:
                 return ln
-            out = []
-            n = len(ln)
-            i = 0
-            s = ln
-            mk, _ = _mask_line_spans(s, False)
-            # Depths of the paren groups holding a live ternary/select
-            # `?` mark. A `?` governs a later `: default` only while
-            # its own group stays open, so a call's parens inside the
-            # true arm (`c ? Foo(x) : default`, synthesized en masse by
-            # fix 97b whenever a zero-literal else-arm takes a
-            # non-numeric declaration) no longer read as a region
-            # boundary orphaning the tail into `? Foo(x) ;`. fix 97e.
-            live_q = []
-            depth = 0
-            while i < n:
-                c = s[i]
-                if mk[i] == '\x00':
-                    out.append(s[i])
-                    i += 1
-                    continue
-                if c == '(':
-                    depth += 1
-                elif c == ')':
-                    depth = depth - 1 if depth else 0
-                    live_q = [qd for qd in live_q if qd <= depth]
-                if c == '?':
-                    nxt1 = s[i + 1] if i + 1 < n else ''
-                    prv1 = s[i - 1] if i > 0 else ''
-                    if nxt1 != '?' and nxt1 != '.' and prv1 != '?':
-                        # `??`/`?.` never open a ternary arm, and
-                        # neither does a nullable `?` (`T?`, `(T?)`,
-                        # `Foo<T?>`): its follower closes the type
-                        # instead of starting a value.
-                        k = i + 1
-                        while k < n and s[k] in ' \t':
-                            k += 1
-                        nxt = s[k] if k < n else ''
-                        if nxt != '>' and nxt != ',' and nxt != ')' and nxt != ';' and nxt != '=' and nxt != '[' and nxt != '.' and nxt != '?' and nxt != ':' and nxt != '':
-                            live_q.append(depth)
-                if c == ',':
-                    # a comma only closes sibling groups at its own
-                    # depth: one inside a call's arguments
-                    # (`c ? Foo(a, b) : default`) must not forget the `?`.
-                    live_q = [qd for qd in live_q if qd < depth]
-                elif c in ';{' or (c == '=' and i > 0 and s[i - 1] not in '!<>'):
-                    live_q = []
-                if c == ':':
-                    m = self._COLON_DEFAULT_RX.match(s, i)
-                    if m:
-                        nxt = i + len(m.group(0))
-                        if nxt >= n or s[nxt] in ');,':
-                            if not live_q:
-                                i = nxt
-                                continue
-                out.append(c)
-                i += 1
-            return ''.join(out)
+            mk = self._select_mask(ln)
+            # Pair each colon with one question mark in its own group. Commas
+            # can be part of a generic type or a multidimensional index.
+            pending = [0]
+            out, start = [], 0
+            for i, c in enumerate(mk):
+                if c in '([{':
+                    pending.append(0)
+                elif c in ')]}' and len(pending) > 1:
+                    pending.pop()
+                elif c == '?' and self._SELECT_MARK_RX.match(mk, i):
+                    pending[-1] += 1
+                elif c == ';':
+                    pending[-1] = 0
+                elif c == ':' and mk[i - 1:i] != ':' and mk[i + 1:i + 2] != ':':
+                    if pending[-1]:
+                        pending[-1] -= 1
+                    elif tail := self._COLON_DEFAULT_RX.match(mk, i):
+                        out.append(ln[start:i])
+                        start = tail.end()
+            return ''.join(out) + ln[start:] if out else ln
 
         raw = [_strip_dangling_default(ln) for ln in raw]
         # the lifter's select form `(c ? Y)` carries no false branch; the

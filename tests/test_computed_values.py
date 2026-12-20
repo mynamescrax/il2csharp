@@ -1206,6 +1206,9 @@ def test_indexed_pointer_operations_keep_byte_addresses_and_native_widths(native
         ('double', 'f20f1044d10c', '*(double*)(x + 12 + y*8)'),
         ('int', 'b805000000 0344910c', 'unchecked(5 + *(int*)(x + 12 + y*4))'),
         ('int', '31c0 837c910c80 0f9cc0', '*(int*)(x + 12 + y*4)<-128 ? 1 : 0'),
+        ('int', '31c0 85d2 660f45410c', 'y != 0 ? *(ushort*)(x + 12) : 0'),
+        ('int', '31c0 85d2 0f45410c', 'y != 0 ? *(int*)(x + 12) : 0'),
+        ('long', '31c0 85d2 480f4544d10c', 'y != 0 ? *(long*)(x + 12 + y*8) : 0'),
         ('long', '488b410c', '*(long*)(x + 12)'),
         ('int', '8b0425fc000000', None),  # absolute address; inspect only
         ('int', '8b049500100000', None),   # no base register, four-byte scale
@@ -1497,6 +1500,146 @@ def test_unused_or_delayed_native_load_faults_before_later_stores(native, tmp_pa
                 try{b.Saved(null);throw new Exception();}catch(NullReferenceException){}
                 try{b.Unused(null);throw new Exception();}catch(NullReferenceException){}
                 if(b.score!=0||b.Saved(new RoundTimer())!=77||b.score!=9) throw new Exception();
+            }
+        }
+    }''')
+
+
+def test_conditional_move_reads_memory_even_when_the_destination_is_kept(native, tmp_path):
+    timer = (2, 18 << 16)
+    params = [(0, 8 << 16), timer]
+    pick = native('89c8 85c9 0f454210 c3', types=params)
+    twice = native('31c0 837a1000 0f454210 c3', types=params)
+    word = native('89d0 85d2 660f454112 c3', types=[timer])
+    element = native('31c0 85d2 0f45449120 c3', array=8)
+    addressed = native('4863d2 4c8d449120 31c0 85d2 410f4500 c3', array=8)
+    length = native('31c0 85d2 480f454118 c3', array=8, ret=10)
+    assert pick.count('y.remaining') == 1 and twice.count('y.remaining') == 2
+    assert word.count('x.remaining') == 1 and 'unsafe' not in word
+    assert element.count('x[y]') == 1 and element.index('x[y]') < element.index('return ')
+    execute(tmp_path, '''namespace Demo {
+        class RoundTimer {
+            public int value, calls;
+            public int remaining => value + calls++;
+            static int Pick(int x, RoundTimer y){''' + pick + '''}
+            static int Twice(int x, RoundTimer y){''' + twice + '''}
+            static int Word(RoundTimer x, int y){''' + word + '''}
+            static int Element(int[] x, int y){''' + element + '''}
+            static int Addressed(int[] x, int y){''' + addressed + '''}
+            static long Length(int[] x, int y){''' + length + '''}
+            static void Main(){
+                try { Pick(0, null); throw new Exception("null field"); } catch(NullReferenceException) {}
+                try { Length(null, 0); throw new Exception("null length"); } catch(NullReferenceException) {}
+                if (Length(new int[4], 1) != 4) throw new Exception("length");
+                foreach(var read in new Func<int[],int,int>[] { Element, Addressed }) {
+                    try { read(null, 0); throw new Exception("null array"); } catch(NullReferenceException) {}
+                    try { read(new int[0], 0); throw new Exception("bounds"); } catch(IndexOutOfRangeException) {}
+                    if (read(new[]{4, 5}, 0) != 0 || read(new[]{4, 5}, 1) != 5) throw new Exception();
+                }
+                foreach(int n in new[]{0, 5}) {
+                    var t = new RoundTimer { value = n };
+                    if(Pick(1, t) != n || t.calls != 1) throw new Exception("selected");
+                    if(Pick(0, t) != 0 || t.calls != 2) throw new Exception("kept");
+                    t.calls = 0;
+                    if(Twice(0, t) != (n == 0 ? 0 : n + 1) || t.calls != 2) throw new Exception("two reads");
+                }
+                var high = new RoundTimer { value = 0x12345678 };
+                if (Word(high, 0x43210001) != 0x43211234 || high.calls != 1) throw new Exception("word");
+            }
+        }
+    }''')
+
+
+def test_conditional_reference_load_preserves_null_and_object_identity(native, tmp_path):
+    timer = (2, 18 << 16)
+    native.il.meta.fields[1].type = 2
+    field = native('31c0 4885c9 480f454210 c3', types=[timer, timer], ret=timer)
+    element = native('31c0 85d2 480f454120 c3', array=14, ret=14)
+    for body in (field, element):
+        assert ': null' in body and 'unsafe' not in body, body
+    execute(tmp_path, '''namespace Demo {
+        class RoundTimer {
+            public RoundTimer remaining;
+            static RoundTimer Select(RoundTimer x, RoundTimer y){''' + field + '''}
+            static string First(string[] x, int y){''' + element + '''}
+            static void Main(){
+                var a = new RoundTimer(); var b = new RoundTimer { remaining = a };
+                if (Select(null, b) != null || !ReferenceEquals(Select(b, b), a)) throw new Exception();
+                try { Select(null, null); throw new Exception("field"); } catch(NullReferenceException) {}
+                if (First(new[]{"s"}, 0) != null || First(new[]{"s"}, 1) != "s") throw new Exception();
+                try { First(new string[0], 0); throw new Exception("array"); } catch(IndexOutOfRangeException) {}
+            }
+        }
+    }''')
+
+
+def test_conditional_qword_load_cannot_name_only_the_first_dword(native):
+    from il2cpp.prelude import IncompleteLift
+    with pytest.raises(IncompleteLift, match='width'):
+        native('31c0 85d2 480f454110 c3', types=[(2, 18 << 16)], ret=10)
+
+
+def test_integer_memory_operands_fault_before_a_later_store(native, tmp_path):
+    timer = (2, 18 << 16)
+    cases = [
+        ('6b421000', '', 0),                    # imul eax,[y+16],0
+        ('31c0 0faf4210', '', 0),               # imul with zero accumulator
+        ('b803000000 034210', '', 10),          # deferred add
+        ('31c0 034210 31c0', '', 0),            # overwritten add
+        ('837a1000 b803000000', '', 3),         # unused comparison
+        ('31c0 837a1000', '0f95c0', 1),         # compare memory on the left
+        ('31c0 3b4210', '0f95c0', 1),           # compare memory on the right
+        ('31c0 f7421001000000', '0f95c0', 1),   # test a field bit
+    ]
+    methods, checks = [], []
+    for i, (before, after, expected) in enumerate(cases):
+        body = native(f'{before} c7411009000000 {after} c3', instance=True, types=[timer])
+        assert body.count('y.remaining') == 1 and body.index('y.remaining') < body.index('this.score ='), body
+        methods.append(f'int F{i}(RoundTimer y) {{ {body} }}')
+        checks.append(f'''score=0;
+            try {{ F{i}(null); throw new Exception("missing fault {i}"); }} catch(NullReferenceException) {{}}
+            if(score!=0 || F{i}(new RoundTimer())!={expected} || score!=9) throw new Exception("order {i}");''')
+    execute(tmp_path, '''namespace Demo {
+        class RoundTimer { public int remaining = 7; }
+        class ScoreBoard {
+            int score;
+            ''' + '\n'.join(methods) + '''
+            void Check(){''' + '\n'.join(checks) + '''}
+            static void Main(){ new ScoreBoard().Check(); }
+        }
+    }''')
+
+
+def test_integer_results_share_only_their_own_memory_read(native, tmp_path):
+    timer = (2, 18 << 16)
+    remainder = native('89d0 99 f77910 89d0 c3', types=[timer])
+    halves = native('89d0 f76910 01d0 c3', types=[timer])
+    flags = native('31c0 83791000 0f95c2 0f95c0 0fb6d2 01d0 c3', types=[timer])
+    branch = native('83791000 7407 0f9fc0 0fb6c0 c3 31c0 c3', types=[timer])
+    loads = native('8b4110 8b5110 01d0 c3', types=[timer])
+    for body in (remainder, halves, flags, branch):
+        assert body.count('x.remaining') == 1, body
+    assert loads.count('x.remaining') == 2, loads
+    execute(tmp_path, '''namespace Demo {
+        class RoundTimer {
+            int reads;
+            int remaining => 3 + reads++;
+            static int Rem(RoundTimer x, int y){''' + remainder + '''}
+            static int Both(RoundTimer x, int y){unchecked{''' + halves + '''}}
+            static int Flags(RoundTimer x, int y){''' + flags + '''}
+            static int Branch(RoundTimer x, int y){''' + branch + '''}
+            static int Reads(RoundTimer x, int y){''' + loads + '''}
+            static void Main(){
+                var t = new RoundTimer();
+                if(Rem(t, 11)!=2 || t.reads!=1) throw new Exception("remainder");
+                t.reads=0;
+                if(Both(t, -7)!=-22 || t.reads!=1) throw new Exception("halves");
+                t.reads=0;
+                if(Flags(t, 0)!=2 || t.reads!=1) throw new Exception("flags");
+                t.reads=0;
+                if(Branch(t, 0)!=1 || t.reads!=1) throw new Exception("branch");
+                t.reads=0;
+                if(Reads(t, 0)!=7 || t.reads!=2) throw new Exception("separate loads");
             }
         }
     }''')

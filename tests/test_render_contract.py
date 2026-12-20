@@ -254,9 +254,47 @@ def test_pointer_render_keeps_typed_casts_multiplication_and_the_full_address():
     assert d._unsafify('return *obj1.member.address;') == 'return ((byte*)obj1.member.address)[0];'
     assert d._unsafify('return *(long*)&value + *(p + 4);') == 'return *(long*)&value + ((byte*)p + 4)[0];'
     assert d._unsafify('return (long)*(addr + 4);') == 'return (long)((byte*)addr + 4)[0];'
+    assert d._unsafify('return *(Find("=;"));') == 'return ((byte*)Find("=;"))[0];'
+    assert d._unsafify('return (__w_int)*(x == 0 ? p : q);') == 'return ((int*)((byte*)(x == 0 ? p : q)))[0];'
     assert d._unsafify('a = x * *(p + 4);') == 'a = x * ((byte*)p + 4)[0];'
     assert d._unsafify('a = x * *obj1;') == 'a = x * ((byte*)obj1)[0];'
     assert d._render(['return x*(y+1);']) == ['return x*(y+1);']
+
+
+@pytest.mark.parametrize('line, expected, limit', [
+    ('return score * bonus;', 'return score * bonus;', 1),
+    ('return *(obj1 + 8);', 'return ((byte*)obj1 + 8)[0];', 2),
+])
+def test_pointer_cleanup_stops_at_the_first_unchanged_pass(line, expected, limit):
+    from unittest.mock import Mock
+    d = renderer()
+    d._widen_marked = Mock(wraps=d._widen_marked)
+    assert d._unsafify(line) == expected
+    assert d._widen_marked.call_count <= limit
+
+
+def test_offset_store_uses_the_assignment_after_the_complete_offset():
+    d = renderer()
+    for offset in ('(x == 0 ? 4 : 8)', 'Index(x != y)', 'Offset("=;")', 'n /* = */'):
+        assert d._unsafify(f'p + {offset} = value;') == f'((byte*)p + {offset})[0] = value;'
+    for line in ('p + i == limit;', 'p + i; other = value;', 'p + Index(i = 1) = value;'):
+        assert d._unsafify(line) == line
+
+
+def test_pointer_cast_applies_to_the_selected_address(tmp_path):
+    from test_computed_values import execute
+    d = renderer()
+    dst, value = Lifter.__new__(Lifter)._wb_operands(['(first ? p : q + 1)', 'value'], [])
+    body = '\n'.join(d._render([f'{dst} = {value};', 'return *(first ? p : q + 1);']))
+    assert body.count('((byte*)(first ? p : q + 1))[0]') == 2
+    execute(tmp_path, '''class Test {
+        static unsafe byte Write(bool first, byte* p, byte* q, byte value) {''' + body + '''}
+        static unsafe void Main() {
+            byte* buf = stackalloc byte[] { 1, 2, 3 };
+            if (Write(true, buf, buf + 1, 4) != 4 || buf[0] != 4 || buf[1] != 2 || buf[2] != 3) throw new Exception();
+            if (Write(false, buf, buf + 1, 5) != 5 || buf[0] != 4 || buf[1] != 2 || buf[2] != 5) throw new Exception();
+        }
+    }''')
 
 
 def test_bitconverter_body_uses_a_typed_read_without_recursing(tmp_path):
@@ -522,6 +560,29 @@ def test_else_after_a_similarly_named_variable_is_not_fallthrough():
 def test_ternary_does_not_compute_the_destination_before_the_test(lhs):
     lines = ['if (Change())', '{', f'{lhs} = First();', '}', 'else', '{', f'{lhs} = Second();', '}']
     assert renderer()._ternary_pass(lines) == lines
+
+
+@pytest.mark.parametrize('rhs', [
+    'x == y', 'Check(x == y)', 'table[i, j]', 'Check<X, Y>()', 'other = true',
+    'unknown.Value', 'global::Flags.Enabled', 'Check(arg: default)', 'inner ? a : default',
+])
+def test_render_keeps_the_default_arm_of_a_folded_branch(rhs):
+    d = renderer()
+    lines = ['if (ready)', '{', f'bool flag1 = {rhs};', '}', 'else', '{', 'bool flag1 = default;', '}']
+    assert d._render(d._ternary(lines)) == [f'bool flag1 = ready ? {rhs} : default;']
+
+
+@pytest.mark.parametrize('line', ['return (int?)x;', 'Use(F<int?, int>());', 'Use(typeof(int?));'])
+def test_render_keeps_nullable_type_suffixes(line):
+    assert renderer()._render([line]) == [line]
+
+
+def test_nullable_declaration_does_not_supply_a_conditional_operator():
+    d = renderer()
+    assert d._render(['int? x = Get() : default;']) == ['int? x = Get() ;']
+    assert d._render(['int? x = (ready ? Get());']) == ['int? x = (ready ? Get() : default);']
+    line = 'int? x = ready ? Get() : default;'
+    assert d._render([line]) == [line]
 
 
 @pytest.mark.parametrize('body', [

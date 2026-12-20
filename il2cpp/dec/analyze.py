@@ -270,6 +270,7 @@ class _AnalyzeMixin:
             L._seed_registers(m, td)
             L._parked_getter_values=set()
             L._terminal_actions=terminal_actions
+            L._field_bounds = bounds
             L._length_bounds=length_bounds
             L._length_differences=length_differences
             L._cas_retry_sites = retries

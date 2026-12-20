@@ -422,7 +422,7 @@ def extend(lift, ins, e, *, field=False):
 def _source(lift, ins, asm, index):
     if ins.op_kind(index) == K.REGISTER:
         return lift.reg(reg_name(ins.op_register(index)))
-    return lift._read_mem(ins, asm)
+    return lift._read_int_operand(ins, asm)
 
 
 def prior_flag(lift, jump):

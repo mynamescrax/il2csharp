@@ -1,7 +1,7 @@
 """Byte-range provenance for stack copies of metadata-proven value types."""
 from il2cpp.prelude import *  # noqa: F401,F403
 from il2cpp.csharp import FA_INITONLY
-from il2cpp.expr import Expr, _recv_fold
+from il2cpp.expr import Expr, _recv_fold, acc_get
 from il2cpp.text import sdisp, reg_name, _int_lit
 from il2cpp.names import repr_f32, repr_f64, safe_ident
 from il2cpp.metadata import parameter_modifier, source_params
@@ -543,8 +543,11 @@ class _AggregatesMixin:
             # this span, immediately before its terminal by-value call.
             if not re.fullmatch(r't\d+', length.text):
                 return None
-            stores[1:2] = [f'var {length.text} = {source}.Length;', f'{slot} = {length.text};']
-        if block.stmts[-len(stores):] != stores:
+            stores[1:2] = [f'var {length.text} = {acc_get(source + ".Length")};', f'{slot} = {length.text};']
+        tail = block.stmts[-len(stores):]
+        if tail != stores and length.text != slot:
+            stores[1] = f'var {length.text} = {source}.Length;'
+        if tail != stores:
             return None
         # Only the by-value argument consumes this private copy. An epilogue
         # reload of either half would still need the original statements.

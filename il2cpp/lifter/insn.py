@@ -21,6 +21,7 @@ if HAVE_ICED:
     from iced_x86 import InstructionInfoFactory, MemorySize, OpAccess, RflagsBits
     _INFO = InstructionInfoFactory()
     _WRITES = (OpAccess.WRITE, OpAccess.COND_WRITE, OpAccess.READ_WRITE, OpAccess.READ_COND_WRITE)
+    _GPR_MOVES = (Mnemonic.MOV, Mnemonic.MOVZX, Mnemonic.MOVSX, Mnemonic.MOVSXD)
     _WIDE_FLOAT_MN = frozenset((Mnemonic.ADDSS, Mnemonic.ADDSD, Mnemonic.SUBSS,
                                 Mnemonic.SUBSD, Mnemonic.MULSS, Mnemonic.MULSD,
                                 Mnemonic.DIVSS, Mnemonic.DIVSD))
@@ -468,7 +469,7 @@ class _InsnMixin:
                 return
 
         # --- gpr moves ----------------------------------------------------
-        if mn in (Mnemonic.MOV, Mnemonic.MOVZX, Mnemonic.MOVSX, Mnemonic.MOVSXD):
+        if mn in _GPR_MOVES:
             if mn == Mnemonic.MOVZX and getattr(self, '_word_swap_ip', None) == ip:
                 self._word_swap_ip = None
                 return
@@ -521,10 +522,7 @@ class _InsnMixin:
                 write_lane(self, ins.op0_register, Expr(str(v), ty, 'int'))
                 return
             if A(1) == OpKind.MEMORY:
-                e = self._read_mem(ins, asm)
-                if (e and e.ty and not e._unk and not e._slice and
-                        ('.' in e.text or '[' in e.text) and self._sample_managed_load(ins, e, insns, idx)):
-                    e = Expr(self._materialize(e, limit=0), e.ty, e.kind)
+                e = self._read_int_operand(ins, asm, insns, idx)
                 if mn != Mnemonic.MOV:
                     e = extend(self, ins, e)
                 write_lane(self, ins.op0_register, e)
@@ -762,7 +760,7 @@ class _InsnMixin:
             bit_test(self, ins)
             return
         if mn in (Mnemonic.POPCNT, Mnemonic.BSF, Mnemonic.BSR):
-            a = self.reg(reg_name(ins.op1_register)) if A(1) == OpKind.REGISTER else self._read_mem(ins, asm)
+            a = self.reg(reg_name(ins.op1_register)) if A(1) == OpKind.REGISTER else self._read_int_operand(ins, asm)
             width = _reg_size(ins.op0_register)
             ty = {2: 'ushort', 4: 'uint', 8: 'ulong'}[width]
             op = {Mnemonic.POPCNT: 'PopCount', Mnemonic.BSF: 'TrailingZeroCount', Mnemonic.BSR: 'Log2'}[mn]
@@ -787,7 +785,7 @@ class _InsnMixin:
             if mn == Mnemonic.IMUL and A(2) in IMM_OPS:
                 if A(1) == OpKind.MEMORY:
                     se = (None if getattr(self, '_memory_rhs_loop_guard', False)
-                          else self._read_mem(ins, asm))
+                          else self._read_int_operand(ins, asm))
                 else:
                     se = self.reg(reg_name(ins.op1_register))
                 se = numeric_lane(enum_lane(self, se), width)
@@ -836,7 +834,7 @@ class _InsnMixin:
                 # mi 11974). Potential indirect dispatch still keeps the
                 # honest unknown because its hidden control flow is unproved.
                 if not getattr(self, '_memory_rhs_loop_guard', False):
-                    be = lane(enum_lane(self, self._read_mem(ins, asm)), width)
+                    be = lane(enum_lane(self, self._read_int_operand(ins, asm)), width)
                 btxt = be.text if be else '?'
             else:
                 btxt = '?'
@@ -1479,7 +1477,8 @@ class _InsnMixin:
             # pointer compares; integer comparisons use only the native lane.
             self._copying = True
             try:
-                a = self._read_mem(ins, asm) if A(0) == OpKind.MEMORY else self.reg(reg_name(ins.op0_register))
+                a = (self._read_int_operand(ins, asm, insns, idx) if A(0) == OpKind.MEMORY
+                     else self.reg(reg_name(ins.op0_register)))
                 if A(1) in IMM_OPS:
                     v = signed_value(imm_of(ins), width)
                     if v:
@@ -1493,7 +1492,7 @@ class _InsnMixin:
                 elif A(1) == OpKind.REGISTER:
                     be = self.reg(reg_name(ins.op1_register))
                 else:
-                    be = self._read_mem(ins, asm)
+                    be = self._read_int_operand(ins, asm, insns, idx)
             finally:
                 self._copying = False
             # Keep the enum until the consumer can name a literal comparison.
@@ -1554,7 +1553,11 @@ class _InsnMixin:
             if A(1) == OpKind.REGISTER:
                 src = self.reg(reg_name(ins.op1_register))
             elif A(1) == OpKind.MEMORY:
-                src = self._read_mem(ins, asm)
+                src = self._read_int_operand(ins, asm)
+                if (width == 8 and src and not src._unk and src.kind in ('obj', 'str', 'arr') and
+                        self._is_ref_elem(src.ty) and old and not old._unk and old.kind == 'int' and
+                        old.text in ('0', '0L')):
+                    old = Expr('null', src.ty, 'null')
             else:
                 src = None
             src = int_lane(src, width)
@@ -1960,26 +1963,70 @@ class _InsnMixin:
             return Expr(f'{array}[{index}]{member}', elem, self._ty_kind(elem))
         return None
 
-    def _sample_managed_load(self, ins, value, seq, idx):
-        """A managed field or array read can fault even when its result is
-        overwritten. Keep one evaluation at the load, including across joins.
+    def _read_int_operand(self, ins, asm, seq=(), idx=0):
+        """A memory source is read even if a conditional move keeps its destination
+        or subsequent arithmetic discards the value. Sample it before either fold.
         """
-        if (not getattr(self.out, 'block', None) or value.ty[1] & (1 << 29) or '*(' in value.text or
-                getattr(value, '_parts', None) or ins.memory_base in (IReg.RSP, IReg.RIP)):
+        value = self._read_mem(ins, asm)
+        if (not value or not value.ty or value._unk or value._slice or not getattr(self.out, 'block', None)
+                or value.ty[1] & (1 << 29) or getattr(value, '_parts', None)):
+            return value
+        marked = value.kind == 'int' and value.text.startswith('(__w_') and ins.mnemonic not in _GPR_MOVES
+        if not marked and not self._sample_managed_load(ins, value, seq, idx):
+            return value
+        # Two native reads of the same field must survive expression reuse.
+        read = Expr(acc_get(value.text), value.ty, value.kind)
+        return Expr(self._materialize(read, limit=0), value.ty, value.kind)
+
+    def _single_compare_use(self, ins, seq, idx):
+        """Keep an immediate branch or returned predicate inline only if it uses the read once."""
+        if idx + 1 >= len(seq):
+            return False
+        use = seq[idx + 1]
+        jump = _SET_AS_J.get(use.mnemonic, use.mnemonic)
+        if jump not in self.CMP_OPS or ins.mnemonic == Mnemonic.TEST and jump not in (Mnemonic.JE, Mnemonic.JNE):
+            return False
+        if use.flow_control == FlowControl.CONDITIONAL_BRANCH:
+            return flags_dead(seq, ins.rflags_modified, start=idx + 2, lift=self)
+        return (use.op0_register == IReg.AL and idx + 2 < len(seq) and seq[idx + 2].mnemonic == Mnemonic.RET
+                and getattr(self, '_return_reg', None) == 'RAX' and not self._caller_is_void())
+
+    def _sample_managed_load(self, ins, value, seq, idx):
+        if ('.' not in value.text and '[' not in value.text or '*(' in value.text or
+                ins.memory_base in (IReg.RSP, IReg.RIP)):
             return False
         base = dict.get(self.regs, reg_name(ins.memory_base))
-        if not base or not self._is_ref_elem(base.ty) or base.kind not in ('obj', 'str', 'arr'):
+        if base and base._array_addr and '[' in value.text:
+            base = base._array_addr[0]
+        if not base or base._unk or base.kind not in ('obj', 'str', 'arr') or not self._is_ref_elem(base.ty):
             return False
+        if ins.mnemonic in _CMOV_AS_J:
+            width = MemorySizeExt.size(ins.memory_size)
+            # The native array length slot can be read as a qword even though Length is int.
+            length = (base.kind == 'arr' and width == 8 and ins.memory_displacement == 0x18 and
+                      not ins.memory_index and value.text.endswith('.Length'))
+            size = self.il._sf_field_size(value.ty, 0)
+            if size and size != width and not length:
+                raise IncompleteLift('conditional load width disagrees with field at %#x' % ins.ip)
+            if value.kind in ('str', 'obj', 'arr'):
+                return width == 8 and self._is_ref_elem(value.ty)
         if value.kind == 'int':
             te = self.il._type_enum(value.ty)
             if te not in range(2, 12) or te == 2 and mask_seed(self, seq, idx, value):
                 return False
+            if ins.mnemonic in (Mnemonic.CMP, Mnemonic.TEST):
+                # The mask and unsigned-bound passes consume the original field.
+                if (ins.ip in getattr(self, '_field_bounds', ()) or
+                        te == 2 and base.text == 'this' and idx + 1 < len(seq) and
+                        seq[idx + 1].mnemonic == Mnemonic.CMOVE and seq[idx + 1].op1_kind == OpKind.REGISTER):
+                    return False
+                return not self._single_compare_use(ins, seq, idx)
         elif (base.kind != 'arr' or value.kind not in ('str', 'obj') or not value.text.endswith(']') or
               ins.mnemonic != Mnemonic.MOV or MemorySizeExt.size(ins.memory_size) != 8 or
               not self._is_ref_elem(value.ty) or value in getattr(self, '_ref_array_elements', ())):
             return False
         # Simple getters already perform exactly one read at their return.
-        return not (idx + 1 < len(seq) and seq[idx+1].mnemonic == Mnemonic.RET and
+        return not (ins.mnemonic in _GPR_MOVES and idx + 1 < len(seq) and seq[idx+1].mnemonic == Mnemonic.RET and
                     reg_name(ins.op0_register) == getattr(self, '_return_reg', None) == 'RAX' and
                     not self._caller_is_void())
 
@@ -2019,8 +2066,8 @@ class _InsnMixin:
             param = getattr(self, '_entry_reference_loads', {}).get(ins.ip)
             if param is not None:
                 return Expr(param[0], param[1], self._ty_kind(param[1]))
-        if ins.mnemonic in (Mnemonic.MOV, Mnemonic.MOVSX, Mnemonic.MOVSXD, Mnemonic.MOVZX,
-                            Mnemonic.CMP, Mnemonic.TEST, Mnemonic.IMUL, Mnemonic.DIV, Mnemonic.IDIV) or ins.mnemonic in RMW_OPS:
+        if (ins.mnemonic in _GPR_MOVES or ins.mnemonic in _CMOV_AS_J or ins.mnemonic in RMW_OPS or
+                ins.mnemonic in (Mnemonic.CMP, Mnemonic.TEST, Mnemonic.IMUL, Mnemonic.DIV, Mnemonic.IDIV)):
             part = integer_part(self, ins)
             if part:
                 return read_part(*part)
@@ -2044,9 +2091,10 @@ class _InsnMixin:
                     return Expr('(__w_float)' + t, _R4_TY, 'float')
                 if width == 8:
                     return Expr('(__w_double)' + t, _R8_TY, 'float')
-            if ins.mnemonic in (Mnemonic.MOV, Mnemonic.CMP, Mnemonic.TEST, Mnemonic.ADD, Mnemonic.SUB,
-                                Mnemonic.IMUL, Mnemonic.MUL, Mnemonic.IDIV, Mnemonic.DIV, Mnemonic.XOR,
-                                Mnemonic.AND, Mnemonic.OR, Mnemonic.ADC, Mnemonic.SBB):
+            if ins.mnemonic in _CMOV_AS_J or ins.mnemonic in (
+                    Mnemonic.MOV, Mnemonic.CMP, Mnemonic.TEST, Mnemonic.ADD, Mnemonic.SUB,
+                    Mnemonic.IMUL, Mnemonic.MUL, Mnemonic.IDIV, Mnemonic.DIV, Mnemonic.XOR,
+                    Mnemonic.AND, Mnemonic.OR, Mnemonic.ADC, Mnemonic.SBB):
                 if width == 8:
                     return Expr('(__w_long)' + t, _LONG_TY, 'int')
                 if width == 4:
@@ -2280,7 +2328,8 @@ class _InsnMixin:
                 length._matrix = (be.recv,)
                 return length
         fe = self._field_expr(be, disp, size, elem_fold=True)
-        if not base or ins.mnemonic == Mnemonic.IMUL or be.ty and self.il._type_enum(be.ty) == 0x0f:
+        if (not base or ins.mnemonic == Mnemonic.IMUL or ins.mnemonic in _CMOV_AS_J or
+                be.ty and self.il._type_enum(be.ty) == 0x0f):
             return self._width_mark(ins, fe, numeric=True)
         if be.kind not in ('arr', 'str') and _W134_BASE_RX.fullmatch(be.text or ''):
             return self._width_mark(ins, fe)
