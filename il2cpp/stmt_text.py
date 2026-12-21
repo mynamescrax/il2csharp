@@ -1,4 +1,5 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+
 from il2cpp.text import _outer_parens, mask_literals
 
 
@@ -41,7 +42,7 @@ def _cond_dewrap(ln):
     `if (!(X))`. The fold family stacks these late: op_Equality/
     op_Inequality replacements always paren-wrap, and they run in
     _final_text AFTER render's condition fixing, so the cleanup has to
-    live after them (fix 44c). An outermost wrap is always redundant in
+    live after them. An outermost wrap is always redundant in
     a condition head; an operand of `!` keeps its one required pair.
     Literal-aware via _paren_wraps_whole; never touches a line that is
     not an exact head shape (indentation-aware -- _final_text sees the

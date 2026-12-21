@@ -1,4 +1,7 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from collections import Counter
+from typing import Dict, List, Optional, Set
+
 from il2cpp.cfg import INT_TY, _ends_flow, _match_brace
 from il2cpp.csharp import FA_LITERAL, FA_STATIC, field_attrs, real_sub_names
 from il2cpp.metadata import MethodDef, source_params
@@ -7,6 +10,7 @@ from il2cpp.stmt_text import _split_top
 from il2cpp.text import _MASK_RX, _outer_parens, mask_literals, masked_lines, rename_tokens, sub_code
 from il2cpp.expr import _mentions
 from il2cpp.allocation_sink import allocation_sinks
+
 
 class _HighLevelMixin:
     def _jumps_into(self, lines, lo, hi) -> bool:
@@ -17,16 +21,11 @@ class _HighLevelMixin:
                                     for target in self._LD_GOTO_RX.findall(mask_literals(st, False)[0]))
 
     def _redundant_else(self, lines: List[str]) -> List[str]:
-        """Drop an `else` arm's keyword when the if-arm provably ends
-        in an unconditional flow-break (return/throw/goto/break/
-        continue): control never falls past the then-arm, so the
-        else-arm is plain fall-through. Its braces splice out with the
-        keyword (no bare-block nesting); that cannot reassociate any
-        inner else -- the inner token sequence is unchanged, and a
-        dangling else after the splice would have dangled before it
-        too. Brace matching counts only lines that ARE braces (the
-        _seq shapes), so braces inside string literals on statement
-        lines cannot skew depth. fix 41; 1,054 sites at b37_out1."""
+        """Inline the else arm when the preceding arm always transfers control.
+
+        Count only stand-alone braces emitted by the structurer. Braces inside a literal cannot
+        affect nesting.
+        """
         out = list(lines)
         while True:
             n = len(out)
@@ -211,10 +210,7 @@ class _HighLevelMixin:
                     and lines[i + 7].strip() == '}':
                 m1 = self._ASGN_RX.match(lines[i + 2].strip())
                 m2 = self._ASGN_RX.match(lines[i + 6].strip())
-                # fix 97: either arm may carry its declaration (`bool x`
-                # vs `x`) now that first-use bare assignments declare.
-                # Compare the temp, keep the declaration. `var` keeps
-                # the old exact-match behavior.
+                # Either arm can include the declaration of the assigned local.
                 lvs = []
                 for mm in (m1, m2):
                     if mm is None:
@@ -675,10 +671,7 @@ class _HighLevelMixin:
     _COMP_OPS = {'+': '+=', '-': '-=', '*': '*=', '|': '|=', '&': '&=', '^': '^='}
     _SELF_ARITH_RX = re.compile(
         r'^([\w.\[\]]+) = \1 ([+\-*|&^]) (\d+|0x[0-9a-f]+|(?:\d+\.\d*|\.\d+)f?);$')
-    # fix 97: the hop temp may carry its declaration (`int num5 = ...`)
-    # now that first-use bare assignments declare. The declaration rides
-    # along with the temp: the fold drops both together, so no orphan
-    # decl survives. The temp group numbering is unchanged.
+    # A temporary assigned on the way to the final destination can carry its declaration.
     _HOP_DEF_RX = re.compile(
         r'^(?:[A-Za-z_][\w.<>\[\]]* )?'
         r'((?:num|flag|real|obj)\d+|v\d+|t\d+) = ([\w.\[\]]+) ([+\-]) '
@@ -715,18 +708,7 @@ class _HighLevelMixin:
     _FLOAT_LIT_RX = re.compile(r'^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?[fFdD]?$')
 
     def _bare_rhs_needs_default(self, dt, rhs):
-        """True when a zero literal RHS cannot spell its declaration type.
-
-        Stack-slot zeroing renders `= 0` / `= 0f` under whatever type
-        the slot carries. That is fine for `object` (boxing), numerics,
-        and `bool` (normalized later), but `RaycastHit x = 0f` and
-        `T x = 0` are not C#. `= default` is the zero value in every one
-        of those shapes, so the rewrite is value-preserving. Only zero
-       -valued numerics rewrite: a nonzero literal under a mismatched
-        type keeps its faithful (if uncompilable) value instead of
-        baking in a different one. Anything else (calls, members, null,
-        strings, matching literals) is untouched. -- fix 97b
-        """
+        """Use default only when a numeric zero cannot initialize the declared local type."""
         if not rhs or dt == 'object':
             return False
         short = dt.rsplit('.', 1)[-1].rstrip('?')
@@ -843,32 +825,12 @@ class _HighLevelMixin:
                  for st, sh in zip(lines, shadow)]
         tok_of = {new: tok for tok, new in names.items()}
         gp_blocked = getattr(self.L, '_gp_blocked', ())
-        # `Foo.Method()` (bare, no `<T>`) is what a shared-generic call for a
-        # reference-type argument compiles down to (`GetComponent<T>()` and
-        # friends): IL2CPP calls the method's own unsubstituted signature,
-        # which returns the literal generic parameter `T`. `_bind`/etc.
-        # withhold that useless type (fix 21f, `_gp_blocked`) so a real hint
-        # from where the result is USED (its assignment target) can type the
-        # declaration instead -- and since that is the same type the call
-        # itself lost, re-attach it here as `<T>` too, but only for the
-        # bare-call shape this pattern actually produces (any call already
-        # carrying its own `<...>` didn't need this and is left untouched).
+        # A shared generic call may lose its return argument. Only restore it on a bare call when a
+        # typed destination supplied the missing hint.
         callno_rx = _re.compile(r'^(.*?\.\w+)\(\)(;)$')
-        # Heterogeneous box-temp guard (mi 1242 `Convert.ChangeType`):
-        # one stack slot is reused across switch arms with incompatible
-        # types, but the tracked tuple keeps a single arm's type (first
-        # or last write wins). Declaring the first occurrence with that
-        # tuple breaks every other arm (`System.DateTime dateTime1 =
-        # obj2; dateTime1 = flag1; ...`). When the chosen declaration is
-        # a namespaced type and some single-identifier assignment to the
-        # same local resolves to a different closed type, keep `object`
-        # (boxing is always safe). A single conflicting sample can be
-        # a mistyped lane/fragment artifact (mi 63027 `vector31 =
-        # real37`), so two distinct conflicting closed types are
-        # required; uncomparable (None) keys never vote. Single-
-        # identifier RHS only;
-        # calls/members/literals prove nothing and never fire the guard.
-        # Non-namespaced (primitive) declarations are out of scope.
+        # A reused stack slot can hold incompatible boxed values in different arms. Require two
+        # distinct conflicting closed types before falling back to object; a single conflict can be a
+        # partial register value.
         def _tracked_of_post(post):
             token = tok_of.get(post, post)
             ty = self._local_type(token) or getattr(self.L, 'slot_types', {}).get(token)
@@ -908,12 +870,8 @@ class _HighLevelMixin:
                     return False
             except Exception:
                 return False
-        # Unresolved native helpers (`sub_<hex>(...)`) carry no C#
-        # signature, so an argument position there imposes no parameter
-        # type on the temp: `&slot` / `slot` handed to one cannot veto the
-        # retype (mi 1242 `sub_18004a890(&obj1, 13, typeof(...), c)`, a
-        # box-staging slot reused across Convert.ChangeType arms). Resolved
-        # callees, ref/out/in, members, indexers and returns still veto.
+        # An unresolved sub_<hex> argument has no formal type. Known calls, address escapes and member
+        # uses can still rule out the new type.
         _HELPER_RX = _re.compile(r'(?<![\w.])sub_[0-9A-Fa-f]+\s*$')
         def _untyped_helper_arg(_sh, _pos):
             _d = 0
@@ -980,9 +938,7 @@ class _HighLevelMixin:
                         if _bm is None:
                             return True
                         _bt = _bm.group(1)
-                        # The binder's spelling is what the decl pass will print: an
-                        # undeclared/`var` binder resolves through `_decl_type_of`
-                        # (mi 1242 `v188 = &s_10;` prints `object obj10 = &obj1;`).
+                        # Resolve undeclared and var binders the same way the declaration pass will.
                         _bdt = _declmap.get(_bt)
                         if _bdt in (None, 'var') and _bt not in _dmulti:
                             try:
@@ -1137,21 +1093,14 @@ class _HighLevelMixin:
             out.append(st)
         return self._numeric_obj_retype(out)
 
-    # fix 135 (CS0019 slice): an untracked temp is declared `object`, so
-    # every arithmetic/compare use is `object op int` (CS0019). When every
-    # definition of the temp is provably integer -- int literals, integer
-    # operators, and other integer-declared locals (or itself) -- and no
-    # use treats it as a reference (member/index/call, null, is/as, casts,
-    # &/ref/out, __addr), declare it `int` (or `long` when a literal or a
-    # source needs 64 bits) and rename it into the num family. Anything
-    # unproven keeps `object`.
+    # Use int or long only when every definition is integral and no use requires a reference.
     _NOBJ_INT_TYPES = {
         'int': 'int', 'short': 'int', 'ushort': 'int', 'byte': 'int',
         'sbyte': 'int', 'System.Int32': 'int', 'System.Int16': 'int',
         'System.UInt16': 'int', 'System.Byte': 'int', 'System.SByte': 'int',
         'long': 'long', 'uint': 'long', 'System.Int64': 'long',
         'System.UInt32': 'long',
-        # fix 136: float lanes (`obj70 > 0.6f`) -> float/double
+        # Floating-point evidence selects float or double separately.
         'float': 'float', 'System.Single': 'float',
         'double': 'double', 'System.Double': 'double'}
     _NOBJ_RANK = {'int': 0, 'long': 1, 'float': 2, 'double': 3}
@@ -1710,11 +1659,9 @@ class _HighLevelMixin:
 
     @classmethod
     def _fence_trivial_arg(cls, text, masked=None):
-        """True when dropping an argument text loses no side effects.
+        """Check whether a fence argument can be discarded without losing an effect.
 
-        `masked` is the same argument's masked text (strings/comments
-        neutral); the fix-109 typeof-member shape is checked on it so
-        quoted text can never shape-match.
+        Match typeof member access on masked code to exclude strings and comments.
         """
         t = (text or '').strip()
         if not t:
@@ -1772,12 +1719,7 @@ class _HighLevelMixin:
 
     @staticmethod
     def _fence_bare_typeof(t):
-        """True for exactly `typeof(X)` (balanced, whole string).
-
-        The old prefix/suffix spelling also matched `typeof(X).Get()`
-        -- a call -- dropping its effects (never fired corpus-wide:
-        zero such fence args pre-fix-109, but the hole was real).
-        """
+        """Require a complete typeof expression. A call following typeof may have effects."""
         try:
             j = _HighLevelMixin._fence_typeof_end(t)
             return j is not None and j == len(t) - 1
@@ -1786,15 +1728,7 @@ class _HighLevelMixin:
 
     @staticmethod
     def _fence_typeof_member(t):
-        """True for exactly `typeof(X).Member` on masked text. -- fix 109
-
-        A single-level static access: no null dereference is possible
-        (unlike the already-accepted `obj.f` chains, which can NRE),
-        no calls, no indexers, no further member levels. `t` must be
-        masked (strings/comments neutral) so quoted text can never
-        shape-match. Multi-level paths, calls, indexers, operators,
-        and unbalanced input decline.
-        """
+        """Accept one member after a balanced typeof on masked code. Reject calls, indexers and chains."""
         try:
             j = _HighLevelMixin._fence_typeof_end(t)
             if j is None or j + 1 >= len(t):
@@ -1924,25 +1858,10 @@ class _HighLevelMixin:
             return None
 
     def _fence_temp_dead_scoped(self, masks, codes, idx, nm, depths):
-        """Scope-aware deadness for a fence-called temp. -- fix 108
+        """Check for reads of a fence result within its lexical scope.
 
-        The fix-107 method-wide check treats every same-name mention
-        as a read, so one colliding scratch temp (sibling scopes
-        re-declare: fix 97c) pins all of them. Lexical scoping proves
-        more: walking forward from the fence declaration at depth d0,
-        a mention reads the fence temp only while no intervening
-        re-declaration shadows it -- a same-block `T nm = ...`
-        rebinds it away outright, a nested declaration or
-        foreach/catch binder shadows its own subtree (tracked as
-        depths, pruned as blocks close), and mentions outside the
-        fence block decline exactly as before. A re-declaration
-        whose own initializer reads an outer `nm`, a `T nm = ...`
-        sharing its line with braces (its block depth is unplaceable
-        -- binder bodies are always exactly one deeper), or a mention
-        after a non-leading `}` (which the line-start depth cannot
-        place) all decline too.
-        Anything unrecognized declines; success needs zero genuine
-        reads. Never raises.
+        A declaration can shadow the name in its own block. Check its initializer for reads of the
+        previous value first. Keep the result whenever the scope of a reference is ambiguous.
         """
         try:
             if depths is None or idx < 0 or idx >= len(masks):
@@ -2072,19 +1991,10 @@ class _HighLevelMixin:
         return ind + self._FENCE_CALL_TEXT + ';' + tail + tail_line
 
     def _fence_void_calls(self, lines, m):
-        """Name proved fence-thunk calls `Thread.MemoryBarrier()`. -- fix 107
+        """Emit Thread.MemoryBarrier for a verified helper whose result is unused.
 
-        The thunk (and the fence body itself) provably reads nothing and
-        returns nothing, so only positions that need no value rewrite:
-        bare statements, void `; return;` tails, and declarations whose
-        temp is dead. Deadness is the fix-107 method-wide check plus
-        the fix-108 scope-aware check (same-name mentions bound to an
-        intervening re-declaration are different variables).
-        Arguments must each be side-effect free -- plain values plus
-        the fix-109 single-level `typeof(X).Member` static access
-        (else the site keeps its stub call); conditions, returns in
-        value methods, live temps, and Thread.MemoryBarrier itself
-        keep today's rendering. Never raises.
+        Allow bare statements, void tails and dead temporaries with discardable arguments. Exclude
+        the implementation of Thread.MemoryBarrier itself to avoid recursion.
         """
         try:
             if m is None:
@@ -2148,7 +2058,7 @@ class _HighLevelMixin:
         0x0E, 0x0F, 0x10, 0x12, 0x14, 0x18, 0x19, 0x1C, 0x1D))
 
     def _eq_addr_info(self, target):
-        """Operator proof for a shared address, else None. -- fix 110
+        """Operator proof for a shared address, else None.
 
         Every candidate must be a static 2-parameter bool method named
         `op_Equality` (with `Equals` twins allowed) or unanimously
@@ -2347,7 +2257,7 @@ class _HighLevelMixin:
             return None
 
     def _eq_operand_spelling(self, text, mtext, m, declmap, tdmap):
-        """Proven operand type spelling, else None. -- fix 110
+        """Proven operand type spelling, else None.
 
         String literals spell `string`; bare `this` spells its
         declaring type (reference types only); bare temps read their
@@ -2728,7 +2638,7 @@ class _HighLevelMixin:
             return None
 
     def _escape_keywords(self, lines):
-        """Escape C# keywords in member tails: `.x` -> `.x_`. -- fix 111
+        """Escape C# keywords in member tails: `.x` -> `.x_`.
 
         A reserved word after a dot is never a keyword use, so this is
         textual and safe; strings/comments are neutral on masked lines
@@ -2911,7 +2821,7 @@ class _HighLevelMixin:
         return ind + ''.join(out)
 
     def _fresh_array_brackets(self, lines):
-        """Parenthesize fresh-array creations before brackets. -- fix 112
+        """Parenthesize fresh-array creations before brackets.
 
         `new T[N][i]` parses as an invalid rank specifier and
         `new T[N](idx)[0]` (single argument, ldelema shape) as an
@@ -2938,7 +2848,7 @@ class _HighLevelMixin:
             return lines
 
     def _shared_equality_ops(self, lines, m):
-        """Fold unanimous == / != shared calls to operators. -- fix 110
+        """Fold unanimous == / != shared calls to operators.
 
         An address whose every candidate is a static 2-parameter bool
         `op_Equality` (`Equals` twins allowed) or unanimously
@@ -3398,12 +3308,9 @@ class _HighLevelMixin:
             return False
 
     def _shared_conv_line(self, line, amap):
-        """Rewrite a proven `(T)sub_X/*shared*/(arg)` conversion call.
+        """A caller-proven cast and a unanimous conversion family can identify the target.
 
-        The cast is fix-104 caller proof; `_shared_conv_target` adds
-        the unanimous-family proof. Emits the owner's conversion call
-        and drops the cast (the call now returns T). One bad span
-        keeps the line. Never raises.
+        Leave the line unchanged if any conversion span is ambiguous.
         """
         try:
             s = line
@@ -3499,19 +3406,10 @@ class _HighLevelMixin:
         return out
 
     def _shared_stub_casts(self, lines, m):
-        """Caller-proven `(T)` casts over unresolved `sub_X` calls. -- fix 104
+        """Cast unresolved shared calls only when the surrounding expression establishes the type.
 
-        Most shared-body references sit in `TYPE name = sub_X(...)`
-        position, where the declaration TYPE is the callee's proven need
-        (the object stubs return object for everything else). Whole
-        conditions prove `bool`, `return` proves the method's return
-        (void splits to call-then-return), plain assignments prove the
-        mapped decl type. Only direct value positions rewrite (root,
-        ternary arms with sub_-free conditions, `!`-chains, one paren
-        layer); anything nested deeper keeps the object spelling, and
-        any unparseable span declines the whole line. Real metadata
-        `sub_<hex>` names (obfuscated binaries) never stub or cast.
-        Never raises: one bad line keeps itself.
+        Use declarations, unambiguous assignments, return types and whole Boolean conditions.
+        Leave nested arguments, malformed spans and real methods named sub_<hex> unchanged.
         """
         try:
             lines = self._stub_receiver_decls(lines)
@@ -3727,33 +3625,17 @@ class _HighLevelMixin:
             return None
         if not re.fullmatch(r'[A-Za-z_@][\w@.]*', ty):
             return None
-        # only the last dotted component can be a parameter: qualified
-        # names like `TMPro.KerningPair` are closed, never params
-        # (fix-98 invariant). A bare T-like target (`new T()`,
-        # `new TMP_Character()`) still declines.
+        # Only the final type component can name a type parameter; namespaces can also begin with T.
         if re.fullmatch(r'T(?:\d+|[A-Z]\w*)?', ty.split('.')[-1].strip()):
             return None
         return ty
 
     def _bare_closed_new_type(self, t, tn, rhs):
-        """Closed `new` spelling for a bare-param hint, if provable. -- fix 101
+        """Recover a concrete local type from a closed new expression and a bare VAR or MVAR.
 
-        A tracked hint that is one bare VAR/MVAR (`T`, `T1`, `TValue` --
-        top-level 0x13/0x1e with a matching spelling) names no type at
-        all, while the same line's `new ObiPinConstraintsBatch()` /
-        `new List<int>()` is the exact closed allocation identity. The
-        declaration then takes the RHS spelling: `T x = new C(...)`
-        never compiles under any binding of `T` (no implicit conversion
-        from `C` to a bare parameter exists even with constraints), so
-        the declaration and its member-access uses can only gain
-        compilability, and no compiling method contains such a line to
-        regress. Decline on non-bare tuples (generic `List<T>` stays
-        fix-98 territory), non-bare spellings, unreadable openness,
-        open generic RHS (`new List<TKey>()`), bare `new T()` (no
-        information) and non-`new`/array/initializer RHS. Only the last
-        dotted component decides openness (`TMPro.KerningPair` is
-        closed). Never invents a type: the spelling
-        comes literally from the emitted RHS.
+        Only the final dotted component determines openness. Reject open targets, array
+        initializers and mismatched metadata. Constructed generic hints have a separate matching
+        rule.
         """
         try:
             te = (t[1] >> 16) & 0xFF
@@ -3882,7 +3764,6 @@ class _HighLevelMixin:
         stem = re.sub(r'[^A-Za-z0-9_]', '', stem)[:48]
         return stem if stem and stem != 'obj' else None
 
-    # one shared precompiled scanner (il2cpp/text.py); textpass uses it too
     _mask_literals = staticmethod(mask_literals)
 
     _SEM_TOKEN = re.compile(r'(?<![\w.])obj\d+\b')

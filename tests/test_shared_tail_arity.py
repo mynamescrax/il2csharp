@@ -1,21 +1,4 @@
-"""One shared body, one argument list: unresolved shared tails are bounded
-by the same arity proof `_call` uses.
-
-`_call` trims an ambiguous shared body's argument list to the largest
-declared arity among its candidates (batch 21j), because every candidate
-names a call into the same compiled machine code and therefore consumes the
-same argument registers. Tails never got that bound, so one VA printed
-`(x)` when called and `(x, 0)` when tail-jumped -- e.g. mscorlib
-`ConstructorInfo.GetHashCode` (mi 8752, `xor edx,edx; jmp 0x181b14c10`)
-rendered `sub_181b14c10/*shared body, 13 candidates*/(this, 0)` while
-`Delegate.GetHashCode` called the same address with `(this.m_target)`.
-
-The trim is deliberately narrow: only a trailing run of literal zeros goes,
-which is the plumbing value a shared forwarder zeroed into a register no
-candidate declares. A non-zero extra argument keeps today's spelling, so a
-registry-missed sharer whose extra register really is read (probed:
-`List`1.CopyTo`'s R8 at 0x180df9c30) is untouched.
-"""
+"""Unresolved shared tails and ordinary calls use the same argument bound."""
 import struct
 from types import SimpleNamespace as NS
 

@@ -40,8 +40,7 @@ Thumbs.db
 Desktop.ini
 
 # Repo-specific: large generated trees, private fixtures, backups
-# testgame/ is LOCAL ONLY (licensed game data; removed from git in the
-# 2026-09-28 history scrub — see docs/public_release.md). Never track it.
+# Keep licensed inputs and recovered source local.
 work/
 final_out/
 bckups/
@@ -54,6 +53,7 @@ il2csharp_out*/
 *.zip
 
 # Large report / snapshot artifacts (keep local, never track)
+/validation_reports/
 *.tail-args.jsonl.gz
 *.full.json
 *.methods.jsonl.gz

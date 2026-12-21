@@ -1,4 +1,9 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+
+from il2cpp.prelude import HAVE_ICED
+
+if HAVE_ICED:
+    from il2cpp.prelude import IReg
 
 GPRS = ['RAX', 'RCX', 'RDX', 'RBX', 'RSP', 'RBP', 'RSI', 'RDI'] + [f'R{i}' for i in range(8, 16)]
 
@@ -57,15 +62,8 @@ MANGLED_IDENT_RX = re.compile(
     r'|<>[\w`]*(?:\|[\w`]+)*')
 
 
-# String/char literals and comments are blanked by one precompiled scanner
-# (it replaces two copies of a character loop, dec/highlevel.py and
-# dec/textpass.py). Alternation order is load-bearing: comments come
-# before quotes, so a quote inside `//` or `/* */` never opens a literal,
-# and the closed block comment precedes the one left open. Each quoted
-# branch is an unrolled loop with an optional closer, so it takes exactly
-# what the old loop took -- up to the matching quote, else to end of line --
-# and has no shorter parse to backtrack into (`@"a""` stays one
-# unterminated verbatim string, not `@"a"` plus a stray quote).
+# Match comments before quotes and closed block comments before open ones. An unterminated string
+# extends to the end of its line, including doubled quotes in verbatim text.
 _MASK_RX = re.compile(
     r'//[^\r\n\x85\u2028\u2029]*'
     r'|/\*.*?\*/'
@@ -346,14 +344,10 @@ _WIDE_TWIN_CASTS = frozenset((
 
 
 def _canon_wide_cast(s):
-    """`((T*)inner)[0]` -> `*(inner)` for primitive pointer casts.
+    """Normalize a typed store and its write-barrier twin to the same raw lvalue.
 
-    Fix 102 renders raw native-width stores width-preserving while the
-    write-barrier twin still renders raw, so the twin comparison meets
-    on the raw spelling. Recursive: a width cast can wrap a byte-cast
-    read (`((uint*)((byte*)b + 0x10)[0] + N)[0]`). Anything unparseable
-    passes through unchanged; non-cast parens never match (the `*`
-    before `)` is required).
+    A width cast can contain a byte-pointer read. Recurse through complete casts and leave
+    unparseable expressions unchanged.
     """
     out = []
     i, n = 0, len(s)
@@ -376,7 +370,7 @@ def _canon_wide_cast(s):
                 j += 1
             if j < n and s.startswith('[0]', j + 1):
                 inner = s[k:j]
-                # fix 124: the wide spelling byte-addresses its offset,
+                # the wide spelling byte-addresses its offset,
                 # `((T*)((byte*)E + N))[0]`; the raw twin is `*(E + N)`.
                 if inner.startswith('((byte*)') and _paren_spans_all(inner):
                     inner = inner[len('((byte*)'):-1]
@@ -454,15 +448,11 @@ def bit_condition(text):
 
 
 def strip_outer(t):
-    """Remove one redundant outermost paren layer (statement-level RHS).
-    Never strips a layer that's protecting a top-level ternary: `?:` binds
-    looser than everything else, so once this text is embedded as an
-    OPERAND elsewhere (not every caller is statement-level -- the
-    conditional-branch builder composes `lt OP rhs` from it), `(cond ? a :
-    b) OP c` and `cond ? a : b OP c` are different expressions. Found
-    live: a CMOV-derived ternary losing its parens there and reading as
-    `if (cond ? a : b <= null)` -- parses as `cond ? a : (b <= null)`, not
-    `(cond ? a : b) <= null` -- batch 27."""
+    """Strip a redundant outer pair unless it protects a top-level conditional expression.
+
+    Callers can embed the result in a comparison. Removing those parentheses would attach the
+    comparison to the false arm alone.
+    """
     while _outer_parens(t) and not _has_top_ternary(t[1:-1]):
         t = t[1:-1].strip()
     return t

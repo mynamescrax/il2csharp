@@ -1,13 +1,4 @@
-"""Loop-carried IsInst proof primitive pins (no source change).
-
-Provenance: docs/todo.md loop-carried proof loss (~25 sites, needs
-dry-header discriminating test, not a textual rule) + landing-9
-soundness kernel (params/fields/statics never prove exact).
-
-Covers il2cpp/expr.py::_merge_arr_proof only -- the merge-unanimity
-in il2cpp/dec/analyze.py:479-484 composes this primitive per path.
-A textual fold rule without these discriminants would over-fire.
-"""
+"""Only unanimous allocation evidence can establish an exact array type across a loop."""
 from il2cpp.expr import Expr, _merge_arr_proof
 
 

@@ -3,7 +3,12 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from il2cpp import Emitter, Expr, Il2Cpp, Lifter, MethodDef
+from dotnet_case import execute
+from il2cpp import Block, Emitter, Expr, FieldDef, Il2Cpp, Lifter, MethodDef, ParamDef, demo
+from il2cpp.cli import _load_runtime, find_game_files
+from il2cpp.prelude import IncompleteLift
+from synth_x64 import Asm
+from test_runtime_helpers import ENTRY, EXPORT, HELPER, OTHER, SLOT, sample
 
 VOID = (0, 0x01 << 16)
 INT = (0, 0x08 << 16)
@@ -42,10 +47,7 @@ def bare_il(typedefs, types):
                                     'different offset', 'other call', 'effect before', 'effect after',
                                     'hidden', 'generic', 'side entrance', 'pad', 'partial store'])
 def test_inlined_base_constructor_needs_exact_inherited_writes(change):
-    from il2cpp import Block
     from il2cpp.iterator_ctor import fold_inlined_constructors
-    from synth_x64 import Asm
-    from test_runtime_helpers import ENTRY, EXPORT, HELPER, OTHER, sample
     prefix = '48895c2408 57 4883ec20 8bfa 488bd9 33d2'
     epilogue = '488b5c2430 4883c420 5f c3'
     parent = Asm(HELPER).raw(prefix).call(OTHER).raw('897b10 ' + epilogue).assemble()
@@ -350,7 +352,6 @@ def test_constructor_arguments_run_before_the_call_that_uses_them():
 
 
 def test_constructor_cannot_capture_a_later_block_or_an_escaped_input():
-    from il2cpp import Block
     from il2cpp.cfg import _Sink
     lift = completion_lifter()
     recv = fresh()
@@ -387,7 +388,6 @@ def test_constructor_pseudo_calls_promote_with_arguments():
 
 
 def test_constructor_chaining_keeps_argument_order_and_single_evaluation(tmp_path):
-    from test_computed_values import execute
     emitter = Emitter.__new__(Emitter)
     comment = '// 0x100: call first'
     lines = [comment, 'int num1 = Child.Observe(n);', 'int num2 = Child.Observe(n + 1);',
@@ -414,7 +414,6 @@ def test_constructor_chaining_keeps_argument_order_and_single_evaluation(tmp_pat
 
 
 def test_initializer_keeps_shared_inputs_and_their_evaluation_order(tmp_path):
-    from test_computed_values import execute
     emitter = Emitter.__new__(Emitter)
     init, body = emitter._ctor_body([
         'int num1 = Next(n);', 'int num2 = Next(num1);', 'int num3 = Next(32);',
@@ -448,7 +447,6 @@ def test_initializer_keeps_shared_inputs_and_their_evaluation_order(tmp_path):
 
 
 def test_distinct_constructor_arms_do_not_lose_the_null_path(tmp_path):
-    from test_computed_values import execute
     emitter = Emitter.__new__(Emitter)
     lines = [
         'if (s == null)', '{', '    base..ctor(0, 2);', '    other = -1;', '    return;', '}',
@@ -489,7 +487,6 @@ def test_constructor_literals_and_comments_cannot_capture_local_identifiers():
     ['if (s == null)', '{', '    base..ctor(1);', '}', 'base..ctor(2);'],
 ])
 def test_constructor_does_not_let_the_last_call_win(lines):
-    from il2cpp.prelude import IncompleteLift
     with pytest.raises(IncompleteLift, match='initializer'):
         Emitter.__new__(Emitter)._ctor_body(lines)
 
@@ -513,7 +510,6 @@ def test_legacy_shared_chain_keeps_object_only_for_an_object_receiver():
 
 
 def test_initializer_preserves_overload_selection_and_boxed_values(tmp_path):
-    from test_computed_values import execute
     e = Emitter.__new__(Emitter)
     init, rest = e._ctor_body(['long first = 1;', 'object second = "x";',
                                'base..ctor(first, second);', 'return;'])
@@ -542,13 +538,11 @@ def test_initializer_preserves_overload_selection_and_boxed_values(tmp_path):
     ['int n = Read();', 'int n = Read();', 'base..ctor(n);'],
 ])
 def test_unproved_constructor_preludes_stay_unrecovered(code):
-    from il2cpp.prelude import IncompleteLift
     with pytest.raises(IncompleteLift, match='initializer'):
         Emitter.__new__(Emitter)._ctor_body(code)
 
 
 def test_value_used_only_in_the_body_is_captured_before_the_base_call(tmp_path):
-    from test_computed_values import execute
     e = Emitter.__new__(Emitter)
     init, body = e._ctor_body(['long num1 = Before(n);', 'base..ctor(n);', 'this.old = num1;'])
     execute(tmp_path, '''class Parent {
@@ -564,8 +558,6 @@ def test_value_used_only_in_the_body_is_captured_before_the_base_call(tmp_path):
 
 
 def type_with_initializers(tmp_path, first, second, *, chain=False):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
     demo.write_demo(tmp_path)
     meta, il = _load_runtime(*find_game_files(tmp_path), False)
     td = meta.typedefs[1]
@@ -583,7 +575,6 @@ def type_with_initializers(tmp_path, first, second, *, chain=False):
 
 @pytest.mark.parametrize('chain', [False, True])
 def test_common_field_initializer_runs_once_before_the_base_observer(tmp_path, chain):
-    from test_computed_values import execute
     prefix = ['int num1 = Demo.ScoreRules.StartingScore();', 'this.score = num1;']
     e, text = type_with_initializers(tmp_path, prefix, [] if chain else prefix, chain=chain)
     assert e.failed == 0 and text.count('StartingScore()') == 1, text
@@ -617,8 +608,6 @@ def test_field_initializers_require_a_common_ordered_parameter_independent_prefi
 
 
 def initializer_owner(tmp_path):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
     demo.write_demo(tmp_path)
     meta, il = _load_runtime(*find_game_files(tmp_path), False)
     parent, child = meta.typedefs[:2]
@@ -638,7 +627,6 @@ TRIGGER = 'System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(ty
 
 
 def test_base_type_initializer_runs_after_argument_evaluation_and_before_constructor(tmp_path):
-    from test_computed_values import execute
     e, child = initializer_owner(tmp_path)
     init, rest = e._ctor_body(['int num1 = Demo.Trace.Record(2);', TRIGGER, 'base..ctor(num1);'], child)
     execute(tmp_path, '''namespace Demo {
@@ -664,7 +652,6 @@ def test_base_type_initializer_runs_after_argument_evaluation_and_before_constru
 
 @pytest.mark.parametrize('change', ['wrong owner', 'no cctor', 'later effect', 'indirect target'])
 def test_implicit_initialization_requires_a_proven_type_and_position(tmp_path, change):
-    from il2cpp.prelude import IncompleteLift
     e, child = initializer_owner(tmp_path)
     guard = TRIGGER.replace('Demo.ScoreRules', 'Demo.RoundTimer') if change == 'wrong owner' else TRIGGER
     if change == 'no cctor':
@@ -710,13 +697,11 @@ def test_receiver_capture_survives_parameterless_parent(tmp_path):
     ['if (p == null)', '{', 'base..ctor(1);', 'return;', '}', 'base..ctor(Change(ref p));'],
 ])
 def test_ambiguous_or_malformed_constructor_arguments_never_promote(code):
-    from il2cpp.prelude import IncompleteLift
     with pytest.raises(IncompleteLift, match='initializer'):
         Emitter.__new__(Emitter)._ctor_body(code)
 
 
 def test_branch_computed_initializer_evaluates_only_the_taken_arm(tmp_path):
-    from test_computed_values import execute
     e = Emitter.__new__(Emitter)
     lines = ['int score;', 'if (item == null)', '{', '    score = -1;', '}', 'else', '{',
              '    int read = item.Read();', '    if (read <= 0)', '    {', '        score = read;',
@@ -751,7 +736,6 @@ def test_branch_computed_initializer_evaluates_only_the_taken_arm(tmp_path):
     ['n = this.score;'], ['return;'], ['n = n + 1;'], ['n = 1; Log();'], ['n = 1;', 'goto L_1;'],
 ])
 def test_branch_computed_initializer_rejects_unaccounted_statements(other):
-    from il2cpp.prelude import IncompleteLift
     e = Emitter.__new__(Emitter)
     with pytest.raises(IncompleteLift, match='initializer'):
         e._ctor_body(['int n;', 'if (flag)', '{', 'n = Next();', '}', 'else', '{',
@@ -759,11 +743,6 @@ def test_branch_computed_initializer_rejects_unaccounted_statements(other):
 
 
 def field_parent(tmp_path, change):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
-    from synth_x64 import Asm
-    from test_runtime_helpers import ENTRY, HELPER, OTHER, EXPORT, sample
-
     def constructor(ip, setup, value, target, suffix=''):
         seq = Asm(ip).raw('48895c2408 57 4883ec20 488bd9 ' + setup + ' 33d2').call(target)
         return seq.raw(value + ' ' + suffix + ' 488b5c2430 4883c420 5f c3').assemble()
@@ -825,7 +804,6 @@ def test_both_constructor_arms_preserve_distinct_arguments_and_only_one_call(tmp
              'int n = text.Length;', 'base..ctor(n, "present"); return;', '}']
     init, body = e._ctor_body(lines, child)
     assert not body
-    from test_computed_values import execute
     execute(tmp_path, '''class Parent {
         public string Result;
         public Parent(int n,string s){Result=n+s;}
@@ -842,8 +820,6 @@ def test_both_constructor_arms_preserve_distinct_arguments_and_only_one_call(tmp
                                     'current type', 'two parents', 'wrong value', 'not this', 'byref',
                                     'hidden argument', 'caller mismatch', 'generic', 'static', 'nonvoid'])
 def test_parameterized_shared_base_constructor_requires_a_unanimous_signature(tmp_path, change):
-    from il2cpp import ParamDef, demo
-    from il2cpp.cli import _load_runtime, find_game_files
     demo.write_demo(tmp_path)
     meta, il = _load_runtime(*find_game_files(tmp_path), False)
     root, parent, child = meta.typedefs
@@ -891,8 +867,6 @@ def test_parameterized_shared_base_constructor_requires_a_unanimous_signature(tm
 
 @pytest.mark.parametrize('change', ['', 'not static', 'side effect', 'wrong type', 'ambiguous', 'other owner'])
 def test_static_member_can_trigger_its_own_type_before_the_base_call(tmp_path, change):
-    from il2cpp import demo
-    from il2cpp.prelude import IncompleteLift
     e, child = initializer_owner(tmp_path)
     caller, method = e.meta.methods[5], e.meta.methods[4]
     arg = 'points'
@@ -917,10 +891,6 @@ def test_static_member_can_trigger_its_own_type_before_the_base_call(tmp_path, c
 
 def getter_owner(tmp_path, change, static=False):
     from dataclasses import replace
-    from il2cpp import FieldDef, demo
-    from il2cpp.cli import _load_runtime, find_game_files
-    from synth_x64 import Asm
-    from test_runtime_helpers import ENTRY, OTHER, sample
     demo.write_demo(tmp_path)
     meta, original = _load_runtime(*find_game_files(tmp_path), False)
     if static:
@@ -984,7 +954,6 @@ def getter_owner(tmp_path, change, static=False):
 
 @pytest.mark.parametrize('change', ['', 'virtual', 'no fence', 'other field', 'no property', 'extra statement'])
 def test_initializer_restores_only_a_matching_fenced_getter(tmp_path, change):
-    from il2cpp.prelude import IncompleteLift
     e, td, m = getter_owner(tmp_path, change)
     body = ['Demo.Token token1;', 'if (points == null)', '{', 'token1 = default;', '}', 'else', '{',
             'Demo.State s = points.state;', 'System.Threading.Thread.MemoryBarrier();',
@@ -1004,7 +973,6 @@ def test_initializer_restores_only_a_matching_fenced_getter(tmp_path, change):
 @pytest.mark.parametrize('change', ['', 'no property', 'missing cctor', 'not zero', 'second getter',
                                     'wrong consumer', 'wrong owner', 'argument', 'different address'])
 def test_shared_default_getter_needs_exact_result_trigger_and_consumer(tmp_path, change):
-    from il2cpp.prelude import IncompleteLift
     e, td, m = getter_owner(tmp_path, change, static=True)
     guard = TRIGGER.replace('Demo.ScoreRules', 'Demo.Token')
     body = [guard, 'Demo.Token t = (Demo.Token)sub_1000/*shared body, 2 candidates*/(0);', 'base..ctor(t);']
@@ -1032,7 +1000,6 @@ def test_field_initializer_cannot_capture_a_constructor_local_or_an_unproved_cal
 
 
 def test_argument_mutation_happens_before_the_earlier_parameter_is_read(tmp_path):
-    from test_computed_values import execute
     e, td = initializer_owner(tmp_path)
     init, body = e._ctor_body(['int x = Change(ref points);', 'base..ctor(points, x);'], td, e.meta.methods[5])
     execute(tmp_path, '''class Base {
@@ -1048,7 +1015,6 @@ def test_argument_mutation_happens_before_the_earlier_parameter_is_read(tmp_path
 
 @pytest.mark.parametrize('guard', ['if (ready)', 'else', 'while (ready)', 'L_1:', 'if (ready)\n{'])
 def test_inert_base_does_not_justify_conditional_promotion(tmp_path, guard):
-    from il2cpp.prelude import IncompleteLift
     e, td = initializer_owner(tmp_path)
     e._inert_base = lambda td: True
     lines = guard.splitlines() + ['base..ctor();']
@@ -1058,7 +1024,6 @@ def test_inert_base_does_not_justify_conditional_promotion(tmp_path, guard):
 
 @pytest.mark.parametrize('change', ['different overload', 'guard mutation', 'ref guard'])
 def test_first_arm_with_continuation_needs_stable_guard_and_target(tmp_path, change):
-    from il2cpp.prelude import IncompleteLift
     e, td = initializer_owner(tmp_path)
     caller, target = e.meta.methods[5], e.meta.methods[3]
     meta = e.meta
@@ -1073,8 +1038,6 @@ def test_first_arm_with_continuation_needs_stable_guard_and_target(tmp_path, cha
 
 
 def test_a_managed_or_unproved_helper_name_cannot_imply_class_initialization(tmp_path):
-    from synth_x64 import Asm
-    from test_runtime_helpers import ENTRY, HELPER, SLOT, sample
     e, _ = initializer_owner(tmp_path)
     a = Asm(ENTRY)
     a.items.append(('rip', (bytes.fromhex('488b0d'), SLOT, b'')))

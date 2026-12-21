@@ -1,8 +1,17 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import os
+import re
+import struct
+import sys
+from typing import List, Optional
+
+from il2cpp.prelude import HAVE_ICED, IncompleteLift
 from il2cpp.binary import body_backend_error
 from il2cpp.common import csharp_type_name
 from il2cpp.constructors import _ConstructorMixin
-from il2cpp.csharp import FA_INITONLY, FA_LITERAL, FA_STATIC, FIELD_VIS, METH_VIS, TYPE_VIS, UsingTracker, field_attrs, nameof_sugar, strip_namespaces, collision_heads, real_sub_names, source_field_name
+from il2cpp.csharp import (
+    FA_INITONLY, FA_LITERAL, FA_STATIC, FIELD_VIS, METH_VIS, TYPE_VIS, UsingTracker, field_attrs,
+    nameof_sugar, strip_namespaces, collision_heads, real_sub_names, source_field_name,
+)
 from il2cpp.lifter import Lifter
 from il2cpp.metadata import ImageDef, MethodDef, TypeDef, parameter_modifier, source_params
 from il2cpp.names import reserve_name, safe_ident, sanitize, sanitize_qualifier, source_path
@@ -14,6 +23,10 @@ from il2cpp.text import MANGLED_IDENT_RX, mask_literals, reindent, rename_tokens
 from il2cpp import rawaddr
 from il2cpp.pinvoke import dllimport_attribute, stub_arguments
 from il2cpp.shared_field import generic_member_body
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, DecoderOptions, Formatter, FormatterSyntax, Mnemonic
+
 
 def _comment_text(value):
     """Keep metadata and diagnostic text inside a single C# comment."""
@@ -305,16 +318,11 @@ class Emitter(_ConstructorMixin):
             return False
 
     def _pub(self, vis):
-        """Fix 127, opt-in `--publicize`: every declared accessibility
-        renders `public` (types, nested types, fields, methods, ctors,
-        properties, events, delegates), the way a publicized reference
-        assembly does. Native code reads private backing fields and
-        internal members across images because IL2CPP inlines accessors
-        and ignores accessibility, so a faithful body cannot compile
-        against the faithful declarations (CS0122). Off by default: the
-        default tree keeps the metadata's accessibility. An empty
-        modifier (explicit interface implementation, interface member,
-        static ctor) stays empty."""
+        """Apply --publicize to explicit accessibility modifiers.
+
+        Interface members, explicit implementations and static constructors can require an empty
+        modifier.
+        """
         if vis and getattr(self, 'publicize', False):
             return 'public '
         return vis
@@ -330,9 +338,7 @@ class Emitter(_ConstructorMixin):
         vis = self._pub(vis)
         lines = []
         if f & 0x20:
-            # interfaces are implicitly abstract: 0x80 is always set
-            # alongside 0x20, so excluding abstract here misread nearly
-            # every interface as a class (fix 113).
+            # Interface types also carry the abstract bit.
             kw = vis + 'partial interface'
         elif td.is_enum:
             kw = vis + 'enum'
@@ -353,8 +359,7 @@ class Emitter(_ConstructorMixin):
         elif td.is_valuetype:
             kw = vis + 'partial struct'
         elif (f & 0x80) and (f & 0x100):
-            # abstract + sealed with no instance content anywhere
-            # (census over the fixture) is a static utility class.
+            # Static classes must have no instance members.
             kw = vis + 'static partial class'
         else:
             kw = vis + 'partial class'
@@ -764,15 +769,7 @@ class Emitter(_ConstructorMixin):
     _STATE_MACHINE_RX = re.compile(r'^<([^>]+)>d__(\d+)$')
 
     def _state_machine_note(self, td: TypeDef) -> Optional[str]:
-        """`// iterator state machine for Foo (...)` above a compiler-generated
-        `<Foo>d__N` type, else None.
-
-        The name only nominates the type: the typedef must own a MoveNext
-        (the method is the proof; 543 of 543 nominated types on the fixture
-        have one, but a name is not evidence) and the interface list picks
-        the label -- IAsyncStateMachine is async, IEnumerator is iterator.
-        A type that lists both or neither gets no note rather than a guess.
-        """
+        """Describe a generated state machine only when MoveNext and a single matching interface agree."""
         m = self._STATE_MACHINE_RX.match(td.name or '')
         if m is None:
             return None
@@ -903,7 +900,7 @@ class Emitter(_ConstructorMixin):
             mods = vis
             if is_static_field:
                 mods += 'static '
-            # fix 127: `--publicize` also drops `readonly` -- inlined
+            # `--publicize` also drops `readonly` -- inlined
             # native ctors/initializers store to init-only fields from
             # other types (CS0191 once the CS0122 wall is gone)
             if fa & FA_INITONLY and not getattr(self, 'publicize', False):
@@ -1266,7 +1263,7 @@ class Emitter(_ConstructorMixin):
         Reading it back is the original declaration, so the lifted
         marshalling plumbing is replaced by what the source actually said.
         Only a proven PInvokeImpl flag and a fully decoded struct qualify;
-        everything else keeps its lifted body. -- fix 145
+        everything else keeps its lifted body.
         """
         if body_backend_error(self.il.bin):
             return None
@@ -1625,7 +1622,6 @@ class Emitter(_ConstructorMixin):
             members = {mn: en for mn, en in members.items() if en in toks}
             if members:
                 buf = nameof_sugar(buf, members)
-        # Fix 128, opt-in `--raw-addr`: `(byte*)E` -> `(byte*)__addr(E)`
         raw = False
         if getattr(self, 'raw_addr', False):
             buf, raw = rawaddr.rewrite_lines(buf)

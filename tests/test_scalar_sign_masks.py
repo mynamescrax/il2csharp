@@ -3,7 +3,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from dotnet_case import run_case
+from dotnet_case import execute as run_csharp, run_case
 from il2cpp import Expr
 from test_native_values import FLOAT, INT, execute, lifter
 
@@ -101,8 +101,7 @@ def test_double_sign_operations_preserve_negative_zero_and_nan_bits(tmp_path):
     neg = masked('57', 1 << 63, 'c3', DOUBLE, ret=DOUBLE, width=8)
     absolute = masked('54', (1 << 63)-1, 'c3', DOUBLE, ret=DOUBLE, width=8, math_abs=True)
     assert 'Math.Abs' not in absolute
-    from test_computed_values import execute
-    execute(tmp_path, '''class Test {
+    run_csharp(tmp_path, '''class Test {
         static double Neg(double x) => ''' + neg + ''';
         static double Abs(double x) => ''' + absolute + ''';
         static void Main(){

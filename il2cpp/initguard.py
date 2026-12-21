@@ -1,37 +1,15 @@
-"""Metadata-init flag guards (the `s_Il2CppMethodInitialized` idiom) -- fix 142.
+"""Recognize lazy IL2CPP metadata initialization guarded by a flag byte.
 
-IL2CPP wraps a method's lazy runtime-metadata setup in a one-shot flag:
-
-    cmp byte [rip+X],0 ; <gap> ; jne T
-    (lea rcx,[rip+Y] ; call init_meta) x N ; <body>
-    mov byte [rip+X],1
-  T:
-
-Skip the comparison, branch, `lea rcx` / `call init_meta` pairs, proven
-register restores and final flag store. Keep the intervening instructions in
-the gap; an unproven operation inside the conditional body keeps the guard. `Decompiler._guards` and the flat
-`Lifter.lift` both call this one function, so the two cannot drift.
-
-The windows come from a census of this fixture (116,178 methods, 64,017
-guards, `work/overnight/probe_guard.py`), not from another binary:
-
-* The guard branch is always `jne`, and in all 64,017 guards every
-  instruction between the cmp and the jne leaves EFLAGS alone. The gap
-  rule is therefore exact -- non-branching, no EFLAGS read or write, so
-  the jne still consumes the cmp -- instead of a mnemonic list. The old
-  rule (MOV/MOVZX within four instructions) missed 8,998 guards in 8,092
-  methods: SIMD saves and spills sit in the gap, and the jne is often the
-  fifth instruction or later. Recognized guards flatten at a gap of 8
-  (63,651) and reach 63,980 of 64,016 at 16.
-* The flag store lands at jne + 2N + 1 for N inlined inits, up to 157
-  instructions, so the body is bounded by the jne target T and BODY_MAX
-  is only a runaway cap. Conditional moves inside the body need a
-  matching pre-branch value. A move alone can read memory or change a result.
-* `lock or [rsp],0`, MSVC's memory barrier, counts in the body only once
-  the init call has been seen. This fixture has none (0 of 116,178
-  methods); other IL2CPP builds emit it ahead of the flag store.
+A zero comparison and jne guard one or more lea/call pairs followed by a store of one to the same
+byte. The branch target must immediately follow the store. Preserve intervening instructions that
+leave flags untouched. A reload in the guarded body needs a matching saved input. Only accept a
+memory barrier after a verified initializer call.
+The branch target bounds the body; GAP_MAX and BODY_MAX limit the scan. Both lifting paths share
+this analysis.
 """
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.equivalent_binary import _writable
 from il2cpp.runtime.meta import IMM_OPS
 from il2cpp.text import imm_of, reg_name
@@ -41,6 +19,7 @@ GAP_MAX = 16
 BODY_MAX = 1024
 
 if HAVE_ICED:
+    from il2cpp.prelude import FlowControl, IReg, MemorySizeExt, Mnemonic, OpKind
     from iced_x86 import InstructionInfoFactory, OpAccess, RegisterExt
     _INFO = InstructionInfoFactory()
     _WRITES = (OpAccess.WRITE, OpAccess.READ_WRITE, OpAccess.COND_WRITE, OpAccess.READ_COND_WRITE)

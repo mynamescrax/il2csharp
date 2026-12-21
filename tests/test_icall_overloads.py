@@ -15,7 +15,6 @@ from il2cpp import Il2Cpp, MethodDef, ParamDef
 
 INT = (0, 0x08 << 16)
 BYREF_INT = (0, (0x08 << 16) | (1 << 29))
-R4 = (0, 0x0c << 16)
 STRING = (0, 0x0e << 16)
 
 

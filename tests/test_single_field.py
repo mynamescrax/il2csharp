@@ -1,4 +1,4 @@
-"""Single-field assign fold (F2-C1) unit pins, no fixture needed."""
+"""Single-field assignment recovery and cases where the member must stay explicit."""
 from types import SimpleNamespace as NS
 
 from il2cpp import Decompiler, Lifter
@@ -96,8 +96,6 @@ def test_decline_call_rhs():
 
 def test_decline_wrong_field():
     d = dec()
-    lines = ["System.TimeSpan timeSpan2 = offset._ticks;",
-             "System.TimeSpan offset = t0;".replace("offset", "other")]
     body = ["System.TimeSpan timeSpan2 = offset.dateData;",
             "System.TimeSpan offset = t0;"]
     assert d._single_field_assign_fold(body, None) == body

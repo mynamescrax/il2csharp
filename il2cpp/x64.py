@@ -1,7 +1,9 @@
-from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.text import bit_condition, GPRS, GPR_ALIAS, _int_lit, _outer_parens
+from il2cpp.prelude import HAVE_ICED
+from il2cpp.text import bit_condition, GPRS, _int_lit, _outer_parens
+from il2cpp.text import GPR_ALIAS as GPR_ALIAS
 
 if HAVE_ICED:
+    from il2cpp.prelude import FlowControl, IReg, Mnemonic, OpKind
     from iced_x86 import RegisterExt
 
 GPR_NAMES = {getattr(IReg, n): n for n in GPRS} if HAVE_ICED else {}
@@ -56,20 +58,14 @@ def direct_entry(binary, va, *, allowed=None, max_hops=7):
 
 
 def _reg_size(r):
-    """Byte width of an iced Register, or 0 when unavailable (fix 61c:
-    a zero-extension's mask must match the SOURCE width)."""
+    """Return an iced register’s width in bytes, or zero if unavailable."""
     try:
         return RegisterExt.size(r) if HAVE_ICED else 0
     except (ValueError, TypeError, OverflowError):
         return 0
 
 
-# --- flag-specific branch recovery (fix 60) ---------------------------
-# The six jumps CMP_OPS deliberately never mapped -- JS/JNS/JO/JNO/JP/JNP --
-# and their CMOV twins read a single flag rather than a comparison, so they
-# have no operator to splice. What they mean is decidable from WHICH
-# instruction set the flags, which `Lifter.flags`' property setter records
-# in `_flags_mn`. Census: work/census_b52_unknown.py.
+# A sign, parity or overflow branch depends on the instruction that produced its flags.
 _SIGN_SETTERS = set()
 _FLOAT_SETTERS = set()
 _JS_MN = _JNS_MN = _JP_MN = _JNP_MN = _TEST_MN = None
@@ -111,15 +107,7 @@ def _paren(t):
 
 
 def _is_non_nan_literal(t):
-    """True when `t` parses as a numeric literal (never NaN). -- fix 106
-
-    No numeric literal spelling denotes NaN (NaN renders as
-    `float.NaN`/`double.NaN`), so an `IsNaN(<literal>)` arm is
-    provably false and the parity-jump fold drops it. Integer
-    spellings reuse `_int_lit` (hex/decimal, fix87 `0f`/`1d`
-    identities); anything else must float-parse finite. Names,
-    unknowns, member access and exotic spellings keep their arm.
-    """
+    """Check whether the complete text is a numeric literal that cannot be NaN."""
     if not t:
         return False
     try:
@@ -163,9 +151,7 @@ def flag_cond(setter, br, lt, rt):
             # sign of a; `test a,b` to the sign of a & b
             sign = lt if rt in ('null', '0', lt, '?') else '%s & %s' % (lt, rt)
         else:
-            # cmp a,b sets SF to sign(a-b), which is NOT `a < b` when the
-            # subtraction can overflow -- and the census finds no such site
-            # in this corpus, so it stays honest rather than guessed
+            # The sign of a - b cannot establish a < b if subtraction overflows.
             return None
         if not sign or sign == '?':
             return None

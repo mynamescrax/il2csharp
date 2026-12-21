@@ -1,22 +1,14 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+import struct
 from functools import lru_cache
+
 from il2cpp.common import _SYS_CSHARP, csharp_type_name
 
 _NONASCII_RX = re.compile(r'[^\x00-\x7f]+')
 
 
 def _escape_unicode(m):
-    """One non-ASCII codepoint -> `_uXXXX`.
-
-    Obfuscated builds rename members to words drawn from a private Unicode
-    alphabet (Phasmophobia 2026: 157,834 names over 32 Malayalam codepoints,
-    nine characters each). Mapping every such character to one `_` collapsed
-    whole types onto the same `_________` identifier -- 99,397 method
-    declarations were left with no identity of their own and 98,403 of them
-    collided inside their declaring type. Escaping keeps every name distinct,
-    legal (it always starts with `_`), idempotent, and a pure function of the
-    codepoint, so output stays deterministic.
-    """
+    """Escape each code point separately so distinct Unicode names retain their identity."""
     return ''.join('_u%04x' % ord(ch) for ch in m.group(0))
 
 
@@ -34,16 +26,10 @@ def sanitize(n: str) -> str:
 
 
 def emit_ident(n: str) -> str:
-    """Spelling for a metadata name at a REFERENCE site.
+    """Use the declaration’s escaped spelling for non-ASCII references.
 
-    Every declaration is already spelled through `safe_ident(sanitize(...))`,
-    but the call, field and type reference paths printed the raw metadata
-    name, so an obfuscated member was declared `_________` and called by its
-    raw name -- an identifier C# cannot even lex when it starts with a
-    combining mark (U+0D3B is category Mn). ASCII names are returned
-    unchanged on purpose: every non-obfuscated fixture keeps its exact bytes,
-    and the exotic-ASCII spellings stay wherever the existing passes put
-    them.
+    Keep ASCII names intact here. Later passes handle generated names and keyword escaping in
+    their syntactic context.
     """
     if n.isascii():
         return n

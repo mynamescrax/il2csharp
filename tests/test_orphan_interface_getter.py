@@ -3,8 +3,7 @@ import pytest
 
 from dotnet_case import run_case
 from test_member_recovery import fixture
-from test_review113_type_decls import I_INT, td_base
-from test_review114_method_flags import method
+from emitter_case import I_INT, method, td_base
 
 
 def orphan():
@@ -23,7 +22,7 @@ def orphan():
     e.meta.properties.append(('Count', 0, -1))
     e.meta.interfaces = [len(e.il.types)]
     it = (1, 0x12 << 16)
-    e.il.types = [*e.il.types, it]
+    e.il.types.append(it)
     type_name = e.il.type_name
     e.il.type_name = lambda t: 'Example.ICounter' if t == it else type_name(t)
     e.il._type_enum = lambda t: t[1] >> 16 & 255

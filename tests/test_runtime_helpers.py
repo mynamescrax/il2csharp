@@ -4,8 +4,13 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from il2cpp import Binary, Decompiler, Expr, Il2Cpp, Lifter, PE, Section
+from dotnet_case import execute as run_csharp
+from il2cpp import Binary, Block, Decompiler, Expr, Il2Cpp, Lifter, MethodDef, PE, ParamDef, Section, demo
+from il2cpp.cli import _load_runtime, find_game_files
+from il2cpp.initguard import is_class_initializer, runtime_guards
+from il2cpp.prelude import IncompleteLift
 from synth_x64 import Asm
+from test_stack_args import make_call_lifter
 
 
 ENTRY, HELPER, OTHER, EXPORT = 0x1000, 0x2000, 0x2100, 0x2200
@@ -119,15 +124,12 @@ def test_a_second_guard_cannot_hide_an_unrelated_store_or_a_bad_slot():
     a = guard(Asm(ENTRY), HELPER)
     a.cmp_b(FLAG).jne('err').lea_rcx(SLOT+8).call(HELPER).st_b(FLAG).label('err').ret()
     lift = Lifter(sample(a.assemble()))
-    from il2cpp.initguard import runtime_guards
     assert lift.rt_init_meta == HELPER
     assert runtime_guards(lift, a.insns()) == {i.ip for i in a.insns()[:5]}
 
 
 def initialized_array(te, raw, length, change=''):
-    from il2cpp import Block, MethodDef
     from il2cpp.cfg import _Sink
-    from test_stack_args import make_call_lifter
     il = sample(Asm(ENTRY).call(HELPER).ret().assemble())
     meta = il.meta
     meta.images[0].name = 'mscorlib.dll' if change != 'image' else 'Other.dll'
@@ -193,7 +195,6 @@ def test_array_initialization_declines_missing_proof(change):
                                     'side effect', 'other constructor', 'wrong type', 'other receiver',
                                     'not allocated', 'no return', 'exception pad'])
 def test_inlined_constructor_matches_the_declared_body_and_exact_store(change):
-    from il2cpp import Block, MethodDef
     from il2cpp.iterator_ctor import fold_inlined_constructors
     # The compiler has inlined Child(int) but left its empty base call in place.
     constructor = (Asm(OTHER).raw('48895c2408 57 4883ec20 8bfa 488bd9 33d2')
@@ -286,7 +287,6 @@ def test_class_guard_and_member_name_share_the_native_layout(offset):
     assert lift._is_class_init_twin(HELPER)
     assert lift._klass_member(offset) == 'initialized'
     assert lift._klass_member(other) != 'initialized'
-    from il2cpp.initguard import runtime_guards
     assert runtime_guards(lift, a.insns()) == {i.ip for i in a.insns()[1:3]}
     il.cctor_offset = other
     assert not runtime_guards(lift, a.insns())
@@ -294,7 +294,6 @@ def test_class_guard_and_member_name_share_the_native_layout(offset):
 
 @pytest.mark.parametrize('change', ['', 'other cell', 'overwritten', 'side entry', 'extra store', 'unknown'])
 def test_class_initializer_can_restore_a_second_proven_klass(change):
-    from il2cpp.initguard import runtime_guards
     a = Asm(ENTRY)
     def previous(slot):
         a.items.append(('rip', (bytes.fromhex('488b0d'), slot, b'')))
@@ -320,9 +319,6 @@ def test_class_initializer_can_restore_a_second_proven_klass(change):
 
 
 def test_guard_preserves_the_constructor_and_its_first_use_position(tmp_path):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
-    from test_computed_values import execute
     a = Asm(ENTRY).mov_rax_rip(SLOT).raw('83b8e400000000').jne('end')
     a.raw('4889c1').call(EXPORT).mov_rax_rip(SLOT).label('end').raw('b82a000000').ret()
     helper = Asm(HELPER).raw('83b9e400000000').je(EXPORT).ret()
@@ -335,7 +331,7 @@ def test_guard_preserves_the_constructor_and_its_first_use_position(tmp_path):
     body = '\n'.join(Decompiler(Lifter(il)).lift_method(method, meta.typedefs[0]))
     assert body.count('RunClassConstructor(typeof(Demo.ScoreRules).TypeHandle)') == 1, body
     assert 'initialized' not in body
-    execute(tmp_path, '''namespace Demo {
+    run_csharp(tmp_path, '''namespace Demo {
         static class ScoreRules { static ScoreRules(){Program.calls++;} }
     }
     class Program {
@@ -350,8 +346,6 @@ def test_guard_preserves_the_constructor_and_its_first_use_position(tmp_path):
 @pytest.mark.parametrize('shape,expected', [('same block', 1), ('dominated', 1), ('conditional', 2),
                                              ('other type', 2), ('loop with bypass', 2)])
 def test_repeated_class_init_needs_a_completed_dominating_call(tmp_path, shape, expected):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
     a = Asm(ENTRY).raw('8bd9')
     def init(slot):
         a.items.append(('rip', (bytes.fromhex('488b0d'), slot, b'')))
@@ -385,9 +379,6 @@ def test_repeated_class_init_needs_a_completed_dominating_call(tmp_path, shape, 
 
 @pytest.mark.parametrize('changed', [False, True])
 def test_loop_latch_keeps_only_a_unanimous_class_identity(tmp_path, changed):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
-    from test_computed_values import execute
     a = Asm(ENTRY).raw('8bd9').mov_rax_rip(SLOT).label('again')
     a.raw('83b8e400000000').jne('ready')
     a.raw('4889c1').call(EXPORT).mov_rax_rip(SLOT + (8 if changed else 0))
@@ -411,7 +402,7 @@ def test_loop_latch_keeps_only_a_unanimous_class_identity(tmp_path, changed):
         return
     assert '.initialized' not in body and 'il2cpp_runtime_class_init' not in body, body
     assert body.count('RunClassConstructor(typeof(Demo.ScoreRules).TypeHandle)') == 1, body
-    execute(tmp_path, '''namespace Demo {
+    run_csharp(tmp_path, '''namespace Demo {
         static class ScoreRules { static ScoreRules(){Program.calls++;} }
     }
     class Program {
@@ -424,7 +415,6 @@ def test_loop_latch_keeps_only_a_unanimous_class_identity(tmp_path, changed):
 
 
 def test_type_handle_and_class_are_distinct_metadata_slots():
-    from il2cpp.initguard import runtime_guards
     a = Asm(ENTRY).mov_rax_rip(SLOT).raw('83b8e400000000').jne('end')
     a.raw('4889c1').call(EXPORT).label('end').ret()
     helper = Asm(HELPER).raw('83b9e400000000').je(EXPORT).ret()
@@ -455,7 +445,7 @@ def test_primitive_class_slot_can_name_its_own_static_data(change):
 
 
 def test_metadata_address_is_one_dereference_away_from_the_class():
-    from test_recovery_followup import execute, lifter
+    from test_lifter_recovery import execute, lifter
     il = sample(b'\xc3')
     lift = lifter(il=il)
     lift.meta = il.meta
@@ -483,7 +473,6 @@ def test_class_initializer_snapshots_prior_static_field_reads():
 
 
 def test_tail_class_initializer_runs_at_the_original_site():
-    from test_stack_args import make_call_lifter
     a = Asm(ENTRY).jmp(HELPER)
     helper = Asm(HELPER).raw('83b9e400000000').je(EXPORT).ret()
     il = sample(a.assemble(), helper=helper.assemble(), exports={EXPORT: 'il2cpp_runtime_class_init'})
@@ -522,7 +511,6 @@ def test_jump_thunk_cycle_does_not_resolve_to_an_arbitrary_address():
 
 
 def helper_call(il, args):
-    from test_stack_args import make_call_lifter
     lifter, ins = make_call_lifter([], args, returns=(0, 0x01 << 16))
     lifter.__init__(il)
     lifter.flags = (Expr('a'), Expr('b'))
@@ -625,7 +613,6 @@ def test_class_init_void_entry_does_not_manufacture_a_klass_result():
 
 
 def test_ordinary_class_init_named_method_keeps_all_arguments():
-    from test_stack_args import make_call_lifter
     i32 = (0, 8 << 16)
     lift, ins = make_call_lifter([i32, i32], {'RCX': 'x', 'RDX': 'y'}, returns=i32, name='RunClassInit')
     lift._insn(ins, [ins], 0, None, ins.next_ip)
@@ -651,7 +638,6 @@ def test_value_initializer_propagates_only_real_usage_slot_values(op):
     helper = Asm(HELPER).sub_rsp(40).call(OTHER).raw(op + '4883c428').ret()
     init = guard(Asm(ENTRY), HELPER).ret().assemble()
     il = sample(init, helper=helper.assemble())
-    from test_stack_args import make_call_lifter
     lift, _ = make_call_lifter([], {})
     lift.__init__(il)
     code = Asm(ENTRY).lea_rcx(SLOT).call(OTHER).insns()
@@ -663,7 +649,6 @@ def test_value_initializer_propagates_only_real_usage_slot_values(op):
 def test_unproven_metadata_pointer_is_never_promoted_to_a_klass():
     helper = Asm(HELPER).sub_rsp(40).call(OTHER).raw('f0830c24004883c428').ret()
     il = sample(guard(Asm(ENTRY), HELPER).ret().assemble(), helper=helper.assemble())
-    from test_stack_args import make_call_lifter
     lift, _ = make_call_lifter([], {'RCX': Expr('address', None, 'ptr')})
     lift.__init__(il)
     call = Asm(ENTRY).call(OTHER).insns()[0]
@@ -721,7 +706,6 @@ def test_two_native_stores_to_the_same_address_are_not_one_gc_mark():
     '', 'clear', 'object', 'metadata', 'core', 'registered', 'returning', 'api', 'partial',
 ])
 def test_throw_wrapper_must_prove_both_clears_and_the_exported_raise_target(change):
-    from il2cpp.prelude import IncompleteLift
     clear = ENTRY + 0x700
     body = Asm(ENTRY).call(HELPER).raw('488b5c2420').assemble()  # no fallthrough past the restore
     wrapper = (Asm(HELPER).raw('48895c2408 57 4883ec20 488bf9 488bda 4883c138').call(clear)
@@ -956,9 +940,6 @@ def test_invalid_cast_throw_requires_the_complete_nonreturning_chain(change):
 
 @pytest.mark.parametrize('change', ['', 'unsealed', 'other source', 'nonzero', 'inverted'])
 def test_exact_class_selection_preserves_nulls_and_requires_a_sealed_target(tmp_path, change):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
-    from test_computed_values import execute
     demo.write_demo(tmp_path)
     meta, template = _load_runtime(*find_game_files(tmp_path), False)
     method = meta.methods[2]
@@ -981,7 +962,7 @@ def test_exact_class_selection_preserves_nulls_and_requires_a_sealed_target(tmp_
         assert ' as Demo.ScoreBoard' not in body
         return
     assert 'getClass()' not in body and ' as Demo.ScoreBoard' in body, body
-    execute(tmp_path, 'namespace Demo { sealed class ScoreBoard {} } class Program { static bool Is(object value){' +
+    run_csharp(tmp_path, 'namespace Demo { sealed class ScoreBoard {} } class Program { static bool Is(object value){' +
             body + '''}
         static void Main(){
             if(Is(null) || Is(new object()) || !Is(new Demo.ScoreBoard())) throw new Exception();
@@ -991,7 +972,7 @@ def test_exact_class_selection_preserves_nulls_and_requires_a_sealed_target(tmp_
 
 @pytest.mark.parametrize('helper', ['B_DISPATCH', 'ISINST_BODY', 'IFACE_RESOLVE_BODY'])
 def test_runtime_signatures_cannot_fit_into_a_truncated_function(helper):
-    import test_recovery_followup as examples
+    import test_lifter_recovery as examples
     code = getattr(examples, helper)
     il = sample(Asm(ENTRY).call(HELPER).ret().assemble(), helper=code)
     il.bin.sections[0].size = HELPER - ENTRY + len(code)
@@ -1126,7 +1107,6 @@ def test_r9_dataflow_covers_aliases_and_read_modify_writes(code, expected):
                                    'flag write', 'class changed', 'side entry', 'result helper',
                                    'segment', 'wrong size', 'cold effect', 'alternate flag entry'])
 def test_class_guard_preserves_interleaved_moves_and_requires_zero_and_single_entry(shape):
-    from il2cpp.initguard import runtime_guards
     a = Asm(ENTRY)
     if shape == 'side entry':
         a.je('gap')
@@ -1178,9 +1158,6 @@ def test_class_guard_preserves_interleaved_moves_and_requires_zero_and_single_en
 
 
 def test_argument_read_in_a_class_guard_gap_is_evaluated_before_the_constructor(tmp_path):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
-    from test_computed_values import execute
     a = Asm(ENTRY).raw('53 4883ec20 488bd9')
     a.items.append(('rip', (bytes.fromhex('488b0d'), SLOT, b'')))
     a.raw('8b5b10 83b9e400000000').jne('end').call(EXPORT).label('end')
@@ -1193,7 +1170,7 @@ def test_argument_read_in_a_class_guard_gap_is_evaluated_before_the_constructor(
     method.addr = ENTRY
     body = '\n'.join(Decompiler(Lifter(il)).lift_method(method, meta.typedefs[1]))
     assert 'initialized' not in body and body.index('this.score') < body.index('RunClassConstructor'), body
-    execute(tmp_path, """namespace Demo {
+    run_csharp(tmp_path, """namespace Demo {
         static class ScoreRules { static ScoreRules(){ScoreBoard.instance.score=87;} }
         class ScoreBoard {
             internal static ScoreBoard instance;
@@ -1212,8 +1189,6 @@ def test_argument_read_in_a_class_guard_gap_is_evaluated_before_the_constructor(
                                     'other class', 'other value', 'extra store', 'wrong target',
                                     'side entry', 'no reload'])
 def test_class_guard_over_a_join_requires_private_code_and_dead_scratch(tmp_path, change):
-    from il2cpp import demo
-    from il2cpp.cli import find_game_files, _load_runtime
     a = Asm(ENTRY).raw('8bd1')
     if 'float' in change:
         a.raw('660fefc0')
@@ -1256,7 +1231,6 @@ def test_class_guard_over_a_join_requires_private_code_and_dead_scratch(tmp_path
 
 @pytest.mark.parametrize('conflict', ['name', 'registered', 'duplicate export'])
 def test_helper_name_alone_cannot_elide_a_real_call(conflict):
-    from test_stack_args import make_call_lifter
     exports = {HELPER: 'il2cpp_runtime_class_init', OTHER: 'il2cpp_runtime_class_init'}
     il = sample(b'\xc3', exports=exports if conflict == 'duplicate export' else {})
     lift, ins = make_call_lifter([], {'RCX': Expr('typeof(Sample.Thing)', il.types[0], 'klass')})
@@ -1264,7 +1238,6 @@ def test_helper_name_alone_cannot_elide_a_real_call(conflict):
     if conflict == 'registered':
         il.addr_candidates[HELPER] = [('method', 0)]
         lift.rt_names[HELPER] = 'il2cpp_runtime_class_init'
-        from il2cpp.initguard import is_class_initializer
         assert not is_class_initializer(lift, HELPER)
         return
     if conflict == 'name':
@@ -1290,7 +1263,6 @@ def test_helper_name_alone_cannot_elide_a_real_call(conflict):
     ('8bda', '83cb01 8bc3'),
 ])
 def test_metadata_initializer_keeps_other_conditional_effects(operation, after):
-    from il2cpp.initguard import runtime_guards
     a = guard(Asm(ENTRY), HELPER)
     # Supply a real definition, then a second flag guarding the operation.
     a.raw('bb05000000').cmp_b(FLAG+1).jne('done').raw(operation)
@@ -1304,7 +1276,6 @@ def test_metadata_initializer_keeps_other_conditional_effects(operation, after):
 @pytest.mark.parametrize('case', ['direct', 'two paths', 'backedge', 'partial', 'conflict', 'side entry',
                                   'branch into body', 'untouched', 'shifted', 'volatile', 'nonzero'])
 def test_byte_initializer_needs_zero_from_every_path(case):
-    from il2cpp.initguard import runtime_guards
     a=Asm(ENTRY)
     if case == 'side entry':
         a.je('test')
@@ -1338,7 +1309,6 @@ def test_byte_initializer_needs_zero_from_every_path(case):
 @pytest.mark.parametrize('case', ['gpr', 'vector', 'klass', 'wrong value', 'clobber', 'overlap',
                                   'wrong slot', 'changed sp', 'other type', 'different klass', 'entry'])
 def test_metadata_guard_only_omits_exact_restores(case):
-    from il2cpp.initguard import runtime_guards
     a=Asm(ENTRY)
     if case == 'entry':
         a.je('test')
@@ -1415,8 +1385,6 @@ def array_store_body(tmp_path, change=''):
 
 
 def lift_store(tmp_path, a, change, *, indexed=False, loop=False):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
     corlib, factory, raise_fn = 0x1100, 0x1200, 0x1300
     a.label('fail').call(OTHER)
     if change == 'effect':
@@ -1452,7 +1420,6 @@ def lift_store(tmp_path, a, change, *, indexed=False, loop=False):
         if loop == 'copy':
             value.type = arg.type
     if indexed:
-        from il2cpp import ParamDef
         m.param_count, m.parameter_start = 3, len(meta.params)
         meta.params.extend((arg, value, ParamDef('i', 2, demo.INT)))
     il.types.append((0x8800,0x1d<<16))
@@ -1466,10 +1433,9 @@ def lift_store(tmp_path, a, change, *, indexed=False, loop=False):
 
 
 def test_checked_covariant_store_preserves_old_element_and_exception(tmp_path):
-    from test_computed_values import execute
     body = array_store_body(tmp_path)
     assert 'sub_' not in body and 'byte*' not in body and body.count('] = v;')==1, body
-    execute(tmp_path, '''namespace Demo {
+    run_csharp(tmp_path, '''namespace Demo {
         class ScoreBoard {}
         class Child:ScoreBoard {}
         class Program {
@@ -1577,7 +1543,7 @@ def test_argument_null_export_requires_the_original_native_string(change):
 @pytest.mark.parametrize('change', ['', 'wrong api', 'cache', 'managed query', 'alias', 'executable data',
                                     'no export', 'wrong instruction', 'incomplete'])
 def test_isinst_requires_the_assignability_api_and_the_full_native_body(change):
-    from test_recovery_followup import ISINST_BODY
+    from test_lifter_recovery import ISINST_BODY
     code = bytearray(ISINST_BODY)
     body = Asm(ENTRY).call(HELPER).ret()
     # Only RIP-relative addresses vary. Both queries must visit the same cache.
@@ -1603,7 +1569,7 @@ def test_isinst_requires_the_assignability_api_and_the_full_native_body(change):
 @pytest.mark.parametrize('op0,op1', [('8b01','488b5040'), ('488b01','8b5040'), ('488d01','488b5040'),
                                       ('488b01','488d5040'), ('488b01','488b5048')])
 def test_only_a_pair_of_full_pointer_reads_can_prove_an_element_class(op0, op1):
-    from test_recovery_followup import execute, lifter
+    from test_lifter_recovery import execute, lifter
     il = sample(b'\xc3')
     arr = (0x7800, 0x1d << 16)
     il.meta.typedefs[0].is_enum = False
@@ -1624,14 +1590,13 @@ def test_only_a_pair_of_full_pointer_reads_can_prove_an_element_class(op0, op1):
                                     'indexed scale','indexed volatile',
                                     'indexed unaligned','indexed short','indexed other value','indexed live'])
 def test_checked_indexed_store_needs_an_exact_element_and_a_saved_index(tmp_path, change):
-    from test_computed_values import execute
     body = array_store_body(tmp_path, change)
     if change not in ('indexed','indexed read','indexed saved','indexed restores'):
         assert 'sub_' in body or 'byte*' in body, body
         return
     assert 'unsafe' not in body and 'sub_' not in body and body.count('] = v;')==1, body
     expected = 'x' if change=='indexed read' else 'y'
-    execute(tmp_path, '''namespace Demo {
+    run_csharp(tmp_path, '''namespace Demo {
         class ScoreBoard {}
         class Child:ScoreBoard {}
         class Program {
@@ -1653,7 +1618,6 @@ def test_checked_indexed_store_needs_an_exact_element_and_a_saved_index(tmp_path
 @pytest.mark.parametrize('mode', ['copy','fill'])
 @pytest.mark.parametrize('change', ['', 'offset','effect','unverified','clobbered','bad increment','wrong store'])
 def test_reference_copy_and_fill_keep_every_covariant_store_and_prior_effect(tmp_path, mode, change):
-    from test_computed_values import execute
     # RBX walks the destination payload; RDI holds the source value.
     a = Asm(ENTRY).raw('53 56 57 4156 4157 4883ec20 4531ff')
     a.raw('4c8bf2 4c8d6918' if mode == 'copy' else '4c8bf1')
@@ -1701,7 +1665,7 @@ def test_reference_copy_and_fill_keep_every_covariant_store_and_prior_effect(tmp
             if(dst[0]!=a || dst[1]!=a)throw new Exception("mutated");
             Apply(dst,null);
         '''
-    execute(tmp_path, '''namespace Demo {
+    run_csharp(tmp_path, '''namespace Demo {
         class ScoreBoard {}
         class Child:ScoreBoard {}
         class Program {
@@ -1748,8 +1712,6 @@ def test_dead_at_virtual_tail_only_discards_registers_past_method_info(mi_reg, l
 def test_dry_pass_does_not_turn_indirect_tail_into_plain_return(tmp_path, monkeypatch):
     # A loop forces the dry pass; an indirect tail block must keep term == ('stop',)
     # after pass 1 so pass-2 liveness checks never mistake it for a plain `ret`.
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
     # xor eax,eax | loop: inc eax; cmp eax,2; jl loop | jmp rcx
     il = sample(bytes.fromhex('31c0 ffc0 83f802 7cf9 ffe1'))
     demo.write_demo(tmp_path)
@@ -1783,8 +1745,6 @@ def test_dry_pass_does_not_turn_indirect_tail_into_plain_return(tmp_path, monkey
 
 @pytest.mark.parametrize('one_imm', [1, 2])
 def test_hierarchy_select_from_saved_one_and_zero_registers(tmp_path, one_imm):
-    from il2cpp import demo
-    from il2cpp.cli import _load_runtime, find_game_files
     # test rcx,rcx; je ret_null
     # xor edi,edi; mov r15d,one_imm; mov rdx,[SLOT]; mov r8,[rcx];
     # movzx eax,byte [rdx+130h]; cmp [r8+130h],al; jb fail

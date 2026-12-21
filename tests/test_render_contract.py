@@ -3,7 +3,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from dotnet_case import run_case
+from dotnet_case import execute, run_case
 from il2cpp import Decompiler, Lifter, demo
 from il2cpp.cli import _load_runtime, find_game_files
 from il2cpp.emitter import Emitter
@@ -59,7 +59,6 @@ def string_cases(values):
 
 
 def test_string_switch_uses_utf16_code_units_and_compiles_non_bmp_literals(tmp_path):
-    from test_computed_values import execute
     d = renderer()
     values = ['test', '\U0001f3c6', 'quote"and\\slash', '\ud800']
     assert d._hash_fnv1a(values[1]) == d._hash_fnv1a('\ud83c\udfc6')
@@ -282,7 +281,6 @@ def test_offset_store_uses_the_assignment_after_the_complete_offset():
 
 
 def test_pointer_cast_applies_to_the_selected_address(tmp_path):
-    from test_computed_values import execute
     d = renderer()
     dst, value = Lifter.__new__(Lifter)._wb_operands(['(first ? p : q + 1)', 'value'], [])
     body = '\n'.join(d._render([f'{dst} = {value};', 'return *(first ? p : q + 1);']))
@@ -298,7 +296,6 @@ def test_pointer_cast_applies_to_the_selected_address(tmp_path):
 
 
 def test_bitconverter_body_uses_a_typed_read_without_recursing(tmp_path):
-    from test_computed_values import execute
     from test_runtime_helpers import ENTRY, sample
     demo.write_demo(tmp_path)
     meta, template = _load_runtime(*find_game_files(tmp_path), False)
@@ -380,7 +377,6 @@ def test_discarded_explicit_cast_can_still_throw(value):
 
 
 def test_ref_local_writes_and_later_alias_reads_are_observable(tmp_path):
-    from test_computed_values import execute
     d = renderer()
     lines = ['ref int num1 = ref data[0];', 'int num2 = x;', 'num1 = num2;',
              'data[0] = 10;', 'int num3 = num1;', 'num1 = x + 1;', 'return num3;']

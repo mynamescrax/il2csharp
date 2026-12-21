@@ -3,8 +3,9 @@ from dataclasses import replace
 
 import pytest
 
+from dotnet_case import execute
 from il2cpp import Expr, FieldDef, Lifter, ParamDef, demo
-from test_computed_values import execute, native
+from test_computed_values import native
 
 
 def vector(native, names, *, numeric=12):

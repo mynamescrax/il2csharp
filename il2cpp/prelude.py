@@ -1,13 +1,4 @@
-"""Shared standard library and optional x64 disassembler imports."""
-import math
-import os
-import re
-import struct
-import sys
-from collections import Counter
-from dataclasses import dataclass, field as dcfield
-from typing import Dict, List, Optional, Set, Tuple
-
+"""Optional x64 decoder symbols and the shared lift failure type."""
 try:
     from iced_x86 import (Decoder, Formatter, FormatterSyntax, Mnemonic, OpKind,
                           Register as IReg, FlowControl, DecoderOptions, MemorySizeExt)

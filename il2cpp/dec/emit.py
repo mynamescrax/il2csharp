@@ -1,5 +1,9 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from typing import List, Optional, Set
+
+from il2cpp.prelude import IncompleteLift
 from il2cpp.cfg import LBL, _abandon_at_region_close, _ends_flow
+
 
 class _EmitMixin:
     def _edge(self, src: int, dst: int, out: List[str]):
@@ -231,13 +235,8 @@ class _EmitMixin:
                     J = -1
                 sub_stop = stop | ({J} if J >= 0 else set())
                 if J >= 0 and self._seh_regions:
-                    # a try region whose open block lies inside one fork arm
-                    # but whose close is beyond the join must open ABOVE the
-                    # fork: opening it inside the arm (its `try {` then
-                    # precedes the arm's closing `}`) makes the arm's pop
-                    # eat the `try` frame and render `try {} else {}` at
-                    # 1,026 sites -- the arm can never close it, and
-                    # hoisting keeps the fork's own frames on top of it.
+                    # A try that ends beyond the join must open above the fork so closing an arm cannot
+                    # close the try.
                     rt = self._arm_reach(blocks, t, sub_stop) if t >= 0 else set()
                     rf = self._arm_reach(blocks, f, sub_stop) if f >= 0 else set()
                     for seh in self._seh_regions:

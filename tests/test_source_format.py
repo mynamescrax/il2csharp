@@ -1,4 +1,4 @@
-"""Protect the core sources from whole-file line-ending churn."""
+"""Keep source encodings and line endings consistent across platforms."""
 from pathlib import Path
 
 
@@ -25,5 +25,12 @@ def test_package_sources_are_crlf_without_bom():
         assert data.count(b"\r\n") == data.count(b"\n"), path
         total += data.count(b"\n")
 
-    # the two monoliths were ~18k lines between them; the package keeps them
     assert total > 17_000
+
+
+def test_tests_tools_and_docs_use_lf_without_bom():
+    for pattern in ('*.md', 'docs/**/*.md', 'tests/**/*.py', 'tests/**/*.cs', 'tools/**/*.py', 'tools/**/*.cs'):
+        for path in ROOT.glob(pattern):
+            data = path.read_bytes()
+            assert not data.startswith(BOM), path
+            assert b'\r' not in data, path

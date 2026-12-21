@@ -1,6 +1,6 @@
-from il2cpp.prelude import *  # noqa: F401,F403
 from il2cpp.binary import ELF, PE
 from il2cpp.lifter import Lifter
+
 
 def is_arm64_binary(bin_):
     return ((isinstance(bin_, ELF) and getattr(bin_, 'e_machine', 0) == 183) or
@@ -46,8 +46,7 @@ class Arm64Lifter(Lifter):
         self._cur_ip = 0
         self._copying = False
 
-    # AAPCS64 argument slots (x0-x7; the sret hidden PtrOut in x8 is
-    # modelled when call semantics land)
+    # AAPCS64 reserves x8 for the indirect result.
     ARG_REGS64 = ['X%d' % i for i in range(8)]
 
     def _decode_method(self, m):

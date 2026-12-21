@@ -1,22 +1,8 @@
-"""fix 139: prune the inlined interface-dispatch fast path.
+"""Prune a proven inline interface-dispatch scan.
 
-IL2CPP inlines an interface call as a scan of the receiver class's
-interface table (`movzx n,word [k+0x12E]`, `mov t,[k+0xB0]`, a
-`cmp [t+i*16],iface` loop) whose hit arm computes the VirtualInvokeData
-pointer `k + 0x138 + 16*(offset+slot)`, and whose miss arm calls the
-resolve helper (`il2cpp_interface_get_method(obj, typeof(I), slot)`).
-Both arms join with the same entry in a register and `call [entry]`.
-
-By the runtime contract the helper returns exactly the entry the scan
-finds, so forcing the entry test onto the miss arm preserves meaning:
-the scan blocks become unreachable and the join sees one definition --
-the helper result -- which the lifter renders as a managed interface
-call. The rewrite is gated structurally: the scan region is entered only
-through the test, exits only to the miss arm or the join, holds the
-`0x138` entry fold and a `[k+0xB0]` table load, performs no store /
-call / non-GPR write, and every callee-saved register it writes is dead
-at the join (volatile ones are undefined after the miss arm's call).
-Anything else declines and keeps the honest scan rendering.
+The search and resolver must reach one join with the same method entry. Reject stores, calls and
+unmodeled writes in the fast path. Any nonvolatile scratch register it changes must be dead at the
+join.
 """
 from iced_x86 import (InstructionInfoFactory, OpAccess, RegisterExt, Mnemonic,
                       OpKind, FlowControl, Register as IReg)

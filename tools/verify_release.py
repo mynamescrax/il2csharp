@@ -1,8 +1,8 @@
-"""Verify the replacement-folder checksums (standard library only).
+"""Verify a local SHA256SUMS.txt manifest using the standard library.
 
 Run from any directory: python path/to/il2csharp/tools/verify_release.py
-Checks only files listed in SHA256SUMS.txt (kept in validation_reports/, with
-a fallback to the tree root); extra local outputs are permitted.
+Checks only listed files. Place the manifest under validation_reports/
+or at the root of the checkout. Extra local outputs are permitted.
 Manifest paths stay relative to the verified tree, not to the manifest.
 After intentionally editing source or output, mismatches are expected.
 """

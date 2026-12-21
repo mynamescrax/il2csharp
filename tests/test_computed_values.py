@@ -4,9 +4,11 @@ from struct import pack
 
 import pytest
 
-from dotnet_case import run_case
+from dotnet_case import execute
 from il2cpp import Decompiler, Lifter, demo
 from il2cpp.cli import _load_runtime, find_game_files
+from il2cpp.prelude import IncompleteLift
+from synth_x64 import Asm
 
 
 @pytest.fixture
@@ -65,16 +67,6 @@ def native(tmp_path):
 
     lift.il = il
     return lift
-
-
-def execute(tmp_path, body):
-    runner = tmp_path / 'runner'
-    runner.mkdir()
-    if 'unsafe' in body:
-        (tmp_path / 'Directory.Build.props').write_text(
-            '<Project><PropertyGroup><AllowUnsafeBlocks>true</AllowUnsafeBlocks></PropertyGroup></Project>')
-    (runner / 'Program.cs').write_text('using System;\n' + body, encoding='utf-8')
-    run_case(tmp_path, runner)
 
 
 def test_conditional_copy_of_the_tested_reference_retains_its_type(native, tmp_path):
@@ -331,7 +323,6 @@ def test_partial_stores_preserve_every_other_byte_of_fields_and_stack_homes(nati
 
 
 def test_stack_allocation_paths_rejoin_only_after_a_proved_frame_reset(native, tmp_path):
-    from il2cpp.prelude import IncompleteLift
     head = '55 4883ec20 488d6c2410 894d04 85d2 7404 4883ec10 '
     tail = ' 488d6510 5d c3'
     body = native(head + '8b4504' + tail)
@@ -358,7 +349,6 @@ def test_stack_allocation_paths_rejoin_only_after_a_proved_frame_reset(native, t
     '90 4883ec08 ffc9 75f8',     # same problem on an internal backedge
 ])
 def test_unproved_stack_pointer_does_not_reuse_the_previous_home(native, code):
-    from il2cpp.prelude import IncompleteLift
     with pytest.raises(IncompleteLift, match='stack|frame'):
         native(code + ' 8b442408 c3')
 
@@ -383,7 +373,6 @@ def test_probed_variable_stack_buffer_is_separate_from_fixed_homes(native, tmp_p
 
 @pytest.mark.parametrize('change', ['early return', 'overwrite length', 'no restore', 'wrong page', 'wrong branch'])
 def test_stack_probe_cannot_hide_an_unrelated_call(native, change):
-    from il2cpp.prelude import IncompleteLift
     probe = {
         'early return': 'c3' + STACK_PROBE,
         'overwrite length': STACK_PROBE.replace('4d33db', '4833c0'),
@@ -421,7 +410,6 @@ def test_setcc_memory_preserves_flags_and_adjacent_bytes(native, tmp_path):
 
 @pytest.mark.parametrize('mode', ['std', 'unresolved'])
 def test_unsupported_repeat_directions_or_destinations_decline(native, mode):
-    from il2cpp.prelude import IncompleteLift
     code = '57 4889cf 89d1 b878563412 fd f3ab fc 5fc3' if mode == 'std' else 'f3ab c3'
     with pytest.raises(IncompleteLift):
         native(code)
@@ -719,8 +707,6 @@ def test_loop_starting_at_entry_uses_the_carried_value(native, tmp_path):
 
 
 def test_loop_exits_reach_their_own_returns_and_edge_copies(native, tmp_path):
-    from synth_x64 import Asm
-
     def search():
         return (Asm().label('head').raw('85c9').je('miss').raw('39d1').je('hit')
                 .raw('ffc9').jmp('head'))
@@ -847,7 +833,6 @@ def test_private_cursors_support_reverse_order_skipped_elements_and_paired_array
 
 
 def test_paired_array_cursor_accepts_precomputed_deltas_and_offset_writes(native, tmp_path):
-    from synth_x64 import Asm
     args = dict(array=8, types=[(0x7000, 0x1d << 16)]*2)
     # r9=x-y before RDX becomes the cursor. MOVSXD must keep negative elements.
     a = Asm().raw('448b4118 4533d2 4585c0').je('exit')
@@ -1090,7 +1075,6 @@ def test_register_struct_initialization_requires_complete_writable_unaliased_sto
 
 
 def test_multiple_loop_entries_do_not_turn_a_provisional_value_into_an_invariant(native, tmp_path):
-    from synth_x64 import Asm
     # The second entry reaches the latch after the first symbolic traversal.
     # RDX still looks like y on that traversal, but it can change at 'bump'.
     code = (Asm().raw('89c8 41b803000000 85c9').je('add').jmp('bump')
@@ -1150,7 +1134,6 @@ def test_array_search_and_fill_keep_all_exits_and_stores(native, tmp_path):
     ('488d4120', '440300', '488d4004440300', '4489c0c3'),  # access after the update
 ])
 def test_cursor_conversion_requires_every_use_to_be_an_element(native, seed, read, advance, end):
-    from synth_x64 import Asm
     code = (Asm().raw('4531c0' + seed).label('loop').raw(read + advance + 'ffca')
             .jne('loop').raw(end).assemble())
     assert 'x[' not in native(code.hex(), array=8)
@@ -1505,6 +1488,43 @@ def test_unused_or_delayed_native_load_faults_before_later_stores(native, tmp_pa
     }''')
 
 
+def test_reference_field_reads_fault_before_later_stores(native, tmp_path):
+    timer = (2, 18 << 16)
+    native.il.meta.fields[1].type = 2
+    unused = native('488b4210 c7411009000000 31c0 c3', instance=True, types=[timer])
+    compared = native('48837a1000 c7411009000000 31c0 c3', instance=True, types=[timer])
+    saved = native('488b4210 c7411009000000 c3', instance=True, types=[timer], ret=timer)
+    for body in (unused, compared, saved):
+        assert body.count('y.remaining') == 1 and body.index('y.remaining') < body.index('this.score ='), body
+    execute(tmp_path, '''namespace Demo {
+        class RoundTimer { public RoundTimer remaining; }
+        class ScoreBoard {
+            int score;
+            int Unused(RoundTimer y){''' + unused + '''}
+            int Compared(RoundTimer y){''' + compared + '''}
+            RoundTimer Saved(RoundTimer y){''' + saved + '''}
+            static void Main(){
+                var b = new ScoreBoard();
+                try { b.Unused(null); throw new Exception(); } catch(NullReferenceException) {}
+                try { b.Compared(null); throw new Exception(); } catch(NullReferenceException) {}
+                try { b.Saved(null); throw new Exception(); } catch(NullReferenceException) {}
+                if (b.score != 0) throw new Exception("store before fault");
+                var t = new RoundTimer { remaining = new RoundTimer() };
+                if (!ReferenceEquals(b.Saved(t), t.remaining) || b.score != 9) throw new Exception();
+            }
+        }
+    }''')
+
+
+def test_reference_field_keeps_live_this_receivers_and_discarded_reads(native):
+    field = native.il.meta.fields[0]
+    field.name, field.type = 'other', 1
+    used = native('4883ec28 488b4910 31d2 A 4883c428 c3', instance=True, name='ReadScore')
+    unused = native('488b4110 31c0 c3', instance=True)
+    assert 'this.other.ReadScore()' in used, used
+    assert unused.count('this.other') == 1, unused
+
+
 def test_conditional_move_reads_memory_even_when_the_destination_is_kept(native, tmp_path):
     timer = (2, 18 << 16)
     params = [(0, 8 << 16), timer]
@@ -1574,7 +1594,6 @@ def test_conditional_reference_load_preserves_null_and_object_identity(native, t
 
 
 def test_conditional_qword_load_cannot_name_only_the_first_dword(native):
-    from il2cpp.prelude import IncompleteLift
     with pytest.raises(IncompleteLift, match='width'):
         native('31c0 85d2 480f454110 c3', types=[(2, 18 << 16)], ret=10)
 
@@ -1722,7 +1741,6 @@ def row_array(native):
 
 
 def test_reference_array_cursors_load_each_original_element_once(native, tmp_path):
-    from synth_x64 import Asm
     rows = row_array(native)
     a = Asm().raw('31c0 448b4118 4585c0')
     a.items.append(('rel32', (bytes.fromhex('0f8e'), 'end')))
@@ -1746,7 +1764,6 @@ def test_reference_array_cursors_load_each_original_element_once(native, tmp_pat
 
 @pytest.mark.parametrize('access', ['448b09', '4c8909', '4c8b4901', '4c8b49f8'])
 def test_reference_cursor_rejects_partial_unaligned_header_and_write_access(native, access):
-    from synth_x64 import Asm
     rows = row_array(native)
     a = Asm().raw('31c0 448b4118 4585c0').je('end').raw('4883c120')
     a.label('read').raw(access+' 4883c108 4983e801').jne('read')
@@ -1755,7 +1772,6 @@ def test_reference_cursor_rejects_partial_unaligned_header_and_write_access(nati
 
 
 def dynamic_rows(native, change=''):
-    from synth_x64 import Asm
     il = native.il
     il.meta.fields[0].type = len(il.types)
     il.types.append(row_array(native))
@@ -1904,7 +1920,6 @@ def test_field_updates_use_the_original_carry_and_keep_unwritten_bits(native, tm
 
 @pytest.mark.parametrize('op', ['f0115110','f0195110','f0f75910','f0f75110'])
 def test_memory_operators_do_not_drop_an_unhandled_lock_prefix(native, op):
-    from il2cpp.prelude import IncompleteLift
     with pytest.raises(IncompleteLift):
         native('395110 '+op+' 8b4110 c3', instance=True)
 
@@ -1953,7 +1968,6 @@ def test_length_address_is_a_read_only_full_dword_reference(native, tmp_path):
 
 @pytest.mark.parametrize('change', ['', 'partial', 'later change', 'nonzero', 'straddle'])
 def test_reference_cursor_may_clear_whole_elements_only_with_a_proven_null(native, tmp_path, change):
-    from synth_x64 import Asm
     a = Asm().raw('41b801000000' if change=='nonzero' else '4531c0')
     a.raw('31d2 395118').je('exit').raw('488d4120').label('loop')
     a.raw({'partial':'448900', 'straddle':'4c894001'}.get(change,'4c8900'))
@@ -1981,7 +1995,6 @@ def test_reference_cursor_may_clear_whole_elements_only_with_a_proven_null(nativ
 
 
 def test_an_unused_length_address_does_not_read_the_header_at_a_join(native, tmp_path):
-    from synth_x64 import Asm
     a = Asm().raw('31c0 85d2').je('done').raw('4c8d4118 418b00')
     body = native(a.label('done').ret().assemble().hex(),types=[row_array(native)])
     assert '&x.Length' not in body and body.count('x.Length')==1, body

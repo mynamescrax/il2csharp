@@ -1,15 +1,28 @@
-from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.expr import Expr, next_value_name, _BINDABLE_KINDS, _RegState, _USE_BIND_MIN, _bind_replace, _is_unresolved_gp, _mentions
+from typing import List, Optional, Tuple
+
+from il2cpp.prelude import HAVE_ICED, IncompleteLift
+from il2cpp.expr import (
+    Expr, next_value_name, _BINDABLE_KINDS, _RegState, _USE_BIND_MIN, _bind_replace,
+    _is_unresolved_gp, _mentions,
+)
 from il2cpp.binary import body_backend_error
 from il2cpp.gc_mark import barrier_entries
 from il2cpp.metadata import MethodDef, TypeDef, source_params
 from il2cpp.names import safe_ident
 from il2cpp.runtime.core import Il2Cpp
 from il2cpp.runtime.eh import rethrow_core
-from il2cpp.runtime.helpers import (array_new_wrapper, exception_factory, invalid_cast_raise, isinst_layout,
-                                    isinst_targets, named_raise, object_new_core, raise_core, raises_exception, relative32)
+from il2cpp.runtime.helpers import (
+    array_new_wrapper, exception_factory, invalid_cast_raise, isinst_layout, isinst_targets,
+    named_raise, object_new_core, raise_core, raises_exception, relative32,
+)
 from il2cpp.text import reg_name, sdisp, strip_outer
 from il2cpp.x64 import ARG_REGS, ARG_XMM, GPRS, GPR_ALIAS, VOLATILE, direct_entry
+
+if HAVE_ICED:
+    from il2cpp.prelude import (
+        Decoder, DecoderOptions, FlowControl, Formatter, FormatterSyntax, IReg, Mnemonic, OpKind,
+    )
+
 
 class _StateMixin:
     """Lift one native method body to pseudo-C# statements."""
@@ -137,23 +150,11 @@ class _StateMixin:
                 bytes.fromhex('49b8000000000000f8ff f20f11542430') in code[error.near_branch_target-target:fast-target])
 
     def _iface_dispatch_arity(self, target):
-        """Recognize an interface-offset dispatcher; return its managed
-        argument count (0 or 1), or None when the body is not one.
+        """Return the number of managed arguments forwarded by an interface dispatcher, or None.
 
-        Unity compiles a call through an interface into a helper that
-        searches the receiver class's interface table for the interface
-        klass, computes the method entry as
-        ``klass + 0x138 + (interfaceOffset + slot) * 16`` and tail-jumps
-        into it. The fixture's hot family members (0x180002210 and
-        0x180002380 among them) carry different prologues from the byte
-        template `_nullary_interface_dispatch` pins, but the same
-        arithmetic: exactly one ``movzx ..., word [k+0x12E]`` interface
-        count, exactly one ``mov ..., [k+0xB0]`` interface table, exactly
-        one ``add ..., 0x138`` and one ``shl ..., 4`` method-entry fold,
-        an indirect tail jmp, and a call on the miss path. A read of R9 --
-        the register right after the (slot, iface, receiver) triple --
-        means the helper forwards one managed argument. A different
-        runtime keeps the honest `sub_` fallback.
+        Look for a class interface count and table, a miss-path call and an indirect tail through
+        klass + 0x138 + (interfaceOffset + slot) * 16. A first read of R9 after the slot,
+        interface and receiver arguments identifies one forwarded argument.
         """
         if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return None
@@ -199,14 +200,7 @@ class _StateMixin:
             elif ins.mnemonic == Mnemonic.CALL \
                     and ins.op0_kind == OpKind.NEAR_BRANCH64:
                 n_call += 1
-            # a forwarded managed argument is live on entry: the FIRST
-            # touch of R9 decides. A read (source operand, memory base /
-            # index, CMP/TEST/JMP/CALL/PUSH/XCHG position) proves the
-            # caller passed it; a write (MOV/ZERO/LEA/arithmetic dest,
-            # POP) manufactures it inside. The byte-template variant's
-            # `xor r9d,r9d` and 0x180540f50's `mov r9,[rip]` + klass
-            # compare are writes-first: their callers pass one RCX arg,
-            # and forwarding would invent a bogus argument.
+            # R9 carries an incoming argument only if its first access needs the incoming value.
             if r9_first is None:
                 r9_first = self._r9_touch(ins)
         if n_count == 1 and n_table == 1 and n_add == 1 and n_shl == 1 \
@@ -289,20 +283,10 @@ class _StateMixin:
         return True
 
     def _is_iface_resolve_helper(self, target):
-        """Recognize the interface slow-path resolve helper.
+        """Recognize the interface resolver called when an inline search misses.
 
-        Ground truth: 0x18043dc60 (extent 0x89, 39 insns). The caller
-        inlines the fast-path loop and calls here on miss with
-        (RCX=receiver object, RDX=iface klass, R8=slot word). The body
-        derefs the klass from the object (`mov rdi,[rcx]`), saves the
-        iface (`mov rbp,rdx`) and slot (`movzx esi,r8w`), walks the
-        interface table through two search calls plus a class-init-ish
-        call, and returns the receiver on hit. The fail path calls a
-        noreturn raiser and ends in int3. Four internal `call rel32`
-        (only displacements vary); zero jmp refs. R9 is never read --
-        the printed 4th arg is spray residue from the fast-path loop.
-        Naming routes through `il2cpp_interface_get_method` with arity
-        3 (obj, iface, slot). A different runtime keeps `sub_`.
+        The helper takes the receiver, interface class and slot in RCX, RDX and R8. Check its
+        entry, search calls and failure path before assigning the three-argument signature.
         """
         if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return False
@@ -323,19 +307,11 @@ class _StateMixin:
                 and code.endswith(b'\xcc'))
 
     def _is_array_addr_helper(self, target):
-        """Stride of the bounds-checked element-address helper, else None.
+        """Recover the element stride of a checked array-address helper.
 
-        Ground truth: 0x1803ed830 (stride 0x178 via `imul
-        rax,rdx,imm32`) and 0x1803ed860 (stride 0x60 via
-        `lea rax,[rdx+rdx*2]; shl rax,5`). Both are
-        `(RCX=array, EDX=index) -> RAX = RCX+0x20+index*stride` with
-        an unsigned `cmp edx,[rcx+0x18]; jae fail` OOB guard -- the
-        Il2CppArray SZARRAY layout (length at +0x18, vector at +0x20).
-        The template pins every byte but the two displacements (the
-        jae must land exactly on the fail call, whose own displacement
-        varies like the write-barrier one in the interlocked proof).
-        Only the stride varies semantically; anything else keeps the
-        honest `sub_`. Never hardcodes an address.
+        Require an unsigned comparison with the length at +0x18, a branch to the failure call, and
+        an address of array + 0x20 + index * stride. Both multiply and scaled-LEA forms can
+        establish the stride.
         """
         if not HAVE_ICED or not target or not self._unregistered(target) or not self.bin.is_exec_va(target):
             return None
@@ -373,15 +349,8 @@ class _StateMixin:
             return None
         return stride
 
-    # ---- unregistered pure-FP32-unary leaves ---------------------------
-    # Ground truth: 0x1804cdb00, the CRT log10f behind AudioVolumeSliders'
-    # `sub_1804cdb00(volume)` (mi 23548/23549). The lift sprayed four stale
-    # GPR arguments, bound an `object` result in RAX, and dropped the XMM0
-    # float the following `mulss` consumes (`real2 = 0f * 20.0f`). The proof
-    # below recovers the true shape -- one scalar float in XMM0, scalar
-    # float out XMM0, no GPR/stack arguments, no caller-visible effects --
-    # while the name stays the honest `sub_X`: the managed identity (e.g.
-    # Mathf.Log10, whose registered target differs) is never inferred.
+    # A side-effect-free scalar leaf can prove a float input and result in XMM0 without establishing a
+    # managed name.
     _FP32_GPR_ARGS = ('RCX', 'RDX', 'R8', 'R9')
     _FP32_XMM_EXTRA = tuple('XMM%d' % i for i in range(1, 16))
     _FP32_XMM_HI = tuple('XMM%d' % i for i in range(6, 16))
@@ -1302,17 +1271,9 @@ class _StateMixin:
         self._type_hints = {}
         # Only the verified success edge may narrow its exact input object.
         self._cast_narrow = {}
-        # tokens whose _bind-time type was withheld specifically because it
-        # was an unresolved generic parameter (fix 21f) -- a later type hint
-        # for one of these means the token's DECLARATION text was rescued
-        # from a bare `T`, so the RHS call/index that produced it lost its
-        # own `<T>` too and is worth re-annotating (_rename_locals).
+        # A typed destination can later supply a missing generic argument to a shared call.
         self._gp_blocked = set()
-        # slots proved constructed by an emitted `.ctor()` call below
-        # (calls.py) -- a whole-struct reload of one is the home
-        # itself, never a stale scalar or first-field slice
-        # (aggregates.py; 18054/34279). Reset per method/pass like
-        # _type_hints: slot names repeat across methods.
+        # After construction, reload the whole stack value instead of a stale field slice.
         self._ctor_slots = set()
         # hidden-sret buffer homes reuse one temp per address: both
         # `lea rcx,[rsp+30h]` + call sites fill the SAME native buffer,
@@ -1324,24 +1285,8 @@ class _StateMixin:
         self.stack_values = {}
         self._ref_params = set()
         args = source_params(self.meta, m) if params is None else params
-        # fix 57: ONE shared Win64 positional counter, the same walk
-        # _positional_args (fix 42b) and _hint_arg_types (fix 53) do on
-        # the caller side -- argument N takes register slot N, as RCX/
-        # RDX/R8/R9 when integral and XMM0-3 when float, never a
-        # per-class ordinal. `this` is argument 0 of an instance method,
-        # so `double DateTime.AddDays(double)` reads its parameter from
-        # XMM1 (disasm-proven at 0x181c94c40 and three more, see
-        # work/probe_b50_entryfloat.py). Two independent counters seated
-        # it in XMM0 and left every read of the real register rendering
-        # as an undefined temp.
-        # fix 59b (todo lead 5b): a valuetype return that does not fit a
-        # register takes a hidden buffer in the FIRST slot, so `this` is
-        # RDX and every parameter moves one register right. This is the
-        # CALLEE side of the shift `_hint_arg_types` has always modelled
-        # on the caller side; batch 50 deliberately left it alone for
-        # want of an exact size, which `returns_sret` now is. 11,046
-        # methods return sret, 7,633 of them with parameters
-        # (work/probe_b51_sretsize.py).
+        # Win64 integer and floating registers share one positional counter. A hidden result buffer
+        # takes the first slot, followed by the instance receiver and then the declared parameters.
         rt0 = self.il.types[m.return_type] \
             if 0 <= m.return_type < len(self.il.types) else None
         self._return_reg = self._return_value_register(rt0)
@@ -1390,13 +1335,8 @@ class _StateMixin:
             else:
                 self.regs[(ARG_XMM if is_float else ARG_REGS)[slot]] = value
 
-    # fix 60: `flags` records WHICH instruction wrote it. The six
-    # flag-specific jumps have no comparison operator to splice, but
-    # their meaning follows from the setter (arithmetic parks its
-    # result in the lhs slot; `test a,a` puts the tested value there;
-    # an SSE compare's parity flag means an unordered/NaN operand).
-    # A property keeps this impossible to desync: every existing
-    # `self.flags = ...` site stamps the mnemonic `_insn` is running.
+    # Record the writer with its operands. Sign and parity branches depend on which instruction set the
+    # flags.
     @property
     def flags(self):
         return self._flags
@@ -1473,13 +1413,8 @@ class _StateMixin:
         e._use_ip = self._cur_ip
         u = e._uses
         e._uses = 1 if u is None else u + 1
-        # batch 38: remember where this rendering lands so _bind can
-        # rewrite CROSS-block uses (the def-block window alone leaves
-        # a use in a later block as the full text -- backlog #4's
-        # duplicate impure render). A cond/ret/switch render records
-        # len(stmts), which no later stmt occupies (those renders are
-        # terminal in their block), so it cannot collide with a twin
-        # text from another expression object.
+        # Record each render site for cross-block binding. A terminal condition or return uses the slot
+        # after the final statement.
         blk = getattr(self.out, 'block', None)
         st = e._sites
         if st is None:
@@ -1564,25 +1499,10 @@ class _StateMixin:
             else:
                 self.out.insert(didx, (self._cur_ip, line, None))
         st = self._stmt_sink(dblk)
-        # the rewrite window is bounded: uses that render far below the
-        # declaration are rare, and skipping them only leaves the full text
-        # in place (which re-renders correctly) -- while scanning an unbounded
-        # tail costs quadratically on the wide blocks of flat-lifted methods
-        # fix 58b: a statement that is EXACTLY `old;` is a standalone
-        # side-effecting emission -- a distinct instruction's own call,
-        # not a re-render of this value. Rewriting it yields `objN;`
-        # (not a C# expression statement) and collapses several separate
-        # allocations into one identity. The cross-block pass below
-        # already reasons per-object for exactly this reason; this window
-        # was still per-text. Ground truth: SaveManager 0x1805AA260, five
-        # `new List<int>();` at five IPs (work/probe_b58b_bindbare.py).
+        # Bound the rewrite window to avoid quadratic scans. An identical stand-alone call can belong
+        # to a separate instruction and must still execute.
         bare = '%s;' % old
-        # fix 58c: indices of THIS expression object's own render sites in
-        # the declaration's block, shifted past the declaration just
-        # inserted at didx. A bare `old;` at one of these is this value's
-        # own emission -- subsumed by `var v = old;` -- so it is dropped;
-        # a bare `old;` anywhere else belongs to a different instruction
-        # and is left untouched (fix 58b).
+        # Adjust this expression’s own sites for the inserted declaration.
         own = set()
         for _sb, _si in (e._sites or ()):
             if _sb is dblk:
@@ -1620,18 +1540,8 @@ class _StateMixin:
                 dblk.ret = _bind_replace(dblk.ret, old, v)
             if dblk.switch_idx and old in dblk.switch_idx:
                 dblk.switch_idx = _bind_replace(dblk.switch_idx, old, v)
-        # cross-block render sites (batch 38): the window above covers
-        # only the declaration's own block, so a use that rendered in a
-        # LATER block kept the full text -- the duplicate impure render
-        # (`obj10 = Allocate(...)` decl plus the same call inline one
-        # block down). Rewrite the recorded sites of THIS expression
-        # object -- per object, not per text, so a real second identical
-        # call is never touched -- and only in blocks reachable from
-        # the declaration's (a path around the declaration must keep
-        # the full text: the temp would not exist there). A site whose
-        # index no longer holds our text (shifted by another bind's
-        # inserted declaration) is skipped -- the full text re-renders
-        # correctly, which is the pre-batch-38 behavior.
+        # Rewrite only recorded uses of this expression in blocks reachable from its declaration. A
+        # separate call with identical text has its own sites.
         sites = e._sites
         blocks = getattr(self, '_blocks', None)
         reach = None
@@ -1661,9 +1571,7 @@ class _StateMixin:
             if 0 <= si < len(stt):
                 s = stt[si]
                 c = s if type(s) is str else (s[1] if type(s) is tuple else None)
-                # fix 58c: this list is per-OBJECT, so a bare `old;` here
-                # is this value's own emission -- the declaration already
-                # performs it, and rewriting it would render `objN;`
+                # This stand-alone occurrence belongs to the expression already bound above.
                 if c is not None and c.strip() == bare:
                     stt[si] = '' if type(s) is str else (s[0], '', s[2])
                     continue

@@ -1,14 +1,11 @@
-"""Compile gate for emitted trees (decl-gate v2, last item).
+"""Check syntax with Roslyn for a single emitted assembly.
 
-Runs Roslyn over one emitted image directory and reports error
-counts split into syntax (gated: must be zero) versus binding
-(report only: game images have no reference closure here, and
-mscorlib self-hosts, so unresolved externals are expected noise).
-Called after diff_decls passes; never merged into decl grammar.
+Report binding errors separately because the assembly can reference types
+from other projects.
 
 Usage: python compile_gate.py --tree <imgdir> [--assembly NAME]
          [--csc-dll PATH] [--timeout SEC]
-Exit: 0 iff zero syntax errors, 1 on syntax errors, 2 on usage errors.
+Exit: 0 for clean syntax, 1 for syntax errors, 2 for tool or usage errors.
 """
 import argparse
 import json

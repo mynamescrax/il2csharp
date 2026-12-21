@@ -1,20 +1,16 @@
-"""Structural declaration diff for the Cpp2IL cross-check gate (side A).
+"""Compare metadata declarations with declarations extracted from emitted C#.
 
-Compares a metadata dump (tools/dump_decls.py) against an emitted-tree
-extraction (tools/extract_decls.py). Comparison is structural: type
-existence + kind, base/interface short outer names, member existence +
-name + staticness + generic arity + parameter count. Full type
-spellings are recorded in the dump for human review and side B, but
-are not compared here (emitted text shortens through usings; resolving
-that is side-B work). Exit 0 on match, 1 on any difference, 2 on
-usage errors. Constructor spellings normalize (.ctor/.cctor).
+Check type kinds, bases, interfaces, member names, static modifiers, generic
+arity and parameter counts. Use --strict-types to compare normalized type
+spellings too. Exit 0 on a match, 1 on differences and 2 on usage errors.
 """
 import argparse
-import os
+from pathlib import Path
 import re
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from il2cpp.names import sanitize, safe_ident, sanitize_qualifier
 from il2cpp.text import MANGLED_IDENT_RX
 
@@ -85,26 +81,23 @@ _CSHARP_KW = {"bool": "Boolean", "byte": "Byte", "sbyte": "SByte",
 
 
 def _split_top(s, seps):
-    """Split on any of seps at nesting depth 0 (<>[]() don't split)."""
-    parts, depth, cur = [], 0, []
+    """Split outside generic arguments, array ranks and tuples."""
     pairs = {"<": ">", "[": "]", "(": ")"}
-    stack = []
-    for ch in s:
+    parts, stack, start = [], [], 0
+    for i, ch in enumerate(s):
         if ch in pairs:
             stack.append(pairs[ch])
-            depth += 1
-            cur.append(ch)
         elif stack and ch == stack[-1]:
             stack.pop()
-            depth = max(0, depth - 1)
-            cur.append(ch)
-        elif depth == 0 and ch in seps:
-            parts.append("".join(cur))
-            cur = []
-        else:
-            cur.append(ch)
-    parts.append("".join(cur))
+        elif not stack and ch in seps:
+            parts.append(s[start:i])
+            start = i + 1
+    parts.append(s[start:])
     return parts
+
+
+def _top_commas(s):
+    return _split_top(s, ",")
 
 
 def _canon_full_args(s):
@@ -155,7 +148,7 @@ def canon_full(s):
         ps = [_canon_full_args(p) for p in _top_commas(params)] \
             if params.strip() else []
         return "(" + ",".join(ps) + ")->" + _canon_full_args(ret.strip())
-    parts = _split_top(s, (".",))
+    parts = _split_top(s, ".")
     last = parts[-1] if parts else s
     return _canon_full_args(last)
 
@@ -235,30 +228,6 @@ def parse_dump(lines):
                 name = dotted[len(_cur_raw) + 1:]
                 cur["members"].append(("F", name, int(s), 0, 0, fty.strip()))
     return types
-
-
-def _top_commas(s):
-    """Split on top-level commas (nested <>[]() don't split)."""
-    parts, depth, cur = [], 0, []
-    pairs = {"<": ">", "[": "]", "(": ")"}
-    closers = set(">]})")
-    stack = []
-    for ch in s:
-        if ch in pairs:
-            stack.append(pairs[ch])
-            depth += 1
-            cur.append(ch)
-        elif stack and ch == stack[-1]:
-            stack.pop()
-            depth = max(0, depth - 1)
-            cur.append(ch)
-        elif ch == "," and not stack:
-            parts.append("".join(cur))
-            cur = []
-        else:
-            cur.append(ch)
-    parts.append("".join(cur))
-    return parts
 
 
 def parse_extracted(lines):

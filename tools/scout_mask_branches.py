@@ -17,10 +17,12 @@ else:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source', default=str(Path(__file__).resolve().parents[1]))
-    p.add_argument('--metadata', required=True); p.add_argument('--binary', required=True)
+    p.add_argument('--metadata', required=True)
+    p.add_argument('--binary', required=True)
     p.add_argument('--first', type=int, required=True, help='first MethodDef, inclusive')
     p.add_argument('--stop', type=int, required=True, help='last MethodDef, exclusive')
-    p.add_argument('--max-insns', type=int, default=800); p.add_argument('--save')
+    p.add_argument('--max-insns', type=int, default=800)
+    p.add_argument('--save')
     args = p.parse_args()
     if args.first < 0 or args.stop <= args.first or args.max_insns < 4:
         p.error('need a nonempty row interval and at least four instructions')
@@ -28,10 +30,14 @@ def main():
         check_destinations([args.metadata, args.binary], [args.save])
     il = load(args.source, args.metadata, args.binary)
     from iced_x86 import Mnemonic as M, OpKind as K
-    from il2cpp import Decompiler, Lifter
-    from il2cpp import low_byte_test
-    dec = Decompiler(Lifter(il)); rows = []; counts = Counter(); accepted = {}
-    formatter = low_byte_test.predicate
+    from il2cpp import Decompiler, Lifter, low_byte_test
+    from il2cpp.dec import analyze
+
+    dec = Decompiler(Lifter(il))
+    rows, counts, accepted = [], Counter(), {}
+    # Older checkouts import the predicate inside the pass; newer ones bind it in analyze.
+    owner = analyze if getattr(analyze, 'predicate', None) is low_byte_test.predicate else low_byte_test
+    formatter = owner.predicate
 
     def record(lift, test, plan, samples):
         result = formatter(lift, test, plan, samples)
@@ -41,7 +47,7 @@ def main():
 
     consumers = {M.JE, M.JNE, M.JBE, M.JA, M.SETE, M.SETNE, M.SETA, M.SETBE}
     immediates = {K.IMMEDIATE8, K.IMMEDIATE16, K.IMMEDIATE32, K.IMMEDIATE32TO64}
-    low_byte_test.predicate = record
+    owner.predicate = record
     try:
         for m in il.meta.methods[args.first:args.stop]:
             if not m.addr or m.name.startswith(('.ctor', '.cctor')):
@@ -71,7 +77,7 @@ def main():
             counts.update(accepted.values())
             rows.append(dict(mi=m.index, candidates=sites, applied=dict(accepted)))
     finally:
-        low_byte_test.predicate = formatter
+        owner.predicate = formatter
     print(json.dumps(counts, sort_keys=True))
     if args.save:
         with Path(args.save).open('x', encoding='utf-8') as stream:

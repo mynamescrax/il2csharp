@@ -1,8 +1,13 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from typing import List
+
 from il2cpp.expr import _acc_close
 from il2cpp.names import _NONASCII_RX, _escape_unicode
 from il2cpp.stmt_text import _fix_cond_line, _rsplit_op
-from il2cpp.text import _ATOM_PREC, _fold_bin, _has_top_ternary, _outer_parens, mask_literals as _mask_line_spans, sub_code
+from il2cpp.text import (
+    _ATOM_PREC, _fold_bin, _has_top_ternary, _outer_parens, mask_literals as _mask_line_spans,
+    sub_code,
+)
 
 
 _BEFORE_DEREF = re.compile(r'(?:\b(?:return|throw)|\((?:s?byte|u?short|u?int|u?long|char|float|double|[\w.:<>\[\],]+\*+)\))$')
@@ -274,7 +279,7 @@ class _TextPassMixin:
                         text = text[:deref.start()] + address + '[0]' + text[end + 1:]
             if text == before:
                 break
-        # fix 134: a marker that never met its deref spells nothing
+        # Remove unmatched internal width markers from code only.
         if '(__w_' in text:
             masked, _ = _mask_line_spans(text, False)
             text = sub_code(self._WMARK_ANY_RX, '', text, masked)
@@ -284,10 +289,10 @@ class _TextPassMixin:
     _WMARK_ANY_RX = re.compile(r'\(__w_(?:sbyte|short|ushort|int|long|float|double)\)')
 
     def _widen_marked(self, text: str) -> str:
-        """Fix 134: `(__w_T)*(E + N)` -> `((T*)((byte*)E + N))[0]`: the
-        native load width (lifter `_width_mark`), byte-addressed
-        displacement first, then the width cast (as fix 124 stores).
-        Outermost marker first; nested derefs re-enter via the loop."""
+        """Cast a marked load to its native width after applying the byte offset.
+
+        Process outer markers first and revisit nested dereferences on the next pass.
+        """
         if '(__w_' not in text:
             return text
         for _ in range(32):
@@ -340,16 +345,8 @@ class _TextPassMixin:
         raw = [sub_code(self._DEFAULT_OP_RX, '0', ln) if 'default' in ln else ln for ln in raw]
         for _ in range(3):
             raw = [sub_code(self._DEFAULT_DEQUE_RX, 'default', ln) if 'default' in ln else ln for ln in raw]
-        # fix 54b: the `&X` -> `ref X` rewrite that used to wrap this
-        # call is gone. Its lookbehind (`(?<=[(,])`) could only ever
-        # reach the argument immediately after `(`, because args join
-        # with ', ' -- so it spelled `ref` by comma position, not by
-        # signature. fix 54 (il2csharp.py `_hint_arg_types`) now does it
-        # from the callee's declared parameter type; anything it cannot
-        # resolve keeps the honest raw `&`.
-        # lone `?` marks an undecodable native value; the lifter's ternary
-        # renders are protected: a `?` followed by a real operand
-        # (`(c ? X)` no-colon select form and the full `? :` form) stays
+        # Separate unknown operands from conditional operators. Parameter metadata already determines
+        # which addresses render as ref or out.
         raw = [sub_code('?addr', 'default', ln) if '?addr' in ln else ln for ln in raw]
         # lone `?` marks an undecodable native value. Rewrite ONLY operand
         # positions into the parseable `unknown` name: a `?` preceded by an
@@ -499,13 +496,8 @@ class _TextPassMixin:
                             out = out[:k]
                             continue
                         if head.startswith('if ('):
-                            # empty then-branch: if an else follows, invert the test and
-                            # keep that branch -- purely structural, the condition still
-                            # evaluates exactly once, so an IMPURE (call) cond inverts
-                            # just as soundly as a bare token (fix 44b; _flag_inline's
-                            # inlined call conds relied on the old guard refusing them).
-                            # The no-else DROP arm is the one that must stay pure-guarded:
-                            # dropping `if (call()) { }` would erase the side effect.
+                            # Inverting a branch with an else evaluates its condition once. Dropping an
+                            # empty branch without an else also requires a pure condition.
                             if j < len(cleaned) and cleaned[j].strip() == 'else':
                                 j += 1
                                 out = out[:k]

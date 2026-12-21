@@ -1,4 +1,4 @@
-"""Interface-zero rewrite pins (F-zero), no fixture needed."""
+"""Replace integer zero with null only for verified reference types."""
 from types import SimpleNamespace as NS
 
 from il2cpp import Decompiler

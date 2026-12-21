@@ -1,15 +1,7 @@
-"""Fix 128, opt-in `--raw-addr`: compilable raw-address spelling.
+"""Route raw byte-pointer casts through the optional --raw-addr compiler helper.
 
-The lifter spells a native field/slot access off a managed reference as
-`((byte*)obj + 0x10)[0]`. C# rejects the `(byte*)` cast of a managed
-reference (CS0030, ~111k gate errors), so the whole statement fails to
-bind. Under `--raw-addr` the operand of every `(byte*)` cast is routed
-through an explicit helper, `(byte*)__addr(obj)`, declared once per
-assembly in `__RawAddr.cs`. Integer and pointer operands keep their
-exact meaning (the helper overloads just perform the same cast); a
-managed operand binds to the `object` overload, which throws: the
-native address of a managed object is not something C# can produce, and
-the output says so instead of guessing. Default output is unchanged.
+Integer and pointer overloads perform the native cast. The managed-object overload throws because
+the object’s native address is unavailable. Emit the helper once per assembly that needs it.
 """
 import re
 

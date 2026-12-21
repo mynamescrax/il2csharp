@@ -1,10 +1,10 @@
 """Recover checked value-type operations without changing identity or exceptions."""
 import pytest
 
+from dotnet_case import execute
 from il2cpp import Decompiler, Lifter, demo
 from il2cpp.cli import _load_runtime, find_game_files
 from synth_x64 import Asm
-from test_computed_values import execute
 from test_runtime_helpers import ENTRY, HELPER, OTHER, SLOT, sample
 
 

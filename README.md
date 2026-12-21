@@ -7,14 +7,16 @@ registrations or `--decls-only` to recover declarations.
 
 ## Example
 
-Recovered calls retain their managed names when the target is known:
+The built-in demo recovers this method from a short Windows x64 branch:
 
 ```csharp
-public static void ResetSave(int saveSlot) // RVA: 0x1805adb30
+public static int ClampAtZero(int points)
 {
-    System.IO.File.Delete(System.String.Concat(t0, "/", saveSlot.ToString(), "save.data"));
-    UnityEngine.Debug.Log(System.String.Concat("Save file deleted: ", saveSlot.ToString()));
-    SaveSystem.SavePlayerPrefs();
+    if (points > 0)
+    {
+        return points;
+    }
+    return 0;
 }
 ```
 
@@ -43,11 +45,13 @@ If the folder contains multiple candidates, supply `--metadata FILE` and
 `--binary FILE` explicitly. Renamed files are supported.
 
 * `--only Assembly-CSharp` filters assemblies by case-insensitive substring.
-  Each comma-separated filter must match. `--types NAME` filters by full
-  type name; matching nested types keep their enclosing file.
+  Each comma-separated filter must match. `--types NAME` searches the full
+  type name for a case-insensitive substring. A nested match keeps the enclosing file.
 * `--strict` makes a structured-lifting fallback fail the run. A failed
   body or type already returns a nonzero status. `--asm` includes reachable
   instructions as comments.
+* `--decls-only` skips body recovery. Concrete methods without recovered code
+  throw `NotImplementedException` if called.
 * `--workers N` assigns groups of type files to worker processes. The default
   is 1; 0 chooses half the CPUs, capped at 8. `--max-methods` and `--bodies`
   require serial emission.
@@ -114,22 +118,18 @@ A short sample of the native-construct coverage:
 * constant typing/folding, precedence-aware parentheses, dead-local
   cleanup, type-derived local names.
 
-Full mapping with ground-truth notes:
-[`docs/construct-mapping.md`](docs/construct-mapping.md).
-
 ## How it works
 
 1. **Metadata frontend** reads the versioned tables of `global-metadata.dat`.
 2. **Binary frontend** locates the registration structs structurally, then
    decodes codegen modules, generic method tables, field offsets and
    vtables.
-3. **Lifter** follows reachable x64 instructions with iced-x86. It analyzes
-   each block once when its predecessors are already final. For loops it
-   predicts incoming values, checks them against the completed back edges,
-   and retries with explicit locals if those values disagree.
-4. **Decompiler** builds a CFG, recovers loops/conditionals/SEH regions,
-   then runs a fixed-order statement pipeline (`for`, `switch`, `lock`,
-   `using`, `foreach`, dead-code elimination, renaming).
+3. **Decompiler** follows reachable x64 instructions with iced-x86 and builds
+   a control-flow graph. The lifter tracks typed values in registers and stack
+   slots. Loop inputs are checked against completed back edges and retried
+   with explicit locals if they disagree.
+4. **Structuring** recovers loops, branches and exception regions, then
+   applies C# rewrites, removes unused pure assignments and names locals.
 5. **Emitter** writes one file per type plus project files and JSON maps.
 
 Architecture details: [`CLAUDE.md`](CLAUDE.md) and
@@ -146,11 +146,14 @@ tools/              inspect_methods.py, validate_corpus.py, compile_gate.py, etc
 docs/               construct mapping and environment notes
 ```
 
-`final_out/`, `testgame/` and `work/` are local-only and git-ignored; a fresh
-clone contains only the decompiler, tests, tools and docs. Never commit or
-redistribute licensed game data or decompiled output.
+Keep inputs, output and validation reports local. Git ignores `testgame/`,
+`final_out/`, `work/` and `validation_reports/`. Never commit or redistribute
+licensed game data or decompiled game output.
 
 ## Testing
+
+On Windows, follow the [.NET environment instructions](docs/windows-dotnet-path.md)
+before running tests. Set `PYTHONHASHSEED=0` for repeatable comparisons.
 
 ```text
 python -m pip install -r requirements-dev.txt
@@ -163,8 +166,6 @@ the recovered bodies and address map. With a .NET 8+ SDK installed, they
 also build both generated projects offline and run score and timer checks
 against the emitted C#. Other behavior tests and `tools/compile_gate.py`
 also use the SDK. Header layout tests use GCC and G++ when installed.
-On Windows, see [the .NET test environment](docs/windows-dotnet-path.md)
-before invoking the SDK.
 
 Corpus gates on a built tree:
 
@@ -175,7 +176,7 @@ python tools/compile_gate.py --tree <assembly-folder>
 python tools/compile_corpus.py <built-tree> --report compile.json
 ```
 
-Set `PYTHONHASHSEED=0` before comparing sweeps. Choose fresh report paths:
+Choose fresh report paths:
 the sweep also writes `.methods.jsonl.gz` and `.tail-args.jsonl.gz` beside
 its report, and `compile_corpus.py` writes a `.log.gz` diagnostic log.
 Keep these files local. A lift exception, unbalanced braces, a duplicate
@@ -191,15 +192,14 @@ into one diagnostic assembly and never runs the recovered code.
 * A shared body can have several valid owners. Some complete leaf operations
   can be expressed directly. Other unresolved calls keep a
   `sub_x/*shared body, N candidates*/` marker.
-* Some constructs are only partially recovered (multi-span SEH trys,
-  enumerator-based `foreach`, unresolved stack-frame slots, scratch
-  `data_`/`sub_` names).
+* Recovery can be incomplete for disjoint exception regions, enumerator-based
+  `foreach` loops and reused stack slots. Unresolved names can appear as
+  `data_` or `sub_` references.
 * Mach-O and 32-bit binaries are unsupported; klass offsets are calibrated
   for Unity 6 / metadata v31; newer metadata layouts carry their own
   section table instead of the v24-v31 header.
 
-Full list with evidence:
-[`docs/construct-mapping.md#not-yet-done`](docs/construct-mapping.md#not-yet-done).
+See [recovery limits](docs/construct-mapping.md#not-yet-done) for details.
 
 ## License
 

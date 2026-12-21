@@ -1,13 +1,7 @@
-"""Canonical declaration dump for the Cpp2IL cross-check gate (side A).
+"""Dump sorted metadata declarations for comparisons across builds or with emitted C#.
 
-Dumps every type + method + field declaration of the selected images
-in a stable, sorted, fixture-independent text form. Intended uses:
-(a) signature-drift detection across commits (diff two dumps);
-(b) the metadata side of the Cpp2IL declaration cross-check -- a
-Cpp2IL-reconstructed tree is reduced to the same grammar (side B,
-external binary) and diffed. Type spellings use Il2Cpp.type_name
-(the emitter's own convention); owner paths are CLR-style
-(NS.Outer+Inner, backtick arity kept).
+Type spellings use Il2Cpp.type_name. Owner paths use CLR nesting
+(NS.Outer+Inner) and keep the backtick arity.
 """
 import argparse
 import os
@@ -230,14 +224,13 @@ def dump_image(il, meta, img, nest):
         except Exception:
             ms = []
         acc = accessor_methods(meta, td)
-        ms = [(mi, m) for mi, m in ms if mi not in acc]
         dskip = delegate_covered(meta, il, td)
-        if dskip:
-            ms = [(mi, m) for mi, m in ms
-                  if not (m.name in (".ctor", ".cctor")
-                          or m.name.startswith(("BeginInvoke", "EndInvoke")))]
         rows = []
         for mi, m in ms:
+            if mi in acc:
+                continue
+            if dskip and (m.name in (".ctor", ".cctor") or m.name.startswith(("BeginInvoke", "EndInvoke"))):
+                continue
             try:
                 ps = meta.method_params(m)
             except Exception:
@@ -294,14 +287,13 @@ def dump_image(il, meta, img, nest):
         frows.sort()
         out.extend(frows)
         try:
-            prs = [(td.property_start + k,
-                    meta.properties[td.property_start + k])
+            prs = [meta.properties[td.property_start + k]
                    for k in range(td.property_count or 0)
                    if 0 <= td.property_start + k < len(meta.properties)]
         except Exception:
             prs = []
         prows = []
-        for pi, pr in prs:
+        for pr in prs:
             try:
                 raw = meta.getstr(pr[0])
             except Exception:
@@ -344,13 +336,13 @@ def dump_image(il, meta, img, nest):
         prows.sort()
         out.extend(prows)
         try:
-            evs = [(td.event_start + k, meta.events[td.event_start + k])
+            evs = [meta.events[td.event_start + k]
                    for k in range(td.event_count or 0)
                    if 0 <= td.event_start + k < len(meta.events)]
         except Exception:
             evs = []
         erows = []
-        for ei, ev in evs:
+        for ev in evs:
             add = _rel_acc(meta, td, ev[2])
             rem = _rel_acc(meta, td, ev[3])
             if add is None or rem is None:

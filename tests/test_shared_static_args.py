@@ -6,7 +6,6 @@ import pytest
 from il2cpp import Expr, Lifter, MethodDef, ParamDef
 
 INT = (0, 0x08 << 16)
-UINT = (0, 0x09 << 16)
 FLOAT = (0, 0x0C << 16)
 MASK = (0, 0x11 << 16)
 OTHER_MASK = (1, 0x11 << 16)

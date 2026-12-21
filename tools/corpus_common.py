@@ -79,11 +79,7 @@ def sha256(path):
 
 
 def source_fingerprints(source):
-    """Digest of every core source file: the launcher plus the il2cpp package.
-
-    Replaces the old two-entry {il2csharp.py, decompiler.py} map, so a sweep
-    report still pins the exact code that produced it.
-    """
+    """Identify the launcher and every package source that produced a sweep."""
     root = Path(source)
     out = {}
     launcher = root / "il2csharp.py"

@@ -1,15 +1,7 @@
-"""Extract structural declarations from emitted C# files (side A check).
+"""Extract C# declarations for comparison with tools/dump_decls.py.
 
-Parses every .cs file under an image directory (except
-__SharedBodyStubs.cs, whose stub methods have no metadata owners)
-with tree-sitter-c-sharp and emits the same T/M/F grammar as
-tools/dump_decls.py, so the two can be structurally compared:
-type existence + kind, base/interface short names, member
-existence + name + staticness + generic arity + parameter count.
-Property/event/indexer declarations are skipped (their accessors
-are folded; the metadata dump excludes accessor methods too).
-Any other unhandled declaration shape fails loudly -- a gate that
-silently skips is dishonest.
+Read types, methods, fields, properties, indexers and events with tree-sitter.
+Exclude __SharedBodyStubs.cs because its methods have no metadata owners.
 """
 import argparse
 import os
@@ -33,9 +25,6 @@ OP_TABLE = {
     "~": "op_OnesComplement", "++": "op_Increment", "--": "op_Decrement",
     "true": "op_True", "false": "op_False",
 }
-
-TYPE_KW = {"class": "class", "struct": "struct", "interface": "interface",
-           "enum": "enum", "record": "class"}
 
 
 def text(src, node):

@@ -1,4 +1,8 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import collections
+import re
+from typing import List
+
+from il2cpp.prelude import HAVE_ICED, IncompleteLift
 from il2cpp.cfg import Block, _objop_fold
 from il2cpp.lifter import Lifter
 from il2cpp.metadata import MethodDef, TypeDef, source_params
@@ -19,7 +23,10 @@ from il2cpp.iterator_ctor import fold_inlined_constructors
 from il2cpp.names import safe_ident
 from il2cpp.expr import unwrap_accessor_markers
 from il2cpp.entrylive import native_tail_entry
-import collections
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, FlowControl, Formatter, FormatterSyntax, IReg, Mnemonic, OpKind
+
 
 class _BuildMixin:
     def __init__(self, lifter: Lifter):
@@ -293,20 +300,13 @@ class _BuildMixin:
 
     # ==================================================================
     def lift_method(self, m: MethodDef, td: TypeDef) -> List[str]:
-        # the proven EH helper set is evidence about the binary, not about
-        # this method, so it is built once and reused. Every field the scan
-        # touches is re-initialized for m in the lines below -- fix 91
+        # Exception helper evidence belongs to the binary. Reset method-specific state below.
         self._ensure_eh_helper_set()
         # tokens (vN/tN) repeat in every method; a stale entry from the
         # previous method would type this one's locals at random
         self._var_types = {}
         L = self.L
-        # the EH helper VAs are per-method evidence, never program constants:
-        # a census of 4,526 pad-bearing methods taught 99 distinct rethrow and
-        # 9 distinct raise targets, two of them taught as both. Keeping the
-        # previous method's value made a body's rendering depend on what was
-        # lifted before it, so a pad-less caller could print `throw;` for an
-        # ordinary call -- clear them for every method -- fix 90
+        # A pad-less method must never inherit the preceding method’s raise or rethrow address.
         L.rethrow_va = None
         L.raise_va = None
         insns, skip = self._decode(m)
@@ -355,9 +355,7 @@ class _BuildMixin:
                 if bi is not None:
                     self._pad_bids.add(bi)
             self._seh_helpers(blocks, bmap)
-        # fix 139: the inlined interface-table scan joins the resolve
-        # helper's miss arm with the same VirtualInvokeData; keep only the
-        # helper arm so the join renders one managed interface call
+        # Both interface lookup paths produce the same VirtualInvokeData when the scan is proven.
         if HAVE_ICED:
             try:
                 from il2cpp.dec.ifaceprune import iface_fast_path_prune
@@ -411,7 +409,7 @@ class _BuildMixin:
             params = set()
         params.update(('this', 'value'))
         lines, _ = hoist_escaping_locals(lines, params)
-        # fix 137b: accessor markers unwrap after every purity-judging pass
+        # accessor markers unwrap after every purity-judging pass
         return [unwrap_accessor_markers(ln) for ln in self._sret_local_decl(lines, m)]
 
     _SRET_TOK_RX = re.compile(r'(?<![\w.])__ret\b')
@@ -458,10 +456,7 @@ class _BuildMixin:
                 if 'default' in ln:
                     ln = sub_code(self._DEFAULT_DEQUE_RX, 'default', ln)
                 ln = _objop_fold(ln)
-                # objop replacements paren-wrap, stacking redundant wraps
-                # in condition heads (`if (!((X == null)))`) -- strip them
-                # here, after the fold, where render's _fix_cond_line
-                # can no longer see them (fix 44c)
+                # Remove redundant condition wrappers introduced by the last operand fold.
                 ln = _cond_dewrap(ln)
             out.append(ln)
         # a label directly before `}` (or EOF) has no statement to
@@ -475,8 +470,7 @@ class _BuildMixin:
             if not out[_i].endswith(':') or not self._TRAIL_LBL_RX.match(out[_i].strip()):
                 continue
             _j = _i + 1
-            # fix arm64scaf: // comment lines are transparent here too --
-            # a label above only comments before } is equally statement-less
+            # A comment cannot serve as the statement following a label.
             while _j < len(out) and (not out[_j].strip() or out[_j].strip().startswith('//')):
                 _j += 1
             if _j >= len(out) or out[_j].lstrip().startswith('}'):
@@ -484,18 +478,9 @@ class _BuildMixin:
         return out
 
     # ------------------------------------------------------------------
-    # A method bigger than this first window is rare -- 52 of Shift At
-    # Midnight's 88,976 distinct entry points declare a span over it -- but
-    # truncating one is a WRONG-OUTPUT bug, not a missing-detail one:
-    # InventoryManager.Update (0x110A0 bytes) lost its whole 60-case jump
-    # table, whose entries all sit past 0x10000.  So decode this much first
-    # -- it covers everything else at no cost -- and widen only when the
-    # trace proves the method continues past it.
+    # Widen the first window when reachable code or a jump table extends beyond it.
     DECODE_WINDOW = 0x10000
-    # Absolute safety bound on the widened pass.  `next_method_start` is the
-    # method's true upper bound, but for a shared body it can be megabytes
-    # away (the neighbour in address order need not be the neighbour in the
-    # metadata), so it is never trusted unbounded.
+    # A shared body can be far from the next registered method. Limit the widened read.
     DECODE_WINDOW_MAX = 0x40000
 
     def _decode(self, m):
@@ -749,21 +734,8 @@ class _BuildMixin:
                 order.append(b.bid)
         return order
 
-    # ------------------------------------------------------------------
-# ----------------------------------------------------------------------
-# C# scope repair (compile gate, docs/todo.md P1). Structuring places a
-# phi/merge local's declaration at its first textual assignment, which
-# is often inside one arm of an if/else or one switch section while the
-# value is read after the join -- CS0103 at every later read, CS0136
-# when another arm declares the same name again, CS0841 when a goto
-# loop reads it above its declaration. All 58k such reads in the full
-# build are one shape: the SAME minted local, one type, whose uses are
-# not all inside a scope that declares it first. The repair hoists one
-# bare `T name;` to the top of the lowest block enclosing every
-# declaration and use, and turns each inner declaration into a plain
-# assignment. Nothing is initialised: a read the native code never
-# assigns on some path stays visible as CS0165 instead of being masked
-# by an invented `= default`.
+# Hoist a merged local into the smallest block enclosing its declarations and uses. Keep assignments in
+# their original branches; a missing assignment must stay visible to the compiler.
 _HOIST_KW = frozenset((
     'return', 'goto', 'else', 'case', 'new', 'throw', 'await', 'yield',
     'using', 'var', 'ref', 'out', 'in', 'is', 'as', 'typeof', 'default',
@@ -933,18 +905,8 @@ def drop_empty_init_guards(lines):
     return out
 
 
-# Boehm GC card-mark residue: the write barrier's card-table update, modelled
-# as ordinary code. Three exact shapes, each dropped only while nothing reads
-# it:
-#   while (<pure> >> 12 & 63 [!= 0]) { }          cmpxchg retry, empty body
-#   if (data_X != 0) { }                          flag test, no else
-#   T x = (<pure> & 8589930496) >> 12 & 63;       card index nothing reads
-# 8589930496 is 0x1FFFFF000, the card-table address mask. Any other mask or
-# shift is real arithmetic and stays (8589934592 = 0x200000000 is a Uri flag
-# and the two `>> 12 & 63` hits in the r11 tree are UTF-8 encoding). This
-# fixture's v31 build has no `while`/index shape and 37 empty `if (data_X)`
-# blocks; the pass is for builds that carry the rest, and every drop is
-# exact text plus a purity check.
+# Match only unused Boehm GC card marks. The address mask is 0x1FFFFF000; the same shift and bit test
+# alone also occur in ordinary integer code.
 _CARD_WHILE_RX = re.compile(r'^\s*while \((?P<c>.*>> 12 & 63.*)\)\s*$')
 _CARD_IF_RX = re.compile(r'^\s*if \(!?\(?data_[0-9A-Fa-f]+ (?:==|!=) 0\)?\)\s*$')
 _CARD_IDX_RX = re.compile(

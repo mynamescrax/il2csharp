@@ -1,5 +1,9 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import struct
+from typing import Dict, List, Optional
+
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.common import u16, u32, u64
+
 
 class Section:
     def __init__(self, name, addr, size, offset, rawsize, chars):

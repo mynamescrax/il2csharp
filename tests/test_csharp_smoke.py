@@ -1,18 +1,16 @@
 """The compiler smoke uses real lifter fragments and real project settings."""
-from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from csharp_smoke import execute, fixture, generated_fragments, generated_unsafe_project, source
 from il2cpp import Expr
+from tools import csharp_smoke
+from tools.csharp_smoke import execute, fixture, generated_fragments, generated_unsafe_project, source
 
 
 def test_smoke_never_replaces_an_existing_project(tmp_path, monkeypatch, capsys):
-    import csharp_smoke
     existing = tmp_path / 'Program.cs'
     existing.write_text('saved')
     monkeypatch.setattr(sys, 'argv', ['csharp_smoke', '--out', str(tmp_path), '--emit-only'])
@@ -24,7 +22,6 @@ def test_smoke_never_replaces_an_existing_project(tmp_path, monkeypatch, capsys)
 
 
 def test_smoke_requires_the_program_to_report_success(tmp_path, monkeypatch):
-    import csharp_smoke
     monkeypatch.setattr(sys, 'argv', ['csharp_smoke', '--out', str(tmp_path)])
 
     def run(command, **kwargs):
@@ -74,7 +71,6 @@ def test_unknown_sret_receiver_keeps_both_slots_and_does_not_select_buffer_owner
 @pytest.mark.parametrize('path', ['Program.cs', 'Smoke.csproj', 'NuGet.Config',
                                   'UnsafeSmoke/UnsafeSmoke.cs', 'report.json'])
 def test_smoke_writers_cannot_replace_files_created_after_preflight(tmp_path, monkeypatch, path):
-    import csharp_smoke
     target = tmp_path/path
 
     def late_file():

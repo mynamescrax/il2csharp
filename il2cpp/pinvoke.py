@@ -1,4 +1,4 @@
-"""P/Invoke marshalling stubs: recover the DllImport declaration from the bytes (fix 145).
+"""Recover a DllImport declaration from a P/Invoke marshalling stub.
 
 A managed `[DllImport] static extern` method has no body. IL2CPP compiles it
 to a marshalling stub whose first act is to resolve the native function once
@@ -34,8 +34,11 @@ is the one whose first argument addresses a fully-populated struct, and the
 instruction after it stores RAX into a RIP-relative cell. Anything that does
 not prove all eight fields and both strings declines to None.
 """
-from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.text import imm_of, reg_name
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, DecoderOptions, IReg, MemorySizeExt, Mnemonic, OpKind
 
 MAX_INSNS = 200
 
@@ -47,6 +50,7 @@ CHAR_SET = {0: 'Ansi', 1: 'Unicode', 2: None}
 
 _FIELD_OFFSETS = (0x00, 0x08, 0x10, 0x18, 0x20, 0x24, 0x28, 0x2C)
 _VOLATILE = ('RAX', 'RCX', 'RDX', 'R8', 'R9', 'R10', 'R11')
+
 
 def _cs_string(s):
     return '"%s"' % s.replace('\\', '\\\\').replace('"', '\\"')

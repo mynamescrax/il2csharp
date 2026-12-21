@@ -1,4 +1,5 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+from typing import List
+
 
 class _RenderMixin:
     def _render(self) -> List[str]:

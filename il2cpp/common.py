@@ -1,5 +1,6 @@
 """Shared binary, graph and C# name helpers."""
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+import struct
 
 
 def reachable(edges, roots):

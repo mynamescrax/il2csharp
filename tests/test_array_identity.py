@@ -4,8 +4,8 @@ from types import SimpleNamespace as NS
 
 from iced_x86 import Decoder
 
-from il2cpp import Decompiler
-from il2cpp import Expr
+from dotnet_case import execute as run_csharp
+from il2cpp import Decompiler, Expr
 from test_native_values import ARRAY, lifter, execute
 
 STRING = (0, 0x0E << 16)
@@ -103,7 +103,6 @@ def lift_arrays(tmp_path, code, result=None):
 
 
 def test_conditional_allocation_keeps_one_identity_through_a_loop(tmp_path):
-    from test_computed_values import execute as run
     from test_runtime_helpers import Asm, ENTRY, HELPER, SLOT
     a = Asm(ENTRY).raw('53 57 4883ec28 8bd9 85db').je('empty')
     a.items.append(('rip', (bytes.fromhex('488b0d'), SLOT, b'')))
@@ -113,7 +112,7 @@ def test_conditional_allocation_keeps_one_identity_through_a_loop(tmp_path):
     code = a.label('exit').raw('4883c428 5f 5b c3').assemble()
     body = lift_arrays(tmp_path, code)
     assert body.count('new int[1]') == 1 and 'unsafe' not in body, body
-    run(tmp_path, 'class T { static int Test(int n){' + body + '''}
+    run_csharp(tmp_path, 'class T { static int Test(int n){' + body + '''}
         static void Main(){
             for(int i=0;i<128;i++)if(Test(i)!=i*2)throw new Exception("array identity");
         }
@@ -122,7 +121,6 @@ def test_conditional_allocation_keeps_one_identity_through_a_loop(tmp_path):
 
 @pytest.mark.parametrize('table', [False, True])
 def test_allocation_in_loop_is_new_each_iteration_and_shared_with_its_consumers(tmp_path, table):
-    from test_computed_values import execute as run
     from test_runtime_helpers import Asm, ENTRY, HELPER, SLOT
     a = Asm(ENTRY).raw('48895c2408 4889742410 57 4883ec20 8bf1 33db')
     if table:
@@ -150,7 +148,7 @@ def test_allocation_in_loop_is_new_each_iteration_and_shared_with_its_consumers(
         for(int i=0;i<n;i++)if(a[i][0]!=i||a[i][1]!=2*i||a[i][2]!=i+5||
             (i>0 && ReferenceEquals(a[i-1],a[i])))throw new Exception("rows");''' if table else
         '''if(n==0 ? a!=null : a[0]!=n-1||a[1]!=13+n*(n-1)/2)throw new Exception("reuse");''')
-    run(tmp_path, 'class T { static ' + kind + ' Test(int n){' + body + '''}
+    run_csharp(tmp_path, 'class T { static ' + kind + ' Test(int n){' + body + '''}
         static void Main(){for(int n=0;n<110;n++){var a=Test(n);''' + check + '}}}')
 
 

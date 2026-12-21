@@ -1,5 +1,7 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+
 from il2cpp.text import mask_literals
+
 
 def next_value_name(lift):
     """Unknown register values, merge variables and cycle spills share one namespace."""
@@ -16,28 +18,17 @@ class Expr:
                  # Hot fields have explicit defaults; only optional proofs are sparse.
                  '_uses', '_use_ip', '_defpos', '_prec', '_usg_idx',
                  '_sites',
-                 # fix 58: minted by the entry seed or by _fresh_unknowns,
-                 # i.e. this register has NOT been written since. Set only
-                 # at those two mint sites; any instruction that writes the
-                 # register replaces the Expr and clears the mark with it.
+                 # An unknown register has no value that can supply a call argument.
                  '_unk',
-                 # fix 66: the MethodDef index behind an `fptr` minted
-                 # from an icall thunk cell -- `_call` seats it as `mi`
-                 # so the site takes the resolved-call path
+                 # Resolved icall cells carry a MethodDef index into call recovery.
                  '_mi',
                  # Pure sqrt expressions from two native diamond arms must
                  # stay inline through their merge; binding either arm at its
                  # conditional definition would create an out-of-scope temp.
                  '_no_bind',
-                 # fix 71c: the owner TypeDef stamped onto a
-                 # klass/usage-kind typeof Expr at usage-slot decode
-                 # time; _field_expr's sfblob branch reads it when the
-                 # Expr's own .ty could not be derived
+                 # Usage slots can prove the owning TypeDef even when the type tuple is missing.
                  '_td',
-                 # Review 84: the original `new T()` belonging to this exact
-                 # allocation Expr. It survives temp binding so the following
-                 # .ctor can complete that allocation instead of creating T
-                 # for a second time.
+                 # Preserve allocation identity through binding so the constructor completes it once.
                  '_alloc', '_slice', '_stack_offset', '_bytes', '_parts',
                  # element-class fold: `_newarr` proves a same-method
                  # newarr (exact runtime klass); `_arr_klass` carries an
@@ -51,9 +42,7 @@ class Expr:
                   # type. Pass 2 reads dry end_states at loop back-edges,
                   # so without this the proof dies at every loop header.
                   '_dry_proof',
-                  # fix 139: (mi, class_args, name) of the interface slot an
-                  # `il2cpp_interface_get_method` result resolves; `_call`
-                  # renders `call [rax]` through it as a managed call
+                  # The resolved interface slot connects the method pointer to its managed call.
                   '_ifm', '_vslot',
                   # LEA records the address; an initializer returns its value.
                    '_usage_slot', '_field',
@@ -240,7 +229,7 @@ def _recv_fold(t: str) -> str:
     return '(%s)' % t
 
 # arg0 of a resolved instance call is receiver-shaped unless it renders
-# as a placeholder, literal, class token, or byref composite (fix 40):
+# as a placeholder, literal, class token, or byref composite:
 # leading digit/sign/dot covers numeric literals, quote starts string
 # and char literals, typeof( a klass token, & a byref the dedicated
 # strip-and-fold branch above already handles when clean.
@@ -252,13 +241,8 @@ def _recv_shaped(t: str) -> bool:
         and not _RECV_UNSHAPED_RX.match(t)
 
 
-# fix 137b: accessor sugar travels the pipeline call-shaped. Every text
-# purity test (dataflow._impure, kill-on-write) keys on
-# `ident(`; a bare `R.X` / `R[i]` getter reads as a pure load and was
-# DCE'd when unused or re-evaluated into a loop head (AppendFormatHelper's
-# `format.get_Chars(i)` -- a call that can throw -- vanished). The lifter
-# emits `__accget(R.X)` / `__accset(R.X)(v)` and lift_method unwraps them
-# last, after every pass that judges purity.
+# Keep accessors call-shaped until all effect checks finish. An unused getter can throw, and moving it
+# to a loop head can repeat its effects.
 _ACC_GET = '__accget('
 _ACC_SET = '__accset('
 
@@ -336,7 +320,7 @@ def unwrap_accessor_markers(ln: str) -> str:
         ln = ln[:k] + rep + ln[end:]
 
 
-# fix 54: an lvalue a C# `ref` may legally name -- a bare local/slot, a
+# an lvalue a C# `ref` may legally name -- a bare local/slot, a
 # dotted member chain, or one of those indexed once. `data_NNN` (a static
 # data address) is excluded: it has its own render path (_DATA_ADDR_RX).
 _REFARG_RX = re.compile(
@@ -345,29 +329,12 @@ _REFARG_RX = re.compile(
 
 
 def _byref_arg_render(at, is_byref, is_byval_struct, trust, *, modifier='ref '):
-    """fix 54 (batch 48): how a `&X` call argument should render given
-    what the callee DECLARES at that position. Returns the replacement
-    text, or None to keep the raw `&` untouched.
+    """Render a native address using the declared parameter and its Win64 argument slot.
 
-    Win64 passes anything that is not 1/2/4/8 bytes by hidden pointer,
-    so a BY-VALUE struct argument and a genuine `ref`/`out` argument
-    reach the callee through the identical instruction. Disasm-proven
-    at DEMO_LegsAnim_KeepOnGround.FixedUpdate 0x180671800: the 6-param
-    Physics.Raycast at 0x180671a30 gets `lea rcx,[rsp+50h]` (Vector3
-    origin, BY VALUE), `lea rdx,[rsp+40h]` (Vector3 direction, BY
-    VALUE) and `lea r8,[rsp+60h]` (out RaycastHit) -- three identical
-    leas, and only the byref bit tells them apart.
-
-      byref param            -> `ref X` or `out X` by declaration
-      non-byref value type   -> `X`       (the & is ABI noise)
-      anything else          -> None
-
-    That last row is load-bearing: a lea landing on a string/int/float
-    parameter (5.4% of the corpus census) means the parameter->register
-    mapping is wrong for that call, and printing a confident `ref`
-    there is exactly the failure mode the shared-body rule exists to
-    prevent (CLAUDE.md). `trust` is False when the mapping itself is in
-    doubt -- see the caller."""
+    Large by-value structs and ref or out parameters all travel by address. Drop the address
+    operator for a verified by-value struct or use the declared byref modifier. Preserve the raw
+    address when the slot or parameter type is uncertain.
+    """
     if not trust or not at.startswith('&'):
         return None
     inner = at[1:]

@@ -1,15 +1,4 @@
-"""A shared body's printed arguments follow the all-candidates slot classes.
-
-`_call` bounds an ambiguous shared body's argument list by the largest
-declared arity among its candidates (batch 21j). That bound fixes the COUNT
-but not the LANE: the raw list is GPR-first with tracked XMM values appended,
-so truncating it printed the stale RCX value where a float parameter lives
-and dropped the real XMM argument (mi 20081's `Angle.op_Implicit` family at
-0x182da54f0, the `mulss xmm0,xmm0` square leaf 0x1826e1660).
-`_shared_slot_classes` proves every candidate agrees on the class of every
-slot; `_shared_positional_args` rebuilds the list by ABI position.
-Disagreement, a generic spec, or an unreadable row keeps the raw spelling.
-"""
+"""Shared calls require all candidates to agree on the register class of each argument."""
 from types import SimpleNamespace as NS
 
 from il2cpp import Expr, Lifter, MethodDef, ParamDef
@@ -87,7 +76,7 @@ def test_classes_counts_the_hidden_sret_buffer():
 
 def test_classes_byref_float_is_a_gpr_slot():
     # a byref float is an address: pointer-class even though its pointee
-    # is R4 (mirrors _positional_args / fix 53)
+    # is R4 (mirrors _positional_args)
     lift = _lifter([(('brf',), True, 1), (('brf',), True, 1)], C1)
     assert lift._shared_slot_classes(C1) == 'g'
 

@@ -1,16 +1,25 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import math
+import re
+import struct
+
+from il2cpp.prelude import HAVE_ICED, IncompleteLift
 from il2cpp.common import csharp_type_name
 from il2cpp.boolmask import enum_storage
 from il2cpp.initguard import is_class_initializer
 from il2cpp.names import method_ident, type_ident
 from il2cpp.expr import _mentions, acc_get, acc_lhs, acc_set
-from il2cpp.expr import Expr, _BARE_TOKEN_RX, _R4_TY, _R8_TY, _REFARG_RX, _is_unresolved_gp, _recv_fold, _recv_shaped
+from il2cpp.expr import (
+    Expr, _BARE_TOKEN_RX, _R4_TY, _R8_TY, _REFARG_RX, _is_unresolved_gp, _recv_fold, _recv_shaped,
+)
 from il2cpp.runtime.meta import scalar_literal
 from il2cpp.runtime.helpers import argument_null
 from il2cpp.runtime.registration import shared_spec_entry
 from il2cpp.metadata import Metadata, parameter_modifier
 from il2cpp.runtime.types import array_name
-from il2cpp.text import _int_lit, _deref_spans_all, _paren_spans_all, _term_up, disp_add, reg_name, rty_has_value, strip_outer
+from il2cpp.text import (
+    _int_lit, _deref_spans_all, _paren_spans_all, _term_up, disp_add, reg_name, rty_has_value,
+    strip_outer,
+)
 from il2cpp.x64 import ARG_REGS, ARG_XMM, VOLATILE, _reg_size, direct_entry
 from il2cpp.entrylive import entry_live_args, xmm0_result_width
 from il2cpp.shared_icall import shared_icall
@@ -28,6 +37,10 @@ from il2cpp.static_getter import static_getter
 from il2cpp.awaiter import awaiter_completion, yield_producer, yield_result
 from il2cpp.shared_field import nested_field_tail, shared_field_read, shared_struct_read
 from il2cpp.shared_action import shared_action_tail, shared_base_action, shared_void_action
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, DecoderOptions, FlowControl, IReg, Mnemonic, OpKind
+
 
 def _fp32_arg_ok(text):
     """True when an argument text is spellable enough to print.
@@ -186,13 +199,10 @@ class _CallsMixin:
             return False
 
     def _dead_shared_forwarder(self, target, ins):
-        """True when a pending bare-statement must be declined: the caller
-        address has several metadata owners (a shared body), the call
-        target has exactly one, and the instruction after the call is
-        an abort (int3/ud2) -- the result is dead by construction and
-        naming one sibling for all arms repeats the batch-11
-        confidently-wrong-name fault. Every gate declines to the old
-        flush behavior."""
+        """Detect a shared caller ending in a call to a unique target followed by a trap.
+
+        Such a forwarder needs an independent return-type check before its result can be used.
+        """
         if target is None:
             return False
         il = getattr(self, 'il', None)
@@ -260,13 +270,7 @@ class _CallsMixin:
         except Exception:
             return None
 
-    # fix 93: the noreturn raisers the discovery pass names from the
-    # exception-class string their wrapper chain lea's
-    # (`raise_IndexOutOfRangeException`,
-    # `raise_NullReferenceException`). Each raises one specific new
-    # exception, so the honest render is `throw new <Exc>();` -- not a
-    # bare `throw;` (which loses which exception is thrown) and not a
-    # named call with a fabricated `object` result (they never return).
+    # A verified exception-specific helper constructs a new exception of its named type.
     _NAMED_RAISE_THROW = {
         'raise_IndexOutOfRangeException': 'System.IndexOutOfRangeException',
         'raise_NullReferenceException': 'System.NullReferenceException',
@@ -293,13 +297,7 @@ class _CallsMixin:
         return None
 
     def _caller_is_void(self):
-        """True when the method being lifted returns void.
-
-        A tail call in a void method is `<call>; return;`: `return
-        <call>;` has nowhere to put the value and is not C#. Only an
-        exact metadata void proves it; anything unreadable keeps the
-        old rendering. -- fix 95
-        """
+        """Only a declared void result lets a tail call omit its return value."""
         m = getattr(self, '_current_method', None)
         il = getattr(self, 'il', None)
         if m is None or il is None:
@@ -314,19 +312,10 @@ class _CallsMixin:
         return enum == 0x01
 
     def _accessor_prop(self, mi):
-        """fix 137: the property row a MethodDef accessor belongs to.
+        """Find the property row for a MethodDef accessor.
 
-        Returns ``(kind, name, n_index)`` -- kind 'get'/'set', the
-        property's emitted member name and its index-parameter count --
-        when MethodDef ``mi`` is the getter or setter of a property row
-        on its own declaring type, else None. The emitter declares exactly
-        these rows as properties (index parameters -> ``this[...]``), so
-        a call naming one can use the member syntax the declaration
-        provides: ``s.get_Chars(i)`` -> ``s[i]`` (String's indexer row is
-        named Chars), ``Gizmos.set_color(c)`` -> ``Gizmos.color = c``.
-        Explicit (dotted) rows, a row whose accessor name disagrees, and
-        unreadable metadata decline. Per instance: MethodDef indices are
-        binary-local.
+        Require a matching declaring type, accessor name and index parameter count so calls and
+        declarations use the same C# syntax. Cache the result per runtime.
         """
         cache = self.__dict__.setdefault('_acc_prop_cache', {})
         if mi in cache:
@@ -357,7 +346,7 @@ class _CallsMixin:
         return res
 
     def _accessor_sugar(self, mi, recv, rest):
-        """fix 137: member spelling of a proved accessor call.
+        """Recover member syntax for a verified accessor.
 
         ``recv`` is the receiver text of an instance accessor (a leading
         ``&`` already stripped by the caller) or the owner type text of a
@@ -394,7 +383,7 @@ class _CallsMixin:
         return ('stmt', acc_set('%s[%s]' % (head, ', '.join(rest[:-1])), rest[-1]))
 
     def _static_owner(self, name, mi):
-        """fix 137: the owner text of a resolved static call `Owner.method`."""
+        """The owner text of a resolved static call `Owner.method`."""
         try:
             suf = '.' + self.meta.methods[mi].name
         except Exception:
@@ -404,7 +393,7 @@ class _CallsMixin:
         return None
 
     def _tail_accessor(self, mi, args):
-        """fix 137: accessor spelling of a resolved tail call's printed
+        """Accessor spelling of a resolved tail call's printed
         argument list (receiver first for instance accessors). A getter
         tail in a void caller declines: `R.X; return;` is not a statement.
         """
@@ -429,7 +418,7 @@ class _CallsMixin:
         return sg[1]
 
     def _emit_tail(self, ip, call, asm, void=False, marker=True, ref_return=False):
-        """Emit a tail call, honoring a void caller. -- fix 95
+        """Emit a tail call, honoring a void caller.
 
         `void` is the callee-side proof the existing tails already
         carry; the caller side is new: a value-returning tail in a void
@@ -528,23 +517,9 @@ class _CallsMixin:
     def _tail_hidden_generic(self, cands, args, arg_exprs):
         """Resolve a shared tail through its hidden instantiation argument.
 
-        Mirrors the `_call` generic-identity proof -- IL2CPP passes the
-        exact instantiation as an argument whose text is exactly what
-        `generic_method_name()` renders for it -- with two tightenings
-        tails need. First, the match must be trailing: the instantiation
-        travels last, so an identity with a real (written,
-        non-placeholder) argument after it is a stale leftover, not this
-        call's callee. Ground-truthed at AudioVolumeSliders.Start, whose
-        `mov r8,[slot]` sits immediately before the tail jmp. Second,
-        every identity in play must name one spec: conflicting
-        identities decline. Candidate MEMBERSHIP is deliberately not
-        required: the same method proves the registry can miss a true
-        sharer (eight listed candidates are all zero-arg TypeTraits
-        getters while R8 selects UnityEvent<float>.AddListener, which the
-        body dispatches through). Returns (display_name, md_row_or_None,
-        drop_index) or None. The row is set only for one distinct spec,
-        so a shared rendering never trims to the wrong signature. --
-        fix 94
+        The final meaningful argument must name one consistent instantiation. Registration can
+        omit a sharing candidate. Only a unique MethodSpec can establish a MethodDef for trimming.
+        Return the display name, optional method row and argument position.
         """
         if not cands or len(cands) < 2:
             return None
@@ -599,14 +574,7 @@ class _CallsMixin:
         return (valid[0][2], self._spec_md(valid[0][1]), valid[0][0])
 
     def _tail_trim_stale(self, args, arg_exprs):
-        """Drop trailing placeholder/stale tail arguments (fix-58 mirror).
-
-        A tail call's argument registers must be written at the jump: a
-        trailing slot still holding its entry-seed/clobber unknown (or
-        never written at all) carries no argument. `_call` trims exactly
-        these; tails never did. Both lists stay parallel (tails carry no
-        appended XMM tail, unlike `_call`). -- fix 94
-        """
+        """Remove trailing placeholders from the general-purpose argument list of a tail call."""
         while args and (args[-1] == '_' or len(args) <= len(arg_exprs) and
                         getattr(arg_exprs[len(args) - 1], '_unk', False)):
             args.pop()
@@ -614,18 +582,10 @@ class _CallsMixin:
                 arg_exprs.pop()
 
     def _shared_arity_cap(self, cands, rty=None):
-        """Largest declared argument-slot count across shared-body candidates.
+        """Bound argument slots by the largest readable signature of a shared body.
 
-        Batch 21j's proof, factored out of `_call` so tails can trim with
-        it too: every candidate names a call into the same compiled
-        machine code, so they all consume the same argument registers,
-        and the largest declared arity among them -- receiver included,
-        plus the hidden sret buffer whenever `rty` is the all-candidates
-        consensus return -- bounds the slots the call can use. A
-        candidate the registry cannot read is skipped (the inline loop
-        this came from bounded only the generic row's index and let a
-        malformed method row propagate); `None` means nothing was
-        readable and the caller keeps its legacy spelling.
+        Include the receiver and any hidden return buffer. Prefer a proven consensus return type
+        when available. Keep the original argument list if no signature is readable.
         """
         if not cands:
             return None
@@ -697,17 +657,10 @@ class _CallsMixin:
         return sigs[0]
 
     def _shared_positional_args(self, args, classes):
-        """Rebuild a shared body's printed arguments by ABI position.
+        """Rebuild shared arguments by Win64 position after register classes agree.
 
-        `args` is the raw GPR-first spray with any tracked XMM values
-        appended, so truncating it to the all-candidates arity cap prints
-        the stale RCX value where a float parameter lives and drops the
-        real XMM argument (mi 20081: the `op_Implicit` triple at
-        0x182da54f0 takes one float; the `mulss xmm0,xmm0` square leaf
-        0x1826e1660 likewise).  With `_shared_slot_classes` proving every
-        candidate agrees on the class sequence, position k is XMMk when
-        classes[k] == 'x' and the k-th GPR slot otherwise.  An untracked
-        slot prints the same `_` placeholder the raw path uses.
+        Slot k comes from XMMk for a scalar float and the corresponding general register
+        otherwise. Keep an underscore for an untracked slot.
         """
         xmm = getattr(self, '_xmm_pending', None) or []
         out = []
@@ -724,21 +677,7 @@ class _CallsMixin:
         return out
 
     def _shared_tail_keep(self, target, args):
-        """How many arguments an unresolved shared-body tail may print.
-
-        `_call` bounds every ambiguous shared body's list by the largest
-        declared arity among its candidates (batch 21j); tails printed the
-        whole register spray instead, so one VA rendered `(x)` when called
-        and `(x, 0)` when tail-jumped, though both name the same compiled
-        code. Reuse that proof here, narrowly: only a trailing run of
-        literal zeros is dropped -- the plumbing value a shared forwarder
-        wrote into a register no candidate declares (`xor edx,edx` / `mov
-        r8d,0` right ahead of the jmp), which is never something the
-        source wrote. A non-zero trailing argument keeps today's spelling,
-        so a registry-missed sharer whose extra register really is read
-        (probed: List`1.CopyTo's R8 at 0x180df9c30) is untouched.
-        Returns the keep count, or None to leave the list alone.
-        """
+        """Only trailing zeros beyond the proven arity can be dropped from an unresolved shared tail."""
         cands = self.il.addr_candidates.get(target) if target else None
         if not cands or len(cands) < 2 or len(args) <= 1:
             return None
@@ -1043,7 +982,7 @@ class _CallsMixin:
         `candidate_return_type` including byref preservation; anything
         else passes through for `_closed_type_key` gating (nested-open
         and unreadable rows gate to None there). Any failure declines
-        with None. -- fix 100
+        with None.
         """
         try:
             if spec is not None and ty is not None and isinstance(ty, tuple) and len(ty) == 2:
@@ -1071,7 +1010,7 @@ class _CallsMixin:
         separate proof), unknown names, generic owners on static
         method candidates (the bare owner spelling would drop `<T>`) --
         declines with None, so it can only ever block a resolution,
-        never join one. -- fix 100
+        never join one.
         """
         try:
             kind = cand[0]
@@ -1129,23 +1068,10 @@ class _CallsMixin:
             return None
 
     def _shared_tail_return_target(self, cands):
-        """Resolve an ambiguous shared tail by the caller's return type.
+        """Resolve a shared tail when the caller’s exact return type selects one closed spelling.
 
-        A `return <call>` tail delivers the callee's value as the
-        caller's own, so the true callee's closed, spec-inflated return
-        must equal the caller's exact metadata return. Keep nothing on
-        speculation: open or unreadable candidate returns decline the
-        whole resolution (a fully-closed-or-decline rule -- an unbound
-        row might be the true callee), closed mismatches drop, and only
-        one distinct rendering (`_tail_sig_key`) across every survivor
-        resolves, in the render form the existing resolved-tail
-        emitters consume (`('method', mi)` for the `info` path,
-        `('generic', name, md)` for `_tail_generic_call`). Decline on
-        void callers (fix 95 owns voids, where a value filter is both
-        vacuous and unsound), on open or unknown caller returns, on
-        empty or split survivors, and on any non-method/generic row.
-        Never invents a name: winners always come from the listed set,
-        and identical renderings make the pick unobservable. -- fix 100
+        A void caller supplies no result evidence. Reject unsupported candidates, unreadable
+        generic substitutions and disagreement between the surviving signatures.
         """
         try:
             m = getattr(self, '_current_method', None)
@@ -1476,12 +1402,10 @@ class _CallsMixin:
         return hits[0] if len(hits) == 1 else None
 
     def _legacy_shared_receiver_chain(self, recv_td):
-        """The pre-Review-84 chain used by the broad shared-call heuristic.
+        """Limit shared-call matching to the specific receiver chain.
 
-        IL2CPP_TYPE_OBJECT support completes base_chain_tds, but System.Object
-        was absent from derived receivers when that heuristic was designed.
-        Keep that old specificity here; constructor proof uses the complete
-        chain separately. An actual System.Object receiver still retains it.
+        Including System.Object for a derived receiver would admit unrelated shared methods. An
+        actual System.Object receiver retains it. Constructor proofs use the complete base chain.
         """
         if recv_td is None:
             return set()
@@ -2169,7 +2093,7 @@ class _CallsMixin:
         return True
 
     def _iface_resolve_target(self, arg_exprs):
-        """fix 139: (mi, class_args, name, rty) for a resolved interface slot.
+        """(mi, class_args, name, rty) for a resolved interface slot.
 
         The inline interface dispatch calls the resolve helper (named
         `il2cpp_interface_get_method`, proved structurally) with
@@ -2218,15 +2142,10 @@ class _CallsMixin:
             return None
 
     def _nullary_interface_dispatch(self, target, arg_exprs):
-        """Recognize the Win64 interface-offset search and shared tail call.
+        """Recognize a Win64 interface search with no forwarded managed arguments.
 
-        The template fixes slot/type/receiver in RCX/RDX/R8. Only the slow
-        lookup's relative call displacement varies; all loads, branches,
-        slot arithmetic and both paths to invoke_impl must match. A body
-        admitted by `_iface_dispatch_arity` as a nullary member (same
-        arithmetic, no R9 read, different prologue -- 0x180002210 and
-        0x180002380 on the fixture) takes that structural proof instead of
-        the byte template.
+        Match the full slot/type/receiver template, or require a structurally verified dispatcher
+        whose first use of R9 does not read an incoming argument.
         """
         if target is None or len(arg_exprs) < 3:
             return None
@@ -2393,10 +2312,8 @@ class _CallsMixin:
             if not r9t or r9t in ('_', '?'):
                 return None
             if getattr(r9e, 'kind', None) not in ('obj', 'int', 'ptr', 'arr', 'str', 'local'):
-                # A merged `default`-poisoned local keeps the exact
-                # declared type under kind '?': accept it only when the
-                # type closes to the parameter's own type (mi 104027
-                # `action1` vs `System.Action`), never on text alone.
+                # A merged unknown can keep its declared type only when it matches the closed parameter
+                # exactly.
                 if getattr(r9e, 'kind', None) != '?' \
                         or not self._iface_ty_match(getattr(r9e, 'ty', None), _pts[0]):
                     return None
@@ -2477,12 +2394,7 @@ class _CallsMixin:
         if rty is None or not self.il._return_abi_is_known(rty) \
                 or self.il.returns_sret(rty):
             return None
-        # Single-field struct returns flow whole unless a consumer
-        # provably wants the lane: struct-typed declarations fold
-        # through F2-C1 and struct-typed call args through F2-C2,
-        # while int/ulong/object consumers keep lane spellings.
-        # Unreadable typedefs/chains stay declined; enums flow
-        # cleanly (mi 104498 `ProcessRegularUpdates`).
+        # Keep a single-field struct whole unless the consumer requires its scalar lane.
         try:
             _rte = self.il._type_enum(rty)
         except Exception:
@@ -2510,15 +2422,7 @@ class _CallsMixin:
         mnum = re.fullmatch(r'\(?((?:0[xX][0-9a-fA-F]+|\d+))\)?', dst or '')
         if mnum:
             return '((byte*)%s)[0]' % mnum.group(1), src2
-        # storing a bare temp into a typed location types the temp -- the
-        # write-barrier idiom is a SEPARATE emit path from _write_mem (a
-        # reference-typed store almost always compiles through the barrier,
-        # not a plain mov), so it needs its own copy of the same hint: the
-        # address arg's Expr carries its pointee's type (the "address-of
-        # expression carries its pointee's type" convention _bind
-        # documents), which is usually far more useful than a shared/
-        # unresolved generic return type on the value being stored
-        # (GetComponent<T>() and friends -- fix 21f's other half).
+        # A barrier is also a typed store. Its destination can supply a missing generic result type.
         dst_e = arg_exprs[0] if arg_exprs else None
         if dst_e is not None and isinstance(dst_e.ty, tuple) \
                 and not _is_unresolved_gp(dst_e.ty) and _BARE_TOKEN_RX.match(src2):
@@ -2538,11 +2442,8 @@ class _CallsMixin:
             # `*(...) = v;`
             if not _deref_spans_all(dst):
                 dst = '*(%s)' % dst
-        # single-field whole store through a barrier (F2-S2 twin of the
-        # plain fold): `X.f` displays as `X` under the same closed-type
-        # proof. Barrier writes are pointer-sized, so the struct must be
-        # 8 bytes; the field name (not a displacement) selects the single
-        # field.
+        # A pointer-sized barrier can store a whole single-field struct only when the field and closed
+        # eight-byte layout agree.
         try:
             _mx = re.fullmatch(r'([A-Za-z_]\w*)\.([A-Za-z_]\w*)', (dst or '').strip())
             if _mx is not None and len(arg_exprs) > 1:
@@ -2670,7 +2571,7 @@ class _CallsMixin:
 
     @staticmethod
     def _single_field_arg(arg_text, param_ty, param_byref, x_ty, chain, is_enum, is_valuetype=True):
-        """Folded `X` for a single-field lane arg, else None (F2-C2).
+        """Folded `X` for a single-field lane arg, else None.
 
         Pure decision: `X.f` becomes `X` when the parameter declares
         the same closed value type X resolves to, that type is a
@@ -2703,7 +2604,7 @@ class _CallsMixin:
     @staticmethod
     def _single_field_store(lv_text, lv_ty, rhs_ty, width, size, disp,
                             chain, is_enum, is_valuetype=True):
-        """Folded `X` for a single-field whole store, else None (F2-S2).
+        """Folded `X` for a single-field whole store, else None.
 
         Pure decision: `X.f = Y` becomes `X = Y` when the holder and
         the RHS resolve to the same closed value type, that type is a
@@ -2763,7 +2664,7 @@ class _CallsMixin:
         return None
 
     def _entry_live_call_args(self, target, gexprs, gtexts, xexprs):
-        """Fix 132: positional argument texts for a plain `sub_` call,
+        """Positional argument texts for a plain `sub_` call,
         or None to keep the register spray.
 
         Position i carries RCX/RDX/R8/R9 when the callee reads that GPR
@@ -2873,7 +2774,7 @@ class _CallsMixin:
             e = self.reg(reg_name(ins.op0_register))
             _ifm = getattr(e, '_ifm', None) if e is not None else None
             if _ifm is not None and len(_ifm) == 5 and _ifm[4] == 'methodPtr':
-                # fix 139: methodPtr loaded off a resolved interface entry
+                # methodPtr loaded off a resolved interface entry
                 name = _ifm[2]
                 self.ic_mi = _ifm[0]
                 self._ifm_args = _ifm[1]
@@ -2883,7 +2784,7 @@ class _CallsMixin:
                 name = 'VIRT_CALL'
             elif e is not None and e.kind == 'fptr':
                 name = e.text
-                # fix 66: an icall thunk cell resolved to a real MethodDef
+                # an icall thunk cell resolved to a real MethodDef
                 self.ic_mi = e._mi
             elif e is not None and e.kind == 'delegate_impl' \
                     and getattr(e, 'recv', None) is not None:
@@ -2894,13 +2795,8 @@ class _CallsMixin:
                     else (e.text + '() /*indirect*/')
             else:
                 name = (e.text + '() /*indirect*/') if e else 'indirect()'
-                # batch 38b: constant-displacement vtable dispatch
-                # through a klass chain the type tracker can't name --
-                # the outer `+ 0xNNN` is 0x138 + 16*slot. Only when the
-                # base under it is a klass-load chain (`)[0]` tail or a
-                # folded getClass()): a bare pointer-field base
-                # (`((byte*)bounds.m_Center + 0x338)[0]()`, a native
-                # callback table) must not be treated as a vtable.
+                # Require a class-pointer load under a constant vtable displacement. A native callback
+                # table can use the same offset.
                 if e is not None:
                     # lifter-side text is `*(base + 0xNNN)`; the
                     # `)[0]` tail only appears later in _unsafify
@@ -2933,7 +2829,7 @@ class _CallsMixin:
                 disp = ins.memory_displacement
                 _ifm = getattr(base, '_ifm', None) if base is not None else None
                 if _ifm is not None and len(_ifm) == 4 and disp == 0 and idxr is None:
-                    # fix 139: VirtualInvokeData.methodPtr of a resolved
+                    # VirtualInvokeData.methodPtr of a resolved
                     # interface slot -- a managed interface call
                     name = _ifm[2]
                     self.ic_mi = _ifm[0]
@@ -2958,11 +2854,7 @@ class _CallsMixin:
             self._clobber_call()
             return
         if target is not None:
-            # the pad shapes above are this method's own evidence, and a
-            # method with no EH pad has none -- fall back to the helpers
-            # proven across the whole binary, each in its dominant role,
-            # so a pad-less caller stops printing a bare helper call for
-            # a throw -- fix 91
+            # A pad-less caller can share a verified exception helper with other methods.
             role = (getattr(self, 'eh_helper_set', None) or {}).get(target)
             if role == 'raise_va':
                 e = self.regs.get('RCX')
@@ -2975,7 +2867,7 @@ class _CallsMixin:
                 return
 
         if target is not None:
-            # fix 93: the two evidence-named noreturn raisers raise one
+            # the two evidence-named noreturn raisers raise one
             # specific new exception each -- render the throw, not a named
             # call with a fabricated object result.
             raise_exc = self._named_raise_throw(target, name)
@@ -3056,14 +2948,7 @@ class _CallsMixin:
                 self.emit(ins.ip, '', asm)
             return
 
-        # Unregistered pure-FP32-unary leaf (ground truth 0x1804cdb00,
-        # proved per callee, never by address): the callee reads exactly
-        # XMM0 and no GPR/stack argument with no caller-visible effects,
-        # and the next instruction consumes a scalar float from XMM0 (see
-        # above). Render that shape -- one float argument, a float XMM0
-        # result -- instead of the stale-GPR spray with a fabricated
-        # `object` RAX result that drops the value (`0f * 20.0f`). The
-        # name stays `sub_X`; the managed identity is never inferred.
+        # A proven unary float leaf reads and returns XMM0. Keep its address as the name.
         if target is not None and name.startswith('sub_') and self._SUB_NAME_RX.fullmatch(name) is not None \
                 and self._is_fp32_unary_leaf(target):
             value = self.reg('XMM0')
@@ -3097,7 +2982,7 @@ class _CallsMixin:
                 args.append('_')
                 continue
             if e._ifm is not None or e._vslot is not None or e._usg_idx is not None:
-                # fix 139: interface-entry plumbing (the resolve result,
+                # interface-entry plumbing (the resolve result,
                 # its methodPtr / MethodInfo) rides argument registers
                 # the arity trim drops; never spill it to a temp
                 args.append(e.text)
@@ -3202,7 +3087,7 @@ class _CallsMixin:
                     ann_mi = r.get('method')
             if ann:
                 ex = Expr(ann, None, 'fptr')
-                # fix 66: the eager-resolve twin of the cached-cell read --
+                # the eager-resolve twin of the cached-cell read --
                 # same identity, so the call through it trims the same way
                 ex._mi = ann_mi
                 self._clobber_call()
@@ -3364,13 +3249,7 @@ class _CallsMixin:
                     for index, witness, slot, stmt in self._stack_methodrefs(ins.mnemonic == Mnemonic.JMP):
                         if index == hidden and witness == entry._vslot:
                             self._hide_methodref(slot, stmt)
-        # An icall thunk cell (fix 66) names its method as firmly as a
-        # vtable slot does: seat it the same way, so everything below --
-        # the arity trim, `_hint_arg_types`, `_positional_args`, the
-        # byref/`ref` render, the sret and property folds -- applies.
-        # Without this `mi` stays None and the site prints its already
-        # resolved name as `Foo.Bar() /*indirect*/(...)` followed by every
-        # stale GPR/XMM slot the register file happened to be holding.
+        # A resolved icall cell supplies a MethodDef to the ordinary argument and return handling.
         if mi is None and self.ic_mi is not None \
                 and 0 <= self.ic_mi < len(self.meta.methods):
             mi = self.ic_mi
@@ -3385,7 +3264,7 @@ class _CallsMixin:
                 rty = self.il.types[rt_idx] \
                     if 0 <= rt_idx < len(self.il.types) else None
                 if self._ifm_rty is not None:
-                    # fix 139: `IEnumerable<T>.GetEnumerator` returns the
+                    # `IEnumerable<T>.GetEnumerator` returns the
                     # IEnumerator<T> closed from typeof(I) at resolve time
                     if self._ifm_args:
                         self._call_class_args = self._ifm_args
@@ -3418,7 +3297,7 @@ class _CallsMixin:
         self._clobber_call()
         self._kill_stale()
 
-        # --- fix 139: il2cpp_interface_get_method(obj, typeof(I), S)
+        # il2cpp_interface_get_method(obj, typeof(I), S)
         # resolves I's slot S on obj; its VirtualInvokeData feeds a
         # `call [rax]` (see the MEMORY branch above). RAX carries the
         # identity unbound; an unconsumed result keeps the call text.
@@ -3569,7 +3448,7 @@ class _CallsMixin:
                 mbase2 = m2.name.rpartition('.')[2] if '.' in m2.name else m2.name
                 if not m2.is_static and rest and rest[0] not in ('?', ''):
                     rt2 = rest[0][1:] if rest[0].startswith('&') else rest[0]
-                    # fix 140: a parameter / named-local receiver (`node`)
+                    # a parameter / named-local receiver (`node`)
                     # and the receiver cast `(T)x` fold too -- arg1 of an
                     # sret instance call is the receiver by the ABI
                     if rt2 == 'this' or '.' in rt2 or _BARE_TOKEN_RX.match(rt2) \
@@ -3585,7 +3464,7 @@ class _CallsMixin:
                         elif not mbase2.startswith(('set_', 'get_')) \
                                 and mbase2 != '.ctor':
                             short2 = '%s.%s(%s)' % (_recv_fold(rt2), mbase2, ', '.join(rest[1:]))
-                # fix 137: static getters, indexer rows and parameter /
+                # static getters, indexer rows and parameter /
                 # local receivers (`hits[0]`, `Random.onUnitSphere`)
                 if (short2 is None or short2.endswith(')')) and '.' not in m2.name:
                     _sg2 = None
@@ -3627,26 +3506,13 @@ class _CallsMixin:
                 _sz = self.il._sf_field_size(rty, 0)
                 if _sz is not None:
                     self._stack_store(stack_address, _sz, Expr(buf, rty, 'obj'))
-            # Win64 sret ABI: the callee echoes the hidden buffer
-            # pointer back in RAX, and MSVC callers read the result
-            # through it (`movsd xmm1,[rax]`) -- without this binding
-            # every such read dereferences a fresh vN unknown, the
-            # *(v80 + 0x0) / ((byte*)obj11 + 0x0)[0] family.
-            # Size guard (b35c): structs of size <= 8 come back IN RAX
-            # by value (MSVC) -- binding those to the buffer invents a
-            # pointer (`if (&s_890 != 256)`, 7 sites in the TMP
-            # flat-lift files at b35_out1). fix 59d: that guard was a
-            # field-offset guess for "spans past 8 bytes"; the exact
-            # size now gates the whole fold one level up, so reaching
-            # here already means a real buffer. Keeping the old guess
-            # too would re-lose the cases it cannot see (a struct whose
-            # single field is a 64-byte struct has no offset >= 0x18).
+            # Win64 echoes a verified hidden result pointer in RAX. A subsequent load through RAX reads
+            # the same buffer.
             self.regs['RAX'] = Expr('&%s' % buf, rty, 'ptr')
             self._last_sret = ins.ip, dict.get(self.regs, 'RAX')
             self._last_accessor_sret = self._last_sret if copied_getter is not None else None
             self.regs['RAX']._stack_offset = stack_address
             return
-
 
 
         # --- trim args to the known signature; instance-style rendering
@@ -3673,7 +3539,7 @@ class _CallsMixin:
             # explicit interface implementations carry dotted accessor names
             # (IFace.get_X); the accessor checks read the last segment
             mbase = mname.rpartition('.')[2] if '.' in mname else mname
-            # fix 137: a parameterized property is declared `this[...]`
+            # a parameterized property is declared `this[...]`
             # whatever its metadata name (String.Chars), so its accessors
             # fold through the indexer branches below exactly like Item.
             _ap137 = self._accessor_prop(mi) if '.' not in mname else None
@@ -3692,26 +3558,13 @@ class _CallsMixin:
                 marker = '.' + mdot + '<'
                 if name.endswith('>') and marker in name:
                     mdot = name[name.rfind(marker) + 1:]
-            # fix 69b: args[0] is the receiver only when the return
-            # does NOT need a hidden sret buffer -- Win64 puts the
-            # buffer in RCX and shifts the receiver to RDX when it
-            # does. Same `ri` walk as _hint_arg_types/_positional_args
-            # two sections up (only consumed below where `not
-            # m2.is_static`, so the static+sret case -- buffer only,
-            # no receiver to skip -- never reaches it).
+            # A hidden result buffer shifts the receiver to the second argument slot.
             rest_off = 0 if m2.is_static else 1
             if self.il.returns_sret(rty):
                 rest_off += 1
             rest = args[rest_off:] if args else []
-            # F2-C2: single-field lane args at struct-typed params.
-            # `Foo(X.f, ...)` becomes `Foo(X, ...)` when X resolves
-            # to the same closed non-enum single-field value type
-            # the parameter declares (exact tuple match) and f is
-            # that field. Dotted args are never type-hinted, so no
-            # stale hint survives; evaluation count is unchanged
-            # (one read either way). Generic/sret/arity-mismatched
-            # calls, byref params/args, call/complex bases and
-            # unknown types keep today's spelling.
+            # Pass the whole struct only when its sole field and the exact closed, by-value parameter
+            # match.
             try:
                 _c2ps = self.meta.method_params(m2)
             except Exception:
@@ -3877,7 +3730,7 @@ class _CallsMixin:
                 short = self._string_operator(ins.near_branch_target, m2, args, gpr_exprs)
             if m2.is_static and m2.name.startswith('get_') and m2.param_count == 0:
                 short = '%s.%s' % (name.rsplit('.', 1)[0], m2.name[4:])
-            # fix 137: a static property setter is an assignment
+            # a static property setter is an assignment
             # (`Gizmos.set_color(c)` -> `Gizmos.color = c;`)
             if short is None and m2.is_static:
                 _own = self._static_owner(name, mi)
@@ -3905,7 +3758,7 @@ class _CallsMixin:
                     or re.match(r'^s_[0-9a-fA-F]+$', a0):
                 args[0] = a0
                 cand = '%s.%s(%s)' % (_recv_fold(args[0]), mdot, ', '.join(args[1:]))
-                # fix 137: proved accessor rows use member syntax
+                # proved accessor rows use member syntax
                 _sg = self._accessor_sugar(mi, a0, list(args[1:])) \
                     if '.' not in m2.name else None
                 if _sg is not None and _sg[0] == 'stmt':
@@ -3919,15 +3772,9 @@ class _CallsMixin:
                 if len(cand) < 150:
                     short = cand
             elif _recv_shaped(a0) and not m2.name.startswith('.'):
-                # fix 40: a resolved instance method's arg0 IS the
-                # receiver even when it renders as a raw deref, array
-                # element, or call result -- the same any-receiver
-                # rule the accessor branch above applies
-                # (`GameObject.SetActive(obj22[num2], 0)` ->
-                # `obj22[num2].SetActive(0)`). ctor names keep their
-                # dedicated paths; unshaped texts stay static-style.
+                # An instance call can receive a dereference, indexer or call result as its receiver.
                 cand = '%s.%s(%s)' % (_recv_fold(a0), mdot, ', '.join(args[1:]))
-                # fix 137: proved accessor rows use member syntax
+                # proved accessor rows use member syntax
                 _sg = self._accessor_sugar(mi, a0, list(args[1:])) \
                     if '.' not in m2.name else None
                 if _sg is not None and _sg[0] == 'stmt':
@@ -3946,7 +3793,7 @@ class _CallsMixin:
         if arity is not None:
             args = args[:arity]
         elif name.startswith('sub_') and self._SUB_NAME_RX.fullmatch(name):
-            # fix 132: the callee's entry-live registers decide the
+            # the callee's entry-live registers decide the
             # positional list (see il2cpp/entrylive.py); no proof keeps
             # the four-GPR spray.
             proven = self._entry_live_call_args(target, gpr_exprs, gpr_texts, xmm_exprs)
@@ -3957,7 +3804,7 @@ class _CallsMixin:
                 while args and args[-1] == '_':
                     args.pop()
         elif getattr(self, 'ind_slot', None) is not None:
-            # batch 38b: the indirect vtable-dispatch bound -- same
+            # the indirect vtable-dispatch bound -- same
             # max-arity-across-all-types proof as VIRT_CALL's
             mx2 = self.il.slot_max_arity(self.ind_slot)
             if mx2 is not None and len(args) > mx2:
@@ -4177,16 +4024,8 @@ class _CallsMixin:
                     self._converted_setter = self._module_conversion,result
                     self._module_conversion = None
                 return
-            # An interface dispatch result regularly flows through a stack
-            # home (the enumerator) and a phi copy; left lazy, the home's
-            # own declaration and the later `_bind` both materialize the
-            # call (a duplicated GetEnumerator whose second instance is the
-            # one actually iterated). Materialize once at the call
-            # instruction instead, like the shared-return path above.
-            # Getters keep the inline property render.
-            # fix 140: a slot resolved only through vt_recv / sret / a
-            # castclass was materialized at the call while unresolved;
-            # keep that ordering (a lazy render duplicates the call)
+            # Capture a resolved interface or virtual call once. Both stack homes and merge copies can
+            # consume that same result.
             if (iface_identity or _vt_fb) and not getattr(self, 'dry', False):
                 base = self.meta.methods[mi].name.rpartition('.')[2]
                 if not base.startswith('get_'):
@@ -4209,18 +4048,8 @@ class _CallsMixin:
                 if member == 'op_Implicit' and te == 2:
                     self._bool_conversion = (ins.ip, call, result)
             return
-        # unresolved-return calls cannot be emitted bare AND kept as a
-        # value: the next store/read would re-render the entire call text
-        # (`sub_X(...);` then `*(...) = sub_X(...);` -- twin junk). Bind
-        # the result: `var s_N = sub_X(...);` is the one statement that
-        # carries the call, and every consumer reads s_N. The register
-        # map stamps the def position, so the materialization lands
-        # exactly where the call instruction sits; a dead result leaves
-        # the line in place, which is also correct (the call executes
-        # for effect). Dead-var passes keep call-lines.
-        # fix 132b: the caller's own code reads XMM0 -- a volatile
-        # register the call just clobbered -- as the result, with a
-        # scalar width, without consuming the incoming RAX: the value lives in XMM0.
+        # Bind an unresolved result at the call so a later read cannot repeat it. A scalar XMM0 use
+        # before any RAX use can establish a floating-point result.
         if ins.mnemonic == Mnemonic.JMP:
             # There is no next instruction in this body to prove the result lane.
             if self._caller_is_void():

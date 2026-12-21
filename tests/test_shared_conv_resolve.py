@@ -3,9 +3,7 @@
 A shared address whose every candidate is the same static one-parameter
 conversion (op_Implicit/op_Explicit) with distinct returns executes
 identical machine code, so `(T)sub_X/*shared*/(arg)` with T naming
-exactly one return renders `T.op_Implicit(arg)`. Ground truth: the
-Angle/StyleFloat/TimeValue triple at 0x182da54f0 (game pins in
-tests/test_game_op_implicit.py).
+exactly one return renders `T.op_Implicit(arg)`.
 """
 from types import SimpleNamespace as NS
 
@@ -18,14 +16,14 @@ RC = (3, 0x11 << 16)
 NAMES = {FT: 'float', RA: 'Ns.Angle', RB: 'Ns.StyleFloat', RC: 'Ns.TimeValue'}
 
 
-def make_dec(cands, ret_names, param_same=True):
+def make_dec(cands, ret_names):
     types = [FT, RA, RB, RC]
     tds = [NS(namespace='Ns', name=n.split('.')[-1]) for n in
            ['Ns.Angle', 'Ns.StyleFloat', 'Ns.TimeValue']]
     td_by_ret = {'Ns.Angle': 0, 'Ns.StyleFloat': 1, 'Ns.TimeValue': 2}
     methods = []
     name2idx = {'Ns.Angle': 1, 'Ns.StyleFloat': 2, 'Ns.TimeValue': 3}
-    for i, (kind, rn) in enumerate(zip(cands, ret_names)):
+    for rn in ret_names:
         methods.append(NS(name='op_Implicit', is_static=True,
                           param_count=1, generic_container=-1,
                           return_type=name2idx[rn], declaring=td_by_ret[rn]))

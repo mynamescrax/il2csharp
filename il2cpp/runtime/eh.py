@@ -1,8 +1,15 @@
-from il2cpp.prelude import *  # noqa: F401,F403
-
+import struct
 from bisect import bisect_right
+from collections import Counter
+from typing import Optional, Tuple
+
+from il2cpp.prelude import HAVE_ICED
+
 from il2cpp.runtime.helpers import relative32
 from il2cpp.x64 import direct_entry
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, FlowControl, IReg, Mnemonic, OpKind
 
 
 def _throws_wrapper(il, target, info, descriptor):
@@ -409,33 +416,14 @@ class _EhMixin:
 
     @staticmethod
     def _eh4_regions(trys, try_pads, try_ranges):
-        """One dict per TryBlockMapEntry4, nesting-ordered outermost-first
-        (a wider [tryLow,tryHigh] state range is never nested inside a
-        narrower one, so sorting by range width descending is exactly
-        outer-to-inner).
+        """Return EH4 try regions in outermost-first order.
 
-        Exact-region wiring needs a try resolved to a contiguous protected
-        range. A single contiguous span is ideal; a multi-span try (the
-        state re-enters its own range at disjoint IPs -- see try_ranges
-        docstring) is bridged [first-span.start, last-span.end) ONLY when
-        no SIBLING try's span overlaps the bridged range -- bridging an
-        interleaved pair is unsound (one open/close pair wide enough to
-        swallow the sibling's entire span, rendering it twice; that was
-        tried and reverted in batch 11). The gap itself (the spans' own
-        unprotected stretch -- e.g. the compiler leaving a call out of the
-        protected range) over-renders inside the try braces, which is
-        valid C# and honest enough; a try that can't be bridged safely is
-        dropped here and `_seh_prepare` falls back to the structural scan
-        for it.
-
-        `start`/`end` are the bridged range (used verbatim in the common
-        case); `end1` is the FIRST span's exclusive end, which a `finally`
-        region uses instead: the extra spans of a finally-shaped try are
-        the funclet-dedup tail (the compiled finally re-protects its own
-        exit path, which usually sits far from the try inside foreign
-        code), and pulling the close across to the last span lands the
-        `} finally` after unrelated statements -- the try-follower scan's
-        multi-span finally sites."""
+        A region can re-enter its protected state at disjoint addresses. Bridge the gaps only if
+        no sibling region overlaps the resulting range. The bridge can include instructions
+        outside the original protection. Otherwise use the structural scan.
+        For finally, end1 closes at the first span. Later spans can belong to duplicate cleanup
+        paths and would move the handler past unrelated statements.
+        """
         out = []
         n = len(trys)
         for i in range(n):

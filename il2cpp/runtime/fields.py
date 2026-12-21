@@ -1,10 +1,19 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+import struct
 from bisect import bisect_right
+from typing import Dict, List, Optional, Tuple
+
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.common import csharp_type_name
 from il2cpp.x64 import direct_entry
-from il2cpp.csharp import FA_HASRVA, FA_LITERAL, FA_STATIC, declared_member_names, field_attrs, source_field_name
+from il2cpp.csharp import (
+    FA_HASRVA, FA_LITERAL, FA_STATIC, declared_member_names, field_attrs, source_field_name,
+)
 from il2cpp.names import safe_ident
 from il2cpp.runtime.meta import meta_lit_repr
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, FlowControl
 
 
 def _storage_name(il, fi):
@@ -278,13 +287,8 @@ class _FieldsMixin:
         tds = self._td_by_full.get(tpart) or self._td_by_full.get(
             tpart.replace('/', '.'))
         if not tds and '/' in tpart:
-            # fix 66b: `typedef_full` does not qualify a nested type, so a
-            # signature naming one (`UnityEngine.ParticleSystem/MainModule`)
-            # matches neither the raw form nor the dotted fallback.  Match
-            # the inner name and confirm the DECLARING type is the outer one.
-            # `declaring` is a TYPE index (not a typedef index -- that is
-            # also why typedef_full's own walk never fires for a nested
-            # type), so go through `types` to reach the outer typedef row.
+            # A slash in an icall signature denotes nesting. Verify the declaring type before accepting
+            # an inner name.
             outer, _, inner = tpart.rpartition('/')
             tds = [i for i in (self._td_by_full.get(inner) or [])
                    if self._declaring_full(i) == outer] or None
@@ -391,18 +395,9 @@ class _FieldsMixin:
         return t
 
     def _icall_pick_overload(self, sig, cands):
-        """The one same-named overload whose parameter list matches `sig`.
+        """Resolve an icall overload by unique arity or normalized parameter types.
 
-        The old scan returned the first metadata row with the name, so an
-        overload with a different arity seated `_call`'s trim and a real
-        native argument disappeared (`UnityEngine.Object::
-        FindObjectsOfType(System.Type,System.Boolean)` rendered
-        `FindObjectsOfType(type)`; mi 124214's `(sbyte*, int)` rendered
-        `ToSByteArray(array)`). The signature string carries the exact
-        parameter list, so an overload set is settled by a unique arity,
-        or -- among same-arity candidates -- by normalized parameter
-        types. Anything else declines to the text-only annotation rather
-        than guessing an identity.
+        An ambiguous signature keeps the text annotation without a MethodDef.
         """
         if not cands:
             return None
@@ -487,28 +482,11 @@ class _FieldsMixin:
             return None
 
     def returns_sret(self, rty) -> bool:
-        """Does a call returning `rty` spend an argument register on a
-        hidden return buffer? Win64/MSVC returns a trivially copyable
-        struct of size 1, 2, 4 or 8 by value (in RAX, or XMM0 when it is
-        all floats -- either way no buffer) and everything else through a
-        caller-supplied pointer in the FIRST argument slot, which shifts
-        the receiver and every parameter one register right.
+        """Does this Win64 result require a hidden first-argument buffer?
 
-        Disasm ground truth (work/probe_b51_sretabi.py):
-          Panel.get_IMGUIEventInterests 0x182ef7bc0, size 3, instance,
-            no parameters -- `movzx eax,word [rdx+188h]; mov [rcx],ax;
-            ...; mov rax,rcx`: RCX is the buffer, `this` is RDX, and the
-            buffer comes back in RAX. 3 is not one of the by-value sizes,
-            which is exactly what a field-offset guess cannot see.
-          TimeZoneInfo.get_BaseUtcOffset 0x18063aab0, size 8, instance --
-            `mov rax,[rcx+30h]; ret`: RCX is `this`, no buffer at all.
-          AdjustmentRule.get_DaylightTransitionStart 0x180935e40, size 24
-            -- buffer RCX, `this` RDX, `mov rax,rcx`.
-
-        A GENERICINST (0x15) return uses the hidden buffer exactly when
-        its closed layout proves a non-trivial size (S6: the 72-byte
-        closed Enumerator); anything unproven keeps the old stand-down
-        (fix 54), as do by-value sizes and byref returns.
+        Struct sizes of 1, 2, 4 and 8 bytes return directly. Other known struct sizes shift the
+        receiver and declared arguments by one slot. A generic instance needs a proven closed
+        layout. Byref results return addresses directly.
         """
         if rty is None:
             return False
@@ -543,9 +521,7 @@ class _FieldsMixin:
             td = self.meta.typedefs[cur]
             fo = self.field_offsets[cur] if cur < len(self.field_offsets) else None
             if fo and not td.is_valuetype:
-                # fix 133: an open generic class level stores all-zero
-                # instance offsets; lay it out (or skip it) instead of
-                # naming the object header after its first field
+                # An open generic can have an all-zero offset row. Recover only a proven closed layout.
                 fo = self._class_level_offsets(cur, fo)
             if fo:
                 for k in self._inst_field_ks(td):
@@ -597,7 +573,7 @@ class _FieldsMixin:
         return None                     # VAR / struct by value: arg-dependent
 
     def _class_level_offsets(self, td_index, fo):
-        """Fix 133: one class level's offsets -- the binary's, or rebuilt.
+        """One class level's offsets -- the binary's, or rebuilt.
 
         Returns `fo` itself when any instance offset is non-zero (the
         real table) or the level has no instance fields. An all-zero
@@ -636,7 +612,7 @@ class _FieldsMixin:
             return None
 
     def _class_instance_end(self, parent_type_index, depth):
-        """Fix 133: header-inclusive instance size of a parent, or None.
+        """Header-inclusive instance size of a parent, or None.
 
         No parent / System.Object -> 0x10. A class with a real offset
         table -> its recorded instance size (type_sizes is
@@ -790,40 +766,13 @@ class _FieldsMixin:
         return m
 
     def static_off_path(self, td_index, disp, ty=None):
-        """offset -> (dotted path, field type) for a static-blob
-        read, or None. A direct hit is the field's own (name, type).
-        A miss resolves the largest static field base <= disp whose
-        own value type's instance chain contains
-        (disp - base + 0x10): static VALUE-TYPE storage in the blob is
-        unboxed -- no 0x10 header, unlike the instance path -- so a
-        read at [blob + zeroVector_off + 8] is the Vector3 component
-        zeroVector.z (fix 72; probe_b72_static.py). Fix 73 generalized
-        the miss walk to RECURSE through nested value-type members
-        (the UIElements *Property statics are BindingIds -- 0x98
-        bytes, a PropertyPath at chain 0x10 -- probe_b73_uiprop.py).
-        Fix 74 adds the genericinst route: a static field whose type
-        is a VALUETYPE-underlying GENERICINST (0x15) has no runtime
-        layout row of its own -- the open definition's field_offsets
-        row is all zeros and type_sizes[td] is None (probed 160/161
-        open value types) -- so the instantiation's layout is
-        RECONSTRUCTED from the open td's field list plus the gc class
-        arguments (VAR fields substituted), IL2CPP sequential rules.
-        Ground truth: TMP_Text..cctor copies the constructed
-        TMP_TextProcessingStack<MaterialReference> into blob+0x10 as
-        5x16B + 8B = 0x58 bytes (probe_b74_disasm.py) and the
-        declaration-order reconstruction gives itemStack@0x10,
-        index@0x18, m_DefaultItem@0x20 (MaterialReference 0x38),
-        m_Capacity@0x58, m_RolloverSize@0x5c, m_Count@0x60 -- exact.
-        The returned second element is now the Il2CppType TUPLE, not
-        the field-table index (a substituted generic field has no
-        index); padding and past-the-field disps stay honest (None).
-        Fix 76 adds the closed-generic-CLASS route: when the open
-        row is degenerate (all zeros -- open generics carry no
-        runtime layout) and `ty` is the GENERICINST itself, the
-        instantiation's static blob is RECONSTRUCTED declaration-
-        order with natural alignment (the fix-74 rule) and searched
-        the same way (EventBase<T>.EventCategory@0x10,
-        BaseField<string>.mixedValueString@0x208, probe_b76)."""
+        """Resolve a static offset to a dotted field path and its substituted type.
+
+        Static structs are unboxed. Add the 0x10 object header when looking up a component in the
+        instance layout. Descend through nested value types only inside the field’s proven extent.
+        When an open generic lacks offsets, use its closed arguments and sequential layout.
+        Padding stays unresolved.
+        """
         sm = self.static_off_names(td_index)
         if not sm:
             return self._sf_closed_static_disp(td_index, disp, ty)
@@ -845,11 +794,11 @@ class _FieldsMixin:
         return ('%s.%s' % (nm, sub[0]), sub[1])
 
     def _sf_closed_static_map(self, td_index, args):
-        """off -> (name, substituted type tuple) for a CLOSED generic
-        CLASS instantiation whose open definition carries no runtime
-        static layout. Declaration order, natural alignment capped 8
-        (the fix-74 rule); VAR field types substituted through `args`.
-        Cached per (td, args) -- failures too."""
+        """Build the static field map for a closed generic class with no registered layout.
+
+        Substitute the class arguments in declaration order and cap natural alignment at eight
+        bytes. Cache failures per type and argument list too.
+        """
         key = ('c', td_index, args)
         cache = self.__dict__.setdefault('_sf_infl_cache', {})
         if key in cache:
@@ -880,10 +829,7 @@ class _FieldsMixin:
         return m
 
     def _sf_closed_static_disp(self, td_index, disp, ty):
-        """the fix-76 fallback for static_off_path: `ty` is the
-        GENERICINST base type itself. Fires only on a degenerate open
-        row (all zeros) whose td matches the instantiation -- a td
-        WITH a real row stays owned by the existing logic."""
+        """Use the matching closed instantiation only when the open type has no usable offset row."""
         if ty is None or self._type_enum(ty) != 0x15:
             return None
         if self.td_of_ty(ty) != td_index:
@@ -965,13 +911,11 @@ class _FieldsMixin:
                 0x0d: 8, 0x18: 8, 0x19: 8, 0x1b: 8, 0x1c: 8}
 
     def _sf_ty_size_align(self, ty, args, depth):
-        """(header-excluded size, alignment) of a concrete type tuple,
-        or None when that is not knowable statically. This is the
-        LAYOUT-BUILDING authority (inflated chains) -- alignment IS
-        needed here, unlike the span check (_sf_field_size), which
-        must stay alignment-free: fix 72/73's span check read
-        type_sizes directly, and an alignment recursion that fails on
-        an exotic field type would kill otherwise-valid descents."""
+        """Return size and alignment for building a closed field layout.
+
+        Range checks use _sf_field_size directly so a missing alignment does not discard a known
+        size.
+        """
         if ty is None:
             return None
         te = self._type_enum(ty)
@@ -1169,10 +1113,7 @@ class _FieldsMixin:
         return cache[ty]
 
     def _sf_field_size(self, fty, depth):
-        """header-excluded size of a chain field's type, or None --
-        the SPAN CHECK's authority. No alignment here (see
-        _sf_ty_size_align's note): fix 72/73 read type_sizes directly
-        and the span check must keep that exactness."""
+        """Return the header-excluded size for range checks without requiring alignment."""
         if fty is None:
             return None
         te = self._type_enum(fty)
@@ -1207,14 +1148,11 @@ class _FieldsMixin:
         return None
 
     def _sf_field_path(self, fty, key, depth, seen):
-        """descend into a FIELD's type at header-relative `key` ->
-        (dotted path, type tuple). The fix-73 recursion, generalized:
-        0x11/0x12 walk the REAL instance chain (type_sizes span);
-        0x15 walks the instantiation's layout -- the real row when the
-        open definition carries one, else the reconstructed inflated
-        chain (fix 74). Depth-capped 4; cycle-guarded by `seen` (which
-        must seed EMPTY: self-typed statics like Vector3.zeroVector
-        are legitimate first hops -- the batch-73 lesson)."""
+        """Resolve a nested value-type field at a header-relative offset.
+
+        Use registered or substituted layouts. Bound recursion and start with an empty visited set
+        because a static field can have its own enclosing type.
+        """
         if fty is None or depth > 4:
             return None
         te = self._type_enum(fty)

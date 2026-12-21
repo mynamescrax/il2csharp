@@ -1,8 +1,8 @@
-import sys
-from pathlib import Path
+import gzip
+import json
+from types import SimpleNamespace
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from validate_corpus import audit_body, mask_literals
+from tools.validate_corpus import audit_body, compare, mask_literals, parse_tree
 
 
 def test_literals_and_comments_do_not_affect_structural_audit():
@@ -59,9 +59,6 @@ def test_comment_without_an_operand_really_is_an_empty_argument():
 
 
 def test_parser_gate_rejects_hidden_zero_width_recovery(tmp_path):
-    import json
-    from types import SimpleNamespace
-    from validate_corpus import parse_tree
     (tmp_path / "broken.cs").write_text(
         "class C { void M() { var x = ((byte*)? + p + 4 : default)[0]; } }"
     )
@@ -73,9 +70,6 @@ def test_parser_gate_rejects_hidden_zero_width_recovery(tmp_path):
 
 
 def test_error_coordinates_are_one_based_utf8_bytes_across_files(tmp_path):
-    import json
-    from types import SimpleNamespace
-    from validate_corpus import parse_tree
     row = '    int café = @@@;'.encode()
     for i in range(20):
         (tmp_path / f'Broken{i}.cs').write_bytes(b'class C {\r\n' + row + b'\r\n}')
@@ -88,11 +82,8 @@ def test_error_coordinates_are_one_based_utf8_bytes_across_files(tmp_path):
             assert item['row'] == 2
             assert row[item['column'] - 1:].startswith(item['text'].encode())
 
+
 def test_sweep_comparison_works_after_reports_are_moved(tmp_path):
-    import gzip
-    import json
-    from types import SimpleNamespace
-    from validate_corpus import compare
     for name, body_hash in [('before', 'old'), ('after', 'new')]:
         manifest = tmp_path / (name + '.methods.jsonl.gz')
         with gzip.open(manifest, 'wt') as f:
@@ -120,10 +111,6 @@ def test_labels_use_lexical_scopes_and_comment_line_endings():
 
 
 def test_new_crash_in_an_added_method_is_in_the_comparison(tmp_path):
-    import gzip
-    import json
-    from types import SimpleNamespace as NS
-    from validate_corpus import compare
     good = {'mi':1,'va':'0x100','type':'T','name':'M','sha256':'1'*64}
     crash = {'mi':2,'va':'0x120','type':'T','name':'N','exception':'bad'}
     for name, rows in [('a',[good]),('b',[good,crash])]:
@@ -134,7 +121,7 @@ def test_new_crash_in_an_added_method_is_in_the_comparison(tmp_path):
         (tmp_path/name).write_text(json.dumps({'method_manifest':str(tmp_path/'archive')+'\\'+manifest.name,
             'metadata_sha256':'same','binary_sha256':'same','methods':len(rows)}))
     report=tmp_path/'diff.json'
-    assert compare(NS(before=tmp_path/'a',after=tmp_path/'b',report=report))==0
+    assert compare(SimpleNamespace(before=tmp_path/'a', after=tmp_path/'b', report=report)) == 0
     result=json.loads(report.read_bytes())
     assert result['new_crash_count']==1 and result['new_crashes']==[crash]
     assert result['added_methods']==[2] and result['changed_method_count']==0

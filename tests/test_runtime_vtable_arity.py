@@ -1,9 +1,4 @@
-"""`slot_max_arity` must skip empty vtable entries (raw 0x0/0x1).
-
-Decoding a raw `1` as method row 0 inflates a slot's arity cap whenever
-row 0 happens to be an instance method -- the fixture only masks it
-because methods[0] is static. The gate mirrors `vtable_method`'s.
-"""
+"""Empty vtable entries (0 and 1) contribute no arguments, even if MethodDef zero is an instance method."""
 from types import SimpleNamespace as NS
 
 from il2cpp import Il2Cpp

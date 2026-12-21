@@ -1,12 +1,4 @@
-"""Obfuscated (non-ASCII) identifier spellings.
-
-Phasmophobia 2026 renames members to nine-character words over a 32-symbol
-Malayalam alphabet. The declaration path already spelled those through
-`safe_ident(sanitize(...))`; the reference paths did not, so an obfuscated
-member was declared `_________` and called by its raw name -- unlexable when
-the name begins with U+0D3B (category Mn). These tests pin the two halves of
-the fix and, just as importantly, that every ASCII name keeps its old bytes.
-"""
+"""Keep ASCII spellings stable and escape Unicode names consistently at declarations and uses."""
 import re
 
 import pytest
@@ -20,53 +12,40 @@ OBF = "\u0d3b\u0d32\u0d32\u0d2a\u0d36\u0d2f\u0d1c\u0d21\u0d2c"
 OBF2 = "\u0d3b\u0d28\u0d21\u0d37\u0d31\u0d27\u0d2a\u0d37\u0d25"
 
 
-def _old_sanitize(n):
-    """The pre-fix rule, kept verbatim as the ASCII-parity oracle."""
-    if not n:
-        return "_"
-    n = n.replace("`", "_").replace("-", "_")
-    n = re.sub(r"[^A-Za-z0-9_.<>-]", "_", n)
-    if re.match(r"^\d", n):
-        return "_" + n
-    return n
-
-
-ASCII_CASES = [
-    "",
-    "Awake",
-    "get_Item",
-    "Foo`1",
-    "System.Collections.Generic.List_1",
-    "<Module>",
-    "<>c",
-    "<Foo>k__BackingField",
-    "op_Implicit",
-    "class",
-    "int",
-    "1Foo",
-    "a-b",
-    "a b",
-    "$BurstManaged",
-    "ReaderWriter@Fusion_NetworkString",
-    "A.B.C",
-    "_private",
-    "x" * 200,
-]
+ASCII_CASES = {
+    "": "_",
+    "Awake": "Awake",
+    "get_Item": "get_Item",
+    "Foo`1": "Foo_1",
+    "System.Collections.Generic.List_1": "System.Collections.Generic.List_1",
+    "<Module>": "<Module>",
+    "<>c": "<>c",
+    "<Foo>k__BackingField": "<Foo>k__BackingField",
+    "op_Implicit": "op_Implicit",
+    "class": "class",
+    "int": "int",
+    "1Foo": "_1Foo",
+    "a-b": "a_b",
+    "a b": "a_b",
+    "$BurstManaged": "_BurstManaged",
+    "ReaderWriter@Fusion_NetworkString": "ReaderWriter_Fusion_NetworkString",
+    "A.B.C": "A.B.C",
+    "_private": "_private",
+    "x" * 200: "x" * 200,
+}
 
 
 @pytest.mark.parametrize("name", ASCII_CASES)
 def test_ascii_sanitize_is_byte_identical_to_the_old_rule(name):
-    assert sanitize(name) == _old_sanitize(name)
-    assert safe_ident(name) == (sanitize(name)
-                                if sanitize(name) not in CSHARP_KEYWORDS
-                                else sanitize(name) + "_")
+    expected = ASCII_CASES[name]
+    assert sanitize(name) == expected
+    assert safe_ident(name) == (expected + "_" if expected in CSHARP_KEYWORDS else expected)
 
 
 @pytest.mark.parametrize("name", ASCII_CASES)
 def test_ascii_reference_spelling_is_untouched(name):
     """Reference sites must not move for anything already ASCII."""
-    if name.isascii():
-        assert emit_ident(name) == name
+    assert emit_ident(name) == name
 
 
 def test_nonascii_names_escape_per_codepoint():

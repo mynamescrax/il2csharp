@@ -11,11 +11,12 @@ from collections import defaultdict
 
 from il2cpp.binary import PE
 from il2cpp.entrylive import entry_live_args
-from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.text import reg_name, sdisp
 from il2cpp.this_home import _fixed_frame
 
 if HAVE_ICED:
+    from il2cpp.prelude import FlowControl, IReg, MemorySizeExt, Mnemonic, OpKind
     from iced_x86 import InstructionInfoFactory, OpAccess, RegisterExt
     _INFO = InstructionInfoFactory()
     _READ = {OpAccess.READ, OpAccess.COND_READ, OpAccess.READ_WRITE, OpAccess.READ_COND_WRITE}

@@ -1,11 +1,9 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.prelude import IncompleteLift
 from il2cpp.dec import Decompiler
 
+
 class Arm64Decompiler(Decompiler):
-    """ARM64 bodies, scaffold milestone: real capstone CFG + asm-comment
-    statements through the shared _structure/_final_text pipeline.
-    Symbolic execution (an _analyze twin) replaces the comment fill next;
-    _lift_asm_block goes away then."""
+    """Render Capstone disassembly as comments through the shared control-flow structurer."""
 
     def lift_method(self, m, td):
         self._var_types = {}

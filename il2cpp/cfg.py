@@ -4,7 +4,9 @@ CFG -> symbolic block execution with phi-merges -> structured control flow
 (if/else, while, do-while, break) -> rendered C# body.
 """
 
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from typing import List, Optional
+
 from il2cpp.text import mask_literals
 
 
@@ -92,16 +94,10 @@ def _hoist_point(lines, ac):
 _LOOP_HDR_RX = re.compile(r'^(?:while|for|foreach|do)\b')
 
 
-# todo lead 2 (_elseif_flatten): a single, uncompounded top-level
-# !=/== comparison -- LHS/RHS parens must independently balance so
-# the one match found is genuinely the top-level operator.
+# Both operands must balance independently for this to be a top-level comparison.
 _ELSEIF_CMP_RX = re.compile(r'^(.+?)\s*(!=|==)\s*(.+)$')
 
-# todo lead #3 (_name_interface_dispatch): the interfaceOffsets search
-# block il2cpp emits ahead of an interface-dispatch call -- a typeof()
-# decl, a linear scan for a matching interfaceType, landing on the
-# absolute class-vtable slot where that interface's own method block
-# begins.
+# The interface search yields the first class vtable slot for the matched interface.
 _ITF_TYPEOF_RX = re.compile(r'^\S+ (\w+) = typeof\((.+)\);$')
 # slot lines carry a declaration prefix at _render stage
 # (`object obj19 = ...`); the bare `tok = ...` form still matches.

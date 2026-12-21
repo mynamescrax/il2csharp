@@ -1,5 +1,11 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+import struct
+from typing import Dict, Tuple
+
+from il2cpp.prelude import HAVE_ICED, IncompleteLift
+
 if HAVE_ICED:
+    from il2cpp.prelude import FlowControl, IReg, MemorySizeExt, Mnemonic, OpKind
     from iced_x86 import RegisterExt
     from il2cpp.lifter.aggregates import _VECTOR_MOVES
     from il2cpp.dec.ifaceprune import _dead_at, _gpr_writes
@@ -47,12 +53,14 @@ if HAVE_ICED:
     from il2cpp.truth_element import checked_elements, park_element
     from il2cpp.parked_array_loop import parked_arrays
     from il2cpp.precall_addend import addend_sites
+
 from il2cpp.cfg import Block, _Sink
 from il2cpp.common import reachable
 from il2cpp.lifter.integer import _LONG_TY
 from il2cpp.array_origin import array_byte_offsets, array_cursor
-from il2cpp.expr import Expr, next_value_name, _FLAGS_KEY, _INT_TY, _merge_arr_proof, acc_get
-from il2cpp.expr import _tile_proof_for, same_value
+from il2cpp.expr import (
+    Expr, next_value_name, _FLAGS_KEY, _INT_TY, _merge_arr_proof, acc_get, _tile_proof_for, same_value,
+)
 from il2cpp.text import imm_of, mask_literals, reg_name, sdisp, sub_code
 from il2cpp.runtime.meta import IMM_OPS
 from il2cpp.x64 import VOLATILE, compare_text
@@ -72,14 +80,17 @@ from il2cpp.curve_join import joined_updates
 from il2cpp.curve_bridge import prefixes_before_join
 from il2cpp.reparent import bind_array_operand, hierarchy_sites
 from il2cpp.aggregate_apply import application_sites, application_step
-from il2cpp.material_setter import assignment as material_assignment, material_sites, snapshot as material_snapshot
+from il2cpp.material_setter import (
+    assignment as material_assignment, material_sites, snapshot as material_snapshot,
+)
 from il2cpp.inline_task import inline_tasks, emit_kickoff
 from il2cpp.joined_sret import joined_srets, copied_argument
 from il2cpp.indexed_binary import binary_sites, binary_use, echo_at, store_value, unary_argument
-from il2cpp.checked_element import element_sites,element_step
+from il2cpp.checked_element import element_sites, element_step
 from il2cpp.parent_lookup import parent_lookup_sites
 from il2cpp.closed_lookup import closed_lookup_sites
-from il2cpp.scalar_snapshot import scalar_sites,capture_field
+from il2cpp.scalar_snapshot import scalar_sites, capture_field
+
 
 class _AnalyzeMixin:
     def _analyze(self, m, td, blocks):
@@ -127,9 +138,7 @@ class _AnalyzeMixin:
         # exception dispatcher) after the reachable order, so they lift too
         rpo = self._rpo(blocks)
         self.rpo = rpo
-        # batch 38: _bind's cross-block render-site rewrite needs the
-        # CFG (reachable-from-the-declaration check); blocks[bid] and
-        # Block.bid line up by construction
+        # Cross-block binding uses the CFG. Each block index must match its bid.
         L._blocks, L.skip_ips = blocks, self.skip_ips
         element_plans=element_sites(L,m,blocks,self._pad_bids)
         result_homes,result_copies,L._joined_getters=joined_srets(L,m,blocks,self._pad_bids)
@@ -377,11 +386,7 @@ class _AnalyzeMixin:
             for idx, ins in enumerate(b.insns):
                 if ins.ip in result_homes:
                     ins=ins.copy();ins.memory_displacement=result_homes[ins.ip]
-                # the branch/return/jmp handlers below render at THIS
-                # instruction's ip but run here, not through L._insn;
-                # without this their note_use counts under the previous
-                # instruction's ip and the same-ip guard eats it (the
-                # flags-cond duplicate, batch 37)
+                # Branch and return handlers bypass _insn. Count their uses at their own instruction.
                 L._cur_ip = ins.ip
                 if b.switch_snap_ip is not None and ins.ip == b.switch_snap_ip:
                     e = L.regs.get(b.switch_idx_reg)
@@ -836,12 +841,8 @@ class _AnalyzeMixin:
         _fl_live = {}
 
         def _flags_live_in(b):
-            # fix 131: restore a predecessor's pair only into a block that
-            # reads a flag before defining it (`setg`/`jp`/`cmovcc` right
-            # after a jcc split).  A block that rewrites the flags first
-            # never needs them, and handing it the pair anyway exposed the
-            # operands to bounds/use-count readers (KeybindsManager.Update:
-            # a loop body re-read `FOBT.Length` and the bound became a phi).
+            # Restore flags only if the block reads them before writing them. Otherwise a loop bound
+            # can be mistaken for a new use.
             v = _fl_live.get(b.bid)
             if v is None:
                 v, done = False, 0
@@ -884,16 +885,8 @@ class _AnalyzeMixin:
                 and (head[-1].isalnum() or head[-1] == '_')
 
         def _restored_pair(fl):
-            # fix 131: the successor gets private copies of the operands, so
-            # its reads (bounds checks, `jae` after `cmp; jge`) never count
-            # toward binding the predecessor's Expr -- a loop-header bound
-            # bound that way landed in the body (`for (i = 0; i < objN;
-            # ...)` with objN assigned inside).  A whole-call operand stays
-            # shared: re-rendering it would duplicate the call, and binding
-            # it once is the honest render (`int num1 = Compare(...); ...
-            # return num1 > 0;`).  Predecessors agreeing on "no pair"
-            # (math.uint2(float): both arms of `comiss; jbe` end without a
-            # flag write) restore None.
+            # Copy ordinary operands so a successor cannot bind a loop bound inside the loop. Share
+            # call results to preserve a single evaluation.
             if not fl:
                 return None
             return tuple((e if (e is None or _top_call(e.text))
@@ -1003,16 +996,10 @@ class _AnalyzeMixin:
             L._var_types[snapshot] = capture[2]
         entry_state = dict(L.regs)
         phi: Dict[Tuple[int, str], str] = {}
-        # fix 131: the flags pair each pass-2 block ended with.  `L.flags`
-        # is lifter-global, so without a per-edge restore a block opened
-        # with whatever block rpo executed last -- a `setg al` after
-        # `test eax,eax; jne` read a sibling path's `shr eax,1Fh`
-        # (Computer.ShouldRankBefore 0x18069C7A0: `return num1 >> 31 > 0`
-        # for `return Compare(a, b) > 0`).
+        # Restore each predecessor’s flags independently of traversal order.
         end_flags = {}
-        # fix 141b: blocks whose pass-2 merge and body already ran. A phi
-        # is marked `_unk` only when every predecessor is in here; a loop
-        # header's latch still holds its dry end_state at merge time.
+        # A loop latch can still carry a provisional state. Only final inputs establish an unknown
+        # merge.
         emitted = set()
         provisional = {}
         # A jump to the entry IP merges the caller's arguments with the latch.
@@ -1122,12 +1109,7 @@ class _AnalyzeMixin:
                             self._var_types.setdefault(phi[key], pty)
                         L._aggregate_phi_sources[phi[key]] = vals
                         merged[k] = Expr(phi[key], pty, pkind)
-                        # fix 141: a phi whose every incoming value is
-                        # unknown (missing or explicitly `_unk`) is itself
-                        # unknown, exactly like the entry seed / post-call
-                        # clobber. The call argument builder drops unknown
-                        # slots, so a stale `vN`/`objN` no longer sprays
-                        # into every call that follows a guard join.
+                        # A real back-edge input can still disprove an all-unknown merge.
                         if self._phi_all_unknown(vals) \
                                 and all(p in emitted for p in b.preds):
                             merged[k]._unk = True
@@ -1294,23 +1276,11 @@ class _AnalyzeMixin:
                 txt = v.text if isinstance(v, Expr) else None
                 if not txt or txt == '?':
                     continue
-                # fix 126: an edge whose value is an unknown register (never
-                # written / clobbered, `_unk`) or an all-unknown phi carries
-                # no value, so it gets no copy. The copy `phi = vN;` read a
-                # name nothing defines (CS0103) and only moved the unknown one
-                # hop; leaving the edge uncopied keeps the phi var unassigned
-                # on that path, which the compiler reports honestly (CS0165)
-                # if -- and only if -- a later read can actually see it.
+                # An unknown source has no definition to copy. Leave this edge unassigned.
                 if getattr(v, '_unk', False) or txt in unknown:
                     continue
-                # the copy renders the value once more: count it, so a
-                # value already rendered in a cond or stmt (the call
-                # tested by test/jcc, batch 37) binds to its temp here
-                # instead of re-rendering the whole text. When the bind
-                # fires it rewrites the earlier sites via e._sites and
-                # lands the declaration at the value's defpos; the sink
-                # is neutralized so the site this records is a dud --
-                # the copy text below then reads the temp name directly.
+                # Count the edge copy as a use so calls already used in a condition bind at their
+                # definition. The copy itself reads the resulting temporary.
                 save_out = L.out
                 L.out = []
                 try:
@@ -1358,14 +1328,7 @@ class _AnalyzeMixin:
 
     @staticmethod
     def _phi_all_unknown(vals):
-        """True when every incoming phi value is missing or `_unk`.
-
-        fix 141: such a phi is itself unknown (the merge marks it `_unk`),
-        so the call argument builder drops it as a stale slot. Mirrors the
-        per-edge test `_unknown_phis` applies, without needing the fixed
-        point: a merge-time unknown that is later fed by a real value is
-        simply no longer all-unknown.
-        """
+        """A merge of missing or unknown values cannot supply a call argument."""
         return all(v is None or getattr(v, '_unk', False) for v in vals)
 
     @staticmethod

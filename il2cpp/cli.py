@@ -1,11 +1,15 @@
-from il2cpp.prelude import *  # noqa: F401,F403
 import json
+import os
+import struct
+import sys
 from pathlib import Path
+
 from il2cpp.binary import body_backend_error, load_binary
 from il2cpp.emitter import Emitter
 from il2cpp.headers import HeaderEmitter
 from il2cpp.metadata import Metadata
 from il2cpp.runtime.core import Il2Cpp
+
 
 def find_game_files(path=None, *, metadata=None, binary=None):
     """Discover one unambiguous pair; explicit files always take priority.
@@ -94,8 +98,7 @@ def _resolve_runtime(meta, bin_, verbose):
 
 def _worker_init(gmd, bp, out_dir, asm_comments, with_bodies, max_methods,
                  verbose, type_filter, publicize=False, raw_addr=False):
-    """One runtime and one Emitter per worker process, reused for every
-    image that process is handed (the load costs ~4 s, an image ~12 s)."""
+    """Load one runtime and one emitter for reuse across the worker’s assigned chunks."""
     meta, il = _load_runtime(gmd, bp, verbose)
     _W.clear()
     _W['meta'] = meta
@@ -106,16 +109,7 @@ def _worker_init(gmd, bp, out_dir, asm_comments, with_bodies, max_methods,
 
 
 def _auto_workers():
-    """Default width for `--workers 0`: half the cores, never more than 8.
-
-    Both reasons are real. Memory: a worker holding a live runtime sits at
-    423 MB resident after the load and 581 MB after the four heaviest
-    assemblies, peaking at 672-783 MB, so twelve workers is ~8 GB of peak
-    working set -- enough to die beside anything else running, which is
-    what a 12-worker run did here. Politeness: a promotion build is not
-    the only thing on the machine, and taking every core starves whatever
-    else is running. An explicit `--workers N` still overrides this.
-    """
+    """Limit automatic parallelism to half the CPUs and eight memory-resident runtimes."""
     return max(1, min(8, (os.cpu_count() or 2) // 2))
 
 
@@ -409,7 +403,7 @@ def main(argv):
     ap.add_argument('--manifest', metavar='FILE',
                     help='write the same JSON summary to a new file')
     ap.add_argument('--bodies', nargs='?', const='bodies.json', metavar='FILE',
-                    help='write address-keyed C# bodies to a new file for Sunshine --rival '
+                    help='write selected C# bodies keyed by native address '
                          '(default: <out>/bodies.json)')
     args = ap.parse_args(argv[1:])
     args.quiet = args.quiet or args.json

@@ -1,7 +1,7 @@
 """Identical-render shared bodies collapse without guessing identity."""
 from types import SimpleNamespace as NS
 
-from il2cpp import Expr, Lifter, MethodDef, ParamDef
+from il2cpp import Lifter, MethodDef, ParamDef
 
 
 INT = (0, 0x08 << 16)
@@ -54,7 +54,7 @@ def test_ctor_declines():
 
 
 def test_generic_kind_declines():
-    lift, cands = setup_twins()
+    lift, _ = setup_twins()
     assert lift._shared_same_render_target(
         [('method', 0), ('generic', 7)]) is None
 

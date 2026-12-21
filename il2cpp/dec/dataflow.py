@@ -1,4 +1,7 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from collections import Counter
+from typing import List
+
 from il2cpp.cfg import LBL, _LOOP_HDR_RX
 from il2cpp.common import reachable
 from il2cpp.text import mask_literals, masked_lines, qualified, rename_tokens

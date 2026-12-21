@@ -1,9 +1,15 @@
 """Promote proved Win64 constructor calls without moving their observable effects."""
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from typing import List
+
+from il2cpp.prelude import HAVE_ICED, IncompleteLift
 from il2cpp.cfg import _match_brace, _split_args
 from il2cpp.metadata import parameter_modifier, source_params
 from il2cpp.names import safe_ident
 from il2cpp.text import mask_literals, rename_tokens
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, IReg, Mnemonic, OpKind
 
 
 class _ConstructorMixin:

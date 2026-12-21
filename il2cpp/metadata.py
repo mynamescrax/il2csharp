@@ -1,7 +1,10 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import struct
+from copy import copy
+from dataclasses import dataclass
+from typing import Dict, List, Tuple
+
 from il2cpp.common import compressed_int, i32, read_compressed_uint, u16, u32
 from il2cpp.names import safe_ident
-from copy import copy
 
 HEADER_TABLES = [
     # (name, struct_size or None)
@@ -22,7 +25,7 @@ HEADER_TABLES = [
     ('windowsRuntimeTypeNames', 8), ('windowsRuntimeStrings', 1),
     ('exportedTypeDefinitions', 4),
 ]
-# tables present per metadata version (all >= 27.2 for our targets)
+# First metadata version containing each optional header table.
 V_TABLES_MIN = {
     'genericParameterConstraints': 0,
     'fieldRefs': 19, 'referencedAssemblies': 20,

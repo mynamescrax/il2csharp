@@ -1,10 +1,5 @@
-"""Portable unit tests for the declaration gate (no fixture needed)."""
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-
-from diff_decls import (
+"""Compare C# declarations with their metadata signatures."""
+from tools.diff_decls import (
     _mkey,
     _strip_genargs,
     _top_commas,
@@ -50,6 +45,7 @@ def test_top_commas():
     assert _top_commas("a,b") == ["a", "b"]
     assert _top_commas("Dictionary<K,V>,int") == ["Dictionary<K,V>", "int"]
     assert _top_commas("A<B<C,D>,E>,F") == ["A<B<C,D>,E>", "F"]
+    assert _top_commas("(A,B[,]),N.List<T[]>,") == ["(A,B[,])", "N.List<T[]>", ""]
     assert _top_commas("") == [""]
 
 
@@ -187,13 +183,13 @@ def test_diff_indexer():
 
 
 def test_extract_property_event_indexer(tmp_path):
-    from extract_decls import extract_tree
+    from tools.extract_decls import extract_tree
     src = ("namespace N { class W { public int P { get; set; } "
            "public event System.Action E; "
            "public int this[int i] => i; "
            "public static string S { get; } } }")
     (tmp_path / "W.cs").write_text(src, encoding="utf-8")
-    lines, nfiles, skipped = extract_tree(str(tmp_path), "X.dll")
+    lines, _, _ = extract_tree(str(tmp_path), "X.dll")
     assert "P N.W.P s=0 g=0 n=3 int" in lines
     assert "E N.W.E s=0 g=0 n=3 System.Action" in lines
     assert "P N.W.this s=0 g=0 n=1 int" in lines
@@ -247,11 +243,11 @@ def test_strict_clean_and_fires():
 
 
 def test_extract_delegate_invoke(tmp_path):
-    from extract_decls import extract_tree
+    from tools.extract_decls import extract_tree
     src = ("namespace N { public delegate void Cb(int x); "
            "public delegate int D2(string a, string b); }")
     (tmp_path / "D.cs").write_text(src, encoding="utf-8")
-    lines, nfiles, skipped = extract_tree(str(tmp_path), "X.dll")
+    lines, _, _ = extract_tree(str(tmp_path), "X.dll")
     assert "M N.Cb.Invoke s=0 g=0 n=1 (int)->void" in lines
     assert "M N.D2.Invoke s=0 g=0 n=2 (string,string)->int" in lines
 

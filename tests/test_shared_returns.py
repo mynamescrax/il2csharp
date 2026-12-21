@@ -83,12 +83,7 @@ def generic_setup(kind, actuals):
     generic = VAR if kind == 'class' else MVAR
     il = setup([generic, generic], [('generic', 0), ('generic', 1)])
     il.meta.generic_parameters = [(0, 'T', 0, 0, 0, 0)]
-    # MethodSpec instantiation indices are zero based, and "no
-    # instantiation" is spelled -1, never 0, because row 0 is itself a
-    # real instantiation.  Proved over all 175736 specs in the fixture
-    # by work/review89_spec_arity_census.py: read zero based, every
-    # spec agreed with its generic container's declared arity (144977
-    # class, 32671 method); read one based, 2749 disagreed.
+    # Row zero is a valid MethodSpec instantiation. Only -1 means absent.
     absent = -1
     cls_inst = [0, 1] if kind == 'class' else [absent, absent]
     mth_inst = [0, 1] if kind == 'method' else [absent, absent]

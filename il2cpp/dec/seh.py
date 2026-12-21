@@ -1,8 +1,15 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from typing import List
+
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.initguard import is_class_initializer, runtime_guards
 from il2cpp.runtime.eh import catch_filter, catch_filters, rethrow_core, stored_exception
 from il2cpp.x64 import KLASS_STATIC_FIELDS, VOLATILE
 from il2cpp.text import imm_of, mask_literals, reg_name
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, FlowControl, IReg, MemorySizeExt, Mnemonic, OpKind
+
 
 class _SehMixin:
     def _stack_rethrow(self, handler, blocks, bmap):
@@ -597,17 +604,11 @@ class _SehMixin:
                 seh['brace_pos'] = len(self._bstack)
 
     def _seh_close_one(self, seh, blocks, out, depth):
-        """Common close path for `_seh_close_here`/`_seh_close_all_open`/
-        `_seh_close_sublist`: emit the `} catch/finally` clause when the
-        try's own brace is (or is about to be) the innermost open brace --
-        otherwise, when the close fired inside a fork/loop/case frame (an
-        `if`/`else` body, a `while` body, a switch-case body), defer it to
-        `_flush_pclose` at that frame's closing `}`. Without the deferral,
-        the clause landed in the MIDDLE of another statement's braces and
-        rendered `try { } else { }` / `try { } if (...)` -- invalid C# at
-        1,026 sites tree-wide (try-with-bad-follower scan), the deeper part
-        invisible to the per-file brace audit because every brace still
-        pairs up."""
+        """Emit catch or finally only when the try brace is innermost.
+
+        If the end lies inside another branch, loop or switch section, defer the clause until that
+        frame closes. Balanced braces alone do not guarantee a legal clause position.
+        """
         seh['closed'] = True
         if seh.get('clause_end'):
             return
@@ -646,14 +647,10 @@ class _SehMixin:
             self._seh_emit_clause(blocks, out, depth, seh)
 
     def _seh_close_top_try(self, blocks, out, depth):
-        """An arm walk returned with an unclosed `try` frame on top of the
-        brace stack (its close block lives on a loop-exit arm the walk
-        rendered as a bare `break;`, e.g. WorkStealingQueue.LocalPop):
-        close it here, before the fork emits its own closing `}` --
-        otherwise the fork's `_brace_pop` eats the `try` frame and the
-        finally clause lands after the enclosing `}` (rendered
-        `} finally` unbracketed). A Fix-A-hoisted try is skipped: its
-        close lives past the join and the join leg continues inside it."""
+        """Close a try before the enclosing arm pops its own brace.
+
+        A hoisted try still covers the join and must stay open there.
+        """
         if not self._bstack or self._bstack[-1] != 'try':
             return
         for seh in reversed(self._seh_regions):
@@ -668,14 +665,7 @@ class _SehMixin:
         self._bstack.append(tag)
 
     def _brace_pop(self, blocks, out, depth):
-        """Pop one open frame and flush any region close deferred to it.
-        A LIVE `try` frame on top (its region never reached its close
-        block -- SocketNativeSource.ReceiveLoop: the try sits inside a
-        `while (true)` whose body walk abandons at the header and the
-        close only fires on the post-loop continuation) is closed HERE,
-        so its clause lands at its own `}`, not after the loop's --
-        except a Fix-A-hoisted try, whose close lives past the join and
-        must stay open for the join leg."""
+        """Close an unfinished inner try before flushing deferred handlers for this frame."""
         if self._bstack:
             if self._bstack[-1] == 'try':
                 self._seh_close_top_try(blocks, out, depth)
@@ -696,9 +686,8 @@ class _SehMixin:
     def _arm_reach(self, blocks, start, stop):
         """Blocks walkable from `start` without crossing `stop` -- the
         conservative superset of what an arm sub-walk can touch, used to
-        decide whether a try's open block lies inside a fork arm (Fix A:
-        region opens in an arm but closes beyond the join must have its
-        `try` hoisted above the fork, or the arm's brace pop eats it)."""
+        decide whether a try's open block lies inside a fork arm. A try ending beyond
+        the join must open above the fork."""
         if start < 0:
             return set()
         seen = {start}
@@ -740,7 +729,7 @@ class _SehMixin:
                 # frame: one sitting under an open fork frame is closed by
                 # that frame's pop+flush once the walk returns -- closing
                 # it here defers it into _pclose and the flush fires at
-                # the WRONG arm boundary (a Fix-A-hoisted try whose close
+                # the WRONG arm boundary (a hoisted try whose close
                 # lives past the join must stay open for the join leg).
                 if seh.get('brace_pos') != len(self._bstack):
                     continue

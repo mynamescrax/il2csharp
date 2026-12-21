@@ -1,13 +1,15 @@
 """Recover a saved Win64 receiver across in-frame EH continuations."""
+import struct
 from bisect import bisect_right
 
 from il2cpp.binary import PE
-from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.runtime.meta import IMM_OPS
 from il2cpp.runtime.registration import shared_spec_entry
 from il2cpp.text import sdisp
 
 if HAVE_ICED:
+    from il2cpp.prelude import FlowControl, IReg, MemorySizeExt, Mnemonic, OpKind
     from iced_x86 import InstructionInfoFactory, OpAccess, RegisterExt
     _INFO = InstructionInfoFactory()
     _WRITE = {OpAccess.WRITE, OpAccess.COND_WRITE, OpAccess.READ_WRITE, OpAccess.READ_COND_WRITE}

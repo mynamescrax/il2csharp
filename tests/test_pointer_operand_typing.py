@@ -1,11 +1,4 @@
-"""Pointer/array operand typing for RPC payload-style native code.
-
-Ground truth: InventoryManager.Rpc_CMD_UpdateInventoryForHost (mi 25626,
-VA 0x180704750) -- array params kept in callee-saved registers, a
-`SimulationMessage* + 0x1c` payload cursor, aligned CopyFromArray offset
-chains, and `[offset + cursor]` stores. Every test executes real x64
-bytes through the actual Lifter.
-"""
+"""Preserve array types, byte offsets and pointer arithmetic for RPC payloads."""
 from types import SimpleNamespace as NS
 
 from iced_x86 import Decoder

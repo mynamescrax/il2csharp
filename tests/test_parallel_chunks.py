@@ -1,11 +1,6 @@
-"""Chunked process pool: slices of one image's file plan per job.
+"""The parent combines per-chunk counters and writes each assembly's shared files once.
 
-Per-file emission reads nothing another file wrote. What lives outside a
-type file -- the `sub_<va>` stub class, the `--raw-addr` helper, the
-.csproj -- is written once per image by the parent from what each slice
-returns. These tests drive the parent-side logic with an in-process fake
-executor and a stub emitter (no processes, no fixture); the byte-identity
-proof against a serial build is the game test.
+The demo compares serial and parallel output byte for byte.
 """
 from concurrent.futures import Future
 from types import SimpleNamespace as NS

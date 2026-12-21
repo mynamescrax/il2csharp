@@ -15,8 +15,6 @@ from il2cpp import Expr, Lifter
 from il2cpp.expr import _merge_arr_proof
 
 ARR_TY = (0x5000, 0x1d << 16)
-CLASS_TY = (7, 0x12 << 16)
-OTHER_ARR = (0x6000, 0x1d << 16)
 
 
 def test_proof_live_flag_with_tuple():

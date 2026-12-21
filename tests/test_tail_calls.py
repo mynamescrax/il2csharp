@@ -4,6 +4,7 @@ from types import SimpleNamespace as NS
 import pytest
 from iced_x86 import Decoder
 
+from dotnet_case import execute
 from il2cpp import Expr, Lifter, MethodDef, ParamDef
 
 VOID = (0, 0x01 << 16)
@@ -74,9 +75,8 @@ def test_float_tail_uses_xmm_instead_of_stale_meaningful_gpr():
 def test_interface_helper_tail_obeys_the_slot_receiver_and_return_abi(tmp_path, change):
     from il2cpp import Decompiler, demo
     from il2cpp.cli import _load_runtime, find_game_files
-    from test_recovery_followup import A_DISPATCH
+    from test_lifter_recovery import A_DISPATCH
     from test_runtime_helpers import Asm, ENTRY, HELPER, SLOT, sample
-    from test_computed_values import execute
     a = Asm(ENTRY)
     if change != 'missing argument':
         a.raw('448bca')

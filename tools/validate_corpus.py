@@ -1,10 +1,8 @@
 """Reproducible, offline validation; never executes the native game binary.
 
-The sweep directly invokes Decompiler.lift_method, so exceptions cannot be
-hidden by Emitter's linear fallback. Parse is a syntax gate, NOT a C# compiler
-or a claim of semantic equivalence. Structural audits are intentionally small
-and have their own unit tests; their counts need not match missing legacy
-work/ scripts with different definitions.
+Sweep calls Decompiler.lift_method directly so the linear fallback cannot
+hide exceptions. Parse checks syntax. Compilation and behavior require
+separate checks.
 """
 import argparse
 from bisect import bisect_right

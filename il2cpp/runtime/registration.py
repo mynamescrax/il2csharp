@@ -1,6 +1,10 @@
-from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.binary import Binary, ELF
+import struct
+import sys
 from bisect import bisect_right
+from typing import Dict, List, Tuple
+
+from il2cpp.prelude import HAVE_ICED
+from il2cpp.binary import Binary, ELF
 from il2cpp.metadata import Metadata, MethodDef, check_acyclic
 from il2cpp.names import source_path
 from il2cpp.runtime.meta import CodeGenModule
@@ -71,8 +75,7 @@ class _RegistrationMixin:
         self.meta_reg_va = 0
         self._type_by_ptr = {}
         self.verbose = False
-        # fix 72: per-typedef cache for static_off_names (it rebuilt
-        # the dict on every sfblob read; the inner walk reads it again)
+        # Static offsets are specific to this binary and type definition.
         self._static_names_cache = {}
         # These were historically class attributes.  TypeDef indices are
         # workspace-local, so sharing their results across Il2Cpp instances

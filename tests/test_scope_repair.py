@@ -1,5 +1,6 @@
 """Compile-gate scope repair: escaping locals hoist, empty class-init
 guards drop (il2cpp/dec/build.py)."""
+from dotnet_case import execute
 from il2cpp.dec.build import drop_empty_init_guards, hoist_escaping_locals
 
 
@@ -60,7 +61,7 @@ def test_never_hoists_into_switch_block():
 def test_parameters_and_pattern_vars_untouched():
     body = ['if (x)', '{', '    int a1 = 1;', '}', 'Use(a1);']
     out, n = hoist_escaping_locals(body, params={'a1'})
-    assert n == 0
+    assert n == 0 and out == body
 
 
 def test_phi_declaration_search_uses_code_and_preserves_address_taken_locals():
@@ -109,7 +110,6 @@ def test_empty_init_guard_dropped_only_when_empty():
 
 
 def test_runtime_initializer_already_guards_the_same_type_once(tmp_path):
-    from test_computed_values import execute
     call = 'System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(Runs).TypeHandle);'
     guard = ['    if (typeof(Runs).initialized == 0)', '    {', '        ' + call, '    }']
     assert drop_empty_init_guards(guard) == ['    ' + call]

@@ -11,17 +11,17 @@ import pytest
 
 from il2cpp import Lifter, demo
 from il2cpp.cli import find_game_files
+from tools import dump_decls, inspect_methods
+from tools.compare_outputs import compare
+from tools.corpus_common import load, replacement_text
+from tools.make_goldens import main as freeze, require_coverage, snapshot_path
+from tools.validate_corpus import compare as compare_reports, sweep
+from tools.verify_release import verify
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
-from compare_outputs import compare
-from make_goldens import main as freeze, require_coverage, snapshot_path
-from validate_corpus import sweep
-from verify_release import verify
 
 
 def test_corpus_loader_cannot_label_one_runtime_as_another_revision(tmp_path):
-    from corpus_common import load
     demo.write_demo(tmp_path)
     md, bp = find_game_files(tmp_path)
     before = list(sys.path)
@@ -37,7 +37,7 @@ def test_corpus_loader_cannot_label_one_runtime_as_another_revision(tmp_path):
 
 
 def test_stale_scan_never_compares_different_methods_or_literal_text(tmp_path):
-    from scan_stale import scan
+    from tools.scan_stale import scan
     source = tmp_path / 'Sample.cs'
     source.write_text('''class Sample {
         void M() {
@@ -61,7 +61,6 @@ def test_stale_scan_never_compares_different_methods_or_literal_text(tmp_path):
 
 
 def test_interrupted_checkpoint_keeps_the_last_good_file_and_unrelated_drafts(tmp_path):
-    from corpus_common import replacement_text
     target = tmp_path / 'summary.json'
     draft = target.with_suffix('.tmp')
     target.write_bytes(b'complete')
@@ -78,7 +77,6 @@ def test_interrupted_checkpoint_keeps_the_last_good_file_and_unrelated_drafts(tm
 
 
 def test_replaceable_checkpoints_reject_hardlinked_logs(tmp_path):
-    from corpus_common import replacement_text
     original = tmp_path / 'source'
     original.write_bytes(b'keep')
     log = tmp_path / 'run.log'
@@ -195,7 +193,6 @@ def test_coverage_rejects_invalid_rows_even_when_count_and_selected_ids_match(tm
 
 
 def test_comparing_reports_cannot_replace_their_method_manifest(tmp_path):
-    from validate_corpus import compare as compare_reports
     report = tmp_path / 'sample.json'
     manifest = tmp_path / 'sample.methods.jsonl.gz'
     report.write_text(json.dumps({'method_manifest': manifest.name, 'metadata_sha256': 'md',
@@ -222,7 +219,6 @@ def test_existing_sidecars_are_checked_before_starting_a_sweep(tmp_path, monkeyp
 
 
 def test_inspection_requires_every_selection_and_protects_the_fixture(tmp_path, monkeypatch):
-    import inspect_methods
     demo.write_demo(tmp_path)
     md, bp = find_game_files(tmp_path)
     saved = Path(md).read_bytes()
@@ -280,7 +276,6 @@ def test_output_comparison_uses_relative_paths_and_bytes(tmp_path):
 
 
 def test_validation_tools_work_with_a_checkout_before_cli_image_filters(tmp_path, monkeypatch):
-    import dump_decls
     import il2cpp.cli as cli
     monkeypatch.setenv('PYTHONHASHSEED', '0')
     monkeypatch.delattr(cli, 'select_images', raising=False)
@@ -297,7 +292,7 @@ def test_validation_tools_work_with_a_checkout_before_cli_image_filters(tmp_path
 
 
 def test_declaration_dump_keeps_the_full_owner_chain_on_old_and_new_checkouts():
-    from dump_decls import nest_parent, owner_path
+    from tools.dump_decls import nest_parent, owner_path
     rows = [NS(name=f'T{i}', namespace='' if i else 'Demo', nested_start=i, nested_count=int(i<15))
             for i in range(16)]
     meta = NS(typedefs=rows, nested_types=list(range(1,16)))
@@ -317,6 +312,36 @@ def test_tools_load_directly_as_modules_without_pythonpath(tool):
     result = subprocess.run([sys.executable, '-B', '-S', '-m', 'tools.'+tool, '--help'],
                             env=env, cwd=ROOT, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0 and 'usage:' in result.stdout, result.stderr
+
+
+def test_mask_scout_observes_and_restores_the_analyzer_binding(tmp_path, monkeypatch, capsys):
+    from il2cpp import low_byte_test
+    from il2cpp.dec import analyze
+    from synth_x64 import Asm
+    from tools import scout_mask_branches
+
+    # The second demo method calls the first, then tests bit 2 of the result.
+    owner, *others = demo.TYPES
+    methods = list(owner[-1])
+    code = Asm(16).sub_rsp(40).raw('31c9').call(0).raw('a804').je('end').raw('ffc0')
+    methods[1] = (*methods[1][:-1], code.label('end').raw('4883c428').ret().assemble().hex())
+    monkeypatch.setattr(demo, 'TYPES', ((*owner[:-1], methods), *others))
+    demo.write_demo(tmp_path)
+    md, bp = find_game_files(tmp_path)
+
+    def accepted(lift, test, plan, samples):
+        jump, producer, kind, mask = plan
+        assert (kind, mask) == (8, 4)
+        return jump, f'({samples[producer].text} & {mask})', '0'
+
+    monkeypatch.setattr(low_byte_test, 'predicate', accepted)
+    monkeypatch.setattr(analyze, 'predicate', accepted)
+    monkeypatch.setattr(sys, 'argv', ['scout_mask_branches', '--metadata', md, '--binary', bp,
+                                     '--first', '1', '--stop', '2'])
+    scout_mask_branches.main()
+    counts = json.loads(capsys.readouterr().out)
+    assert counts['candidate_rows'] == counts['applied_rows'] == counts['int'] == 1
+    assert analyze.predicate is low_byte_test.predicate is accepted
 
 
 @pytest.mark.parametrize('content', ['saved', '[]', '{}', '{"methods":[]}', '{"methods":[{"mi":0}]}'])
@@ -345,7 +370,12 @@ def test_replacement_keeps_verified_snapshot_identity(tmp_path, monkeypatch):
     gate.write_text('{"files": 1, "bad_files": 0, "errors": 0, "missing": 0}')
     argv = ['make_goldens', '--sweep-report', str(report), '--parse-report', str(gate),
             '--metadata', md, '--binary', bp, '--count', '2', '--output', str(out)]
-    monkeypatch.setattr(sys, 'argv', argv+['--focus-indices','3'])
+    monkeypatch.setattr(sys, 'argv', argv)
+    freeze()
+    spread = json.loads(out.read_bytes())
+    assert spread['focus_indices'] == []
+    assert [m['mi'] for m in spread['methods']] == [0, 8]
+    monkeypatch.setattr(sys, 'argv', argv+['--replace','--focus-indices','3'])
     freeze()
     data = json.loads(out.read_bytes())
     monkeypatch.setattr(sys, 'argv', argv+['--replace','--description','replacement'])

@@ -1,8 +1,15 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from typing import List
+
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.cfg import _match_brace
 from il2cpp.common import reachable
 from il2cpp.text import mask_literals, sub_code
 from il2cpp.terminator import RET, first_terminator
+
+if HAVE_ICED:
+    from il2cpp.prelude import FlowControl, Mnemonic, OpKind
+
 
 class _StructureMixin:
     def _structure(self, blocks, bmap, m) -> List[str]:
@@ -98,35 +105,18 @@ class _StructureMixin:
         raw = self._value_cse(raw)
         raw = self._subexpr_cse(raw)
         raw = self._copy_prop(raw)
-        # fix 49: bare self-copies are no-ops even loop-carried;
-        # _copy_prop's substitution MINTS them (backedge phi copy
-        # whose source resolves to the same local), so the drop
-        # runs right after it (probe_b41_stages.py: 0->12 there,
-        # 12->12 everywhere later)
+        # Copy propagation can create redundant self-assignments, including on back edges.
         raw = self._selfcopy_drop(raw)
-        # F2-C1 sits here: assignments still carry lifter spellings
-        # (copy-prop already transparent) and dead decls drop after.
+        # Recover single-field values before eliminating their unused declarations.
         raw = self._single_field_assign_fold(raw, m)
         raw = self._drop_dead_locals(raw)
-        # fix 51b: later passes MINT shapes the early run (before
-        # _drop_dead_temps) can never see -- dead-store drops empty the
-        # arms around gotos, _redundant_else restructures siblings --
-        # so the hoist runs once more on the final shapes
-        # (classify_into2 SOUND=47 at b41_out1 is this residue)
+        # Removing dead assignments can expose more shared tails.
         raw = self._hoist_shared_tails(raw)
-        # fix 45: later passes unblock pairs the first run (after
-        # _bool_sugar) refused -- _copy_prop substitutes flag-to-flag
-        # copies and _drop_dead_locals deletes dead flag decls, so a
-        # multi-mention pair can be single-use by the pipeline end
-        # (193 adjacent pairs in AC at b39_out1). Same guards; loop
-        # heads still never match (exact if-head shapes only).
+        # Inlining copies can leave an adjacent flag with a single use.
         raw = self._flag_inline(raw)
         raw = self._elseif_flatten(raw)
         raw = self._phi_chain_decl_hoist(raw)
-        # fix 72e: the flat chains the flattener just produced are
-        # the switch-synthesis input; nothing after this point
-        # restructures them
-        # Confirm string cases before the numeric fold hides their hash tests.
+        # Recover string cases before switch synthesis folds the numeric hashes.
         raw = self._hash_string_switch(raw)
         raw = self._switch_synth(raw)
         # Tail hoisting and synthesized switches can leave dead assignments.
@@ -141,16 +131,7 @@ class _StructureMixin:
         if getattr(self, '_checked_selects', None):
             raw = self._drop_checked_select_scratch(raw)
         rendered = self._name_interface_dispatch(self._render(raw))
-        # fix 99: `_render` drops empty pure-cond `if`s (e.g. an emptied
-        # class-init guard `if (!(k.initialized != 0)) { }`), orphaning the
-        # pure loads they alone read (`System.Type objN = typeof(X)`).
-        # No DCE runs after render, so those dead lines survived into
-        # output (12.7k dead typeof decls tree-wide) and were then renamed
-        # `Type typeN` by `_semantic_local_names`. Re-run the proven
-        # `_drop_dead_locals` on the rendered lines: same predicate (pure
-        # RHS incl. pure-loads drop, impure calls stay), now seeing
-        # post-render shapes. Render preserves statement order, so dropping
-        # a pure unread line cannot reorder or erase any side effect.
+        # Rendering can remove an empty conditional and the only use of a temporary.
         rendered = self._drop_dead_locals(rendered)
         # dead `unknown` stores overwritten next: the flow-insensitive
         # drop above keeps any temp read later, so an overwritten
@@ -180,16 +161,7 @@ class _StructureMixin:
                 kept.append(stmt)
             blocks[bid].stmts = kept
 
-    # ------------------------------------------------------------------
-    # witness counts over this binary's 4,526 pad-bearing methods are
-    # strongly bimodal -- 3269, 304, 181, 177, 39, 11, then 6, 5, 4, 3 --
-    # and every straggler resolves to a shared generic thunk that chains
-    # into a Dispose, so the cut sits inside the 6..11 gap
-    # measured over all 4,526 pad-bearing methods, AFTER the named-plumbing
-    # and noreturn filters below: 3347, 183, then 13, 13, 8. Cutting in that
-    # 183 -> 13 gap (14x) keeps only the decisively witnessed helpers; the
-    # first draft used 10, which sat inside a dense 13/13/12/8 cluster of
-    # scan-continuation artifacts. -- fix 91
+    # Count distinct methods only after excluding named helpers and returning callees.
     _EH_HELPER_MIN_WITNESSES = 25
     # a role decided 13:12 is a coin flip, and the two roles render
     # differently (`throw;` vs `throw x;`), so require a decisive margin
@@ -481,40 +453,11 @@ class _StructureMixin:
         return out
 
     def _ensure_eh_helper_set(self):
-        """Prove the program's throw helpers once, from the whole binary.
+        """Identify exception helpers once per binary from independent pad-bearing methods.
 
-        Fix 90 made helper naming per-method, which is honest but narrow:
-        a method with no EH pad of its own can never name a helper, so
-        throw renderings collapsed and bare helper calls took their place.
-        Over a fixed 400-method sample, counted with identical needles in
-        both configurations, this set restores 11 -> 17 throw renderings and
-        takes residual calls to the proven helpers from 6 to 0. Corpus-wide
-        figures belong in the review writeup, measured, not here: the first
-        draft of this docstring quoted 3,113 -> 267 and 460 -> 3,366, and
-        those two scans had counted with different needles.
-
-        Program-wide evidence restores that coverage. Two cheaper sources
-        were tried first and rejected on measurement:
-          * the helper's callee -- the stubs funnel into unnamed native
-            plumbing, and one sink is shared by five unregistered helpers
-            and thirty-six registered managed methods, so it would
-            re-admit AsyncTaskMethodBuilder.SetException, the exact defect
-            fix 90 removed;
-          * a linear window at each pad instead of real blocks -- 0.6s,
-            but it inverted role dominance for 0x1804356b0 (truly 283
-            rethrow / 24 raise, approximated as 617 / 1829), which would
-            emit `throw x;` where `throw;` belongs.
-
-        So this runs the real shape detection over every pad-bearing
-        method (1.7s for 4,526 here) and keeps only targets _eh_helper_ok
-        already accepts -- which now also rejects runtime plumbing the
-        lifter can already name, and any routine with a reachable `ret` --
-        and then only where at least _EH_HELPER_MIN_WITNESSES independent
-        methods agree, by a margin of _EH_HELPER_MIN_DOMINANCE. Here that
-        proves exactly two: 0x180435740 rethrow (3403 witnesses vs 126) and
-        0x180435670 raise (183 vs 25). An earlier draft trusted the witness
-        count alone and published six, three of which were runtime plumbing
-        and one of which simply returns. -- fix 91
+        Scan real blocks: a linear window can reverse the roles of raise and rethrow. Count one
+        vote per native entry and require both a minimum witness count and a decisive role margin.
+        Sharing a callee with a helper is insufficient evidence.
         """
         L = self.L
         if getattr(L, 'eh_helper_set', None) is not None:
@@ -571,9 +514,7 @@ class _StructureMixin:
             nra = votes['raise_va'].get(va, 0)
             if max(nre, nra) < self._EH_HELPER_MIN_WITNESSES:
                 continue
-            # 0x1804346b0 is noreturn, so plausibly a helper, but it was
-            # witnessed 12 rethrow / 13 raise: nothing in that split says
-            # which role it plays, so it must not be published at all
+            # A close vote cannot distinguish throw from rethrow.
             lo = min(nre, nra)
             if lo and max(nre, nra) < lo * self._EH_HELPER_MIN_DOMINANCE:
                 continue
@@ -583,16 +524,7 @@ class _StructureMixin:
         L.raise_va = None
 
     def _eh_helper_ok(self, va):
-        """True when `va` can be an il2cpp EH runtime helper.
-
-        The pad shapes alone are too weak to name one: across 4,526
-        pad-bearing methods they picked 51 registered managed methods as the
-        rethrow helper -- AsyncTaskMethodBuilder.SetException,
-        Debug.LogException, Marshal.FreeHGlobal, even DateTime.AddYears --
-        so every method calling one of those rendered `throw;` in place of
-        the call. A real helper is unregistered native code: no MethodDef
-        owns it and it is not an export. -- fix 90
-        """
+        """Reject managed methods, exports, known runtime helpers and returning functions."""
         if not va:
             return False
         il = getattr(self.L, 'il', None)
@@ -607,19 +539,7 @@ class _StructureMixin:
         b = getattr(il, 'bin', None)
         if b is not None and va in (getattr(b, 'exports', None) or {}):
             return False
-        # ...and it must not be plumbing the lifter has ALREADY named. The
-        # pad shapes taught 0x180435420 as the rethrow in 181 methods, but
-        # it is a jmp thunk onto il2cpp_codegen_initialize_runtime_metadata:
-        # rendering its call sites as `throw;` ate the
-        # il2cpp_codegen_initialize_runtime_metadata(typeof(...)) lines and
-        # cascaded into the following allocation. 0x1804356a0 and
-        # 0x1804356b0 are raise_IndexOutOfRangeException and
-        # raise_NullReferenceException -- real throw helpers, but each
-        # raises one specific new exception and already carries an honest
-        # evidence-derived name, so flattening them to a bare `throw;`
-        # loses which exception is thrown. Mirror the naming path: if the
-        # lifter can name the target, a structural guess must not relabel
-        # it. -- fix 91
+        # Keep existing runtime identities, including a helper that raises a specific exception.
         L = self.L
         if hasattr(L, '_runtime_checked'):
             L._identify_runtime(va)
@@ -651,32 +571,16 @@ class _StructureMixin:
                     return False
                 if b is not None and t in (getattr(b, 'exports', None) or {}):
                     return False
-        # ...and a throw helper never comes back. 0x180002650 was taught as
-        # the rethrow helper by 45 pad-bearing methods, yet its body is
-        # `movsxd rdx,[rcx+10h]; ...; ret` -- ordinary code the pad scan
-        # only reached because the real helper ahead of it was skipped.
-        # Four more returning routines were accepted the same way, so every
-        # method calling one of them rendered a fabricated `throw;`.
+        # A throw helper cannot return.
         if self._eh_helper_returns(va):
             return False
         return True
 
     def _eh_helper_returns(self, va):
-        """True when `va` positively contains a reachable `ret`.
+        """Cache whether the first observed terminator is a return.
 
-        An il2cpp throw helper is noreturn by construction: its call site is
-        followed by int3 padding, which _make_blocks already reads as
-        ('abort',). A `ret` before that padding is therefore proof the
-        target is not a throw helper, whatever the pad shapes voted, and
-        unlike a witness count it is a property of the callee alone -- so
-        it screens the per-method evidence and the program-wide set alike.
-        Only positive evidence rejects: an unreadable target, undecodable
-        bytes, or a routine still without a terminator after 512
-        instructions keep the previous behaviour. The scan is the first
-        terminator of `il2cpp.terminator.first_terminator`, not a fixed
-        window: the old 64-instruction window let a routine whose `ret`
-        sits at instruction 87 (0x18205f580 here) pass as a throw helper.
-        -- fix 91, fix 143
+        A return rules out a throw helper. Invalid, unreadable and truncated code provides no such
+        evidence.
         """
         cache = getattr(self, '_eh_returns_cache', None)
         if cache is None:
@@ -690,13 +594,10 @@ class _StructureMixin:
         return res
 
     def _seh_helpers(self, blocks, bmap):
-        """Name the EH runtime helpers from the pad shapes, before lifting:
-        the rethrow is the call in the branch target of the pad's wrapper
-        test; the raise is the final call of a trapping pad.
+        """Find per-method exception candidates in handler blocks.
 
-        Both are per-method evidence only: lift_method clears them for every
-        method, and a candidate must pass _eh_helper_ok -- an unqualified
-        call is skipped, not accepted. -- fix 90
+        A wrapper test can identify a rethrow target. The final call before a trap can identify a
+        raise target. Both must pass _eh_helper_ok.
         """
         L = self.L
         for p in self.eh.get('pads') or ():

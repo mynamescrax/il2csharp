@@ -1,17 +1,9 @@
-"""First-terminator proof (`il2cpp/terminator.py`) and the throw-helper screen.
-
-A throw helper never returns, so a `ret` reached from its entry disproves
-it. The old screen looked at 256 bytes / 64 instructions only; a routine
-whose first `ret` is further in (0x18205f580 on the fixture: instruction 87)
-was published as a throw helper. Every case here is raw bytes, no fixture.
-"""
+"""Check return, trap and unknown outcomes for potential exception helpers."""
 import pytest
 
 from il2cpp.prelude import HAVE_ICED
 
 pytestmark = pytest.mark.skipif(not HAVE_ICED, reason='iced_x86 required')
-
-from iced_x86 import Decoder, DecoderOptions, Mnemonic  # noqa: E402
 
 from il2cpp import Decompiler  # noqa: E402
 from il2cpp.terminator import (CAP, INVALID, MAX_BYTES, MAX_INSNS, RET, TRAP,  # noqa: E402
@@ -46,25 +38,6 @@ def _code(*parts):
     return bytes.fromhex(''.join(parts))
 
 
-def _old_returns(b, va):
-    """The pre-fix screen, verbatim from `_eh_helper_returns`."""
-    code = b.read(va, 256)
-    dec = Decoder(64, code, DecoderOptions.NONE)
-    dec.ip = va
-    seen = 0
-    for ins in dec:
-        if ins.is_invalid:
-            break
-        if ins.mnemonic in (Mnemonic.INT3, Mnemonic.UD2):
-            break
-        if ins.mnemonic == Mnemonic.RET:
-            return True
-        seen += 1
-        if seen >= 64:
-            break
-    return False
-
-
 def test_ret_first_is_a_returner():
     assert first_terminator(FakeBin(_code(RET_)), BASE) == RET
 
@@ -85,7 +58,7 @@ def test_ret_past_the_old_window_is_found():
     # `ret` is the 78th instruction: the old 64-instruction window gave up first
     blob = _code(NOP * 77, RET_)
     b = FakeBin(blob)
-    assert _old_returns(b, BASE) is False
+    assert first_terminator(b, BASE, max_insns=64) == CAP
     assert first_terminator(b, BASE) == RET
 
 
@@ -93,7 +66,8 @@ def test_ret_past_the_old_byte_window():
     # long instructions: 40 x 7 bytes = 280 bytes before the ret, inside 64 insns
     mov = '48c7c001000000'                       # mov rax,1 (7 bytes)
     b = FakeBin(_code(mov * 40, RET_))
-    assert _old_returns(b, BASE) is False        # 256-byte window ends before the ret
+    assert first_terminator(b, BASE, max_bytes=252) == CAP
+    assert first_terminator(b, BASE, max_bytes=256) == INVALID  # partial mov
     assert first_terminator(b, BASE) == RET
 
 

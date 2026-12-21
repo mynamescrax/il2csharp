@@ -1,4 +1,6 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from typing import List
+
 from il2cpp.names import reserve_name, safe_ident
 from il2cpp.text import mask_literals, sub_code
 
@@ -166,9 +168,7 @@ def _visible_ns(ns, file_ns, uses):
 def _ambiguous_head(head, file_ns, uses, short_to_ns, ns_finals):
     for key in (head, re.sub(r"_\d+$", "", head)):
         nss = set(short_to_ns.get(key, ()))
-        # Global-namespace typedefs never win against using-imported names
-        # (the probe's ambiguity census never shows them); counting them
-        # would keep every common short name qualified.
+        # Count only namespaces visible to the current file.
         if sum(1 for ns in nss if ns and _visible_ns(ns, file_ns, uses)) >= 2:
             return True
     return head in ns_finals

@@ -1,7 +1,7 @@
 """An indexer's C# surface syntax and its CLR property name are distinct."""
 from dotnet_case import run_case
 from test_member_recovery import fixture, method, prop
-from test_review113_type_decls import I_INT, P
+from emitter_case import I_INT, P
 
 
 def test_custom_indexer_and_same_type_item_method_compile_and_dispatch(tmp_path):

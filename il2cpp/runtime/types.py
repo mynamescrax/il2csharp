@@ -1,4 +1,7 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+import struct
+from typing import Optional, Tuple
+
 from il2cpp.metadata import nested_owners
 from il2cpp.csharp import FA_LITERAL, FA_STATIC, field_attrs, source_field_name
 from il2cpp.names import method_ident, safe_ident, type_ident
@@ -304,20 +307,11 @@ class _TypesMixin:
         return out
 
     def vtable_method(self, td_index, slot) -> Optional[int]:
-        """global method index for virtual slot of typedef, or None.
+        """Resolve a virtual slot to a global MethodDef row.
 
-        Fix 129: a vtable row is an encoded metadata usage, not a bare
-        MethodDef index. Usage 6 (MethodRef) rows index the binary's
-        methodSpec table -- a base method seen through a generic
-        instantiation (`Task`1.InnerInvoke` in every Task-derived
-        vtable) -- and decoding them as MethodDef rows named unrelated
-        methods (TaskNode slot 13 read `DebugLogResizeListener..ctor`;
-        only 64 of the fixture's 8,846 such rows agreed with their
-        slot). An empty row (raw 0x0/0x1) is an abstract slot with no
-        implementation in this type's chain; the declaring abstract
-        method is the unique instance method of the type or an
-        ancestor whose metadata `slot` equals it (1,523 fixture rows:
-        1,020 own-type, 503 ancestor, 0 ambiguous)."""
+        Decode usage tags first: MethodRef entries index MethodSpecs. For an empty slot (0 or 1),
+        look for one matching instance declaration on the type or an ancestor.
+        """
         if not 0 <= td_index < len(self.meta.typedefs):
             return None
         td = self.meta.typedefs[td_index]
@@ -398,11 +392,7 @@ class _TypesMixin:
         return cache[td_idx]
 
     def slot_max_arity(self, slot):
-        """Largest declared arity (receiver included) of any
-        instance method occupying this vtable slot across ALL
-        typedefs -- a provable upper bound for trimming an
-        unresolved VIRT_CALL's argument list (batch 21j's proof,
-        applied to slot-indexed candidates). Lazy one-time scan."""
+        """Bound the number of arguments at a virtual slot, skipping empty entries."""
         cache = self.__dict__.setdefault('_slot_arity_cache', {})
         if not cache:
             mx = {}
@@ -418,24 +408,12 @@ class _TypesMixin:
         return cache.get(slot)
 
     def interface_method_by_offset(self, type_text, rel_slot):
-        """Resolve an interface-offset-search dispatch (todo lead
-        #3): `type_text` is the interface's rendered typeof() display
-        text (may be a closed generic, e.g. 'System.Collections.
-        Generic.IEnumerator<Fusion.PlayerRef>'); `rel_slot` is the
-        0-based index into THAT interface's own metadata method
-        table. Ground truth (GameManager.CheckAllReady VA
-        0x1806DF770): the runtime's linear scan of
-        klass->interfaceOffsets[] lands on `offset` -- an ABSOLUTE
-        slot in the receiver's class vtable where the interface's
-        OWN method block begins -- and a call's further `+ K` bytes
-        into that address reads the K/16'th method of the block.
-        Interface typedefs carry no runtime vtable of their own
-        (vtable_start is -1 -- interfaces are never instantiated), so
-        metadata's method_start/method_count IS the authority for
-        block order, not any BCL declaration-order assumption --
-        verified against ground truth that IEnumerator's method[0]
-        is MoveNext, not get_Current. Returns a global method index,
-        or None when the type text or slot don't resolve."""
+        """Resolve a relative method slot in the named interface’s metadata.
+
+        The interface-offset table supplies the first absolute class slot. A further K bytes into
+        the table selects method K / 16 in the interface’s own method order. Reject an ambiguous
+        type or missing slot.
+        """
         idx = self.__dict__.setdefault('_td_by_full_name', None)
         if idx is None:
             idx = {}
@@ -460,10 +438,7 @@ class _TypesMixin:
             key = base
         td_idx = idx.get(key)
         if td_idx is None and rest:
-            # declaration spellings carry the arity as _N (fix
-            # 113/117: EqualityComparer_1<T>) while metadata names
-            # use `N -- try the exact key first so genuinely-named
-            # Foo_2 rows still resolve, then the normalized one.
+            # Try the exact name first: a real name can also end in an arity-like suffix.
             norm = re.sub(r'_(\d+)$', r'`\1', base)
             td_idx = idx.get(norm) if norm != base else None
         if td_idx is None:
@@ -501,14 +476,7 @@ class _TypesMixin:
             return r
         base = type_ident(self.typedef_full(m.declaring))
         name = method_ident(m.name)
-        # method instantiation.  MethodSpec stores ZERO-based GenericInst
-        # indices and spells "no instantiation" as -1, never as 0: across
-        # all 175736 specs the zero-based read matches the declared generic
-        # arity 100% of the time (32671 method rows, 144977 class rows, no
-        # exceptions), while the former one-based read left 2749 rows whose
-        # argument count contradicted the declaration it belongs to -- see
-        # work/review89_spec_arity_census.py.  A row is None when its
-        # registration data was unreadable; unpacking that would raise.
+        # Row zero is valid. A negative index or an unreadable row supplies no type arguments.
         margs = None
         mrow = self.generic_insts_list[mi] \
             if 0 <= mi < len(self.generic_insts_list) else None
@@ -552,13 +520,7 @@ class _TypesMixin:
         return result
 
     def _method_spec_type_args(self, inst_index):
-        """Type tuples for a method-spec class/method instantiation.
-
-        MethodSpec stores zero-based GenericInst indices; -1 means that the
-        corresponding class or method has no instantiation.  The base is not
-        an assumption: it is the only one of the two that agrees with every
-        declared generic arity in the corpus (work/review89_spec_arity_census.py).
-        """
+        """Read a zero-based GenericInst row. A MethodSpec index of -1 means absent."""
         if not (0 <= inst_index < len(self.generic_insts_list)):
             return None
         row = self.generic_insts_list[inst_index]

@@ -1,11 +1,12 @@
 """Whole-path proof for copying a checked object's fields into Win64 ref arguments."""
 from il2cpp.byref_zero import entry_ref_args
 from il2cpp.names import safe_ident
-from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.text import reg_name
 from il2cpp.x64 import VOLATILE, _reg_size
 
 if HAVE_ICED:
+    from il2cpp.prelude import FlowControl, IReg, Mnemonic, OpKind
     from iced_x86 import InstructionInfoFactory, OpAccess, RegisterExt
     _INFO = InstructionInfoFactory()
     _WRITES = {OpAccess.WRITE, OpAccess.COND_WRITE, OpAccess.READ_WRITE, OpAccess.READ_COND_WRITE}

@@ -1,6 +1,4 @@
 """Dead-`unknown`-store elimination: unit pins for the pair rule."""
-from types import SimpleNamespace
-
 from il2cpp.dec.dataflow import _DataflowMixin
 
 

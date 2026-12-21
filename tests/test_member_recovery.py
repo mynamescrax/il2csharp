@@ -2,9 +2,9 @@
 from types import SimpleNamespace as NS
 import pytest
 
-from dotnet_case import run_case
+from dotnet_case import execute, run_case
 from il2cpp.csharp import source_field_name
-from test_review113_type_decls import make_emitter, td_base, P, I_INT, I_VOID
+from emitter_case import I_INT, I_VOID, P, make_emitter, td_base
 
 
 def method(name, flags=6, result=I_INT, params=(), body=None):
@@ -37,8 +37,8 @@ def test_backing_storage_is_distinct_and_collision_free():
     fields = [NS(name='<Count>k__BackingField', type=I_INT),
               NS(name='__field_Count', type=I_INT),
               NS(name='Changed', type=I_INT)]
-    e, td = fixture(fields=fields, props=[('Count', -1, -1)],
-                    events=[('Changed', I_INT, -1, -1, -1)])
+    e, _ = fixture(fields=fields, props=[('Count', -1, -1)],
+                   events=[('Changed', I_INT, -1, -1, -1)])
     assert source_field_name(e.il, 0) == '__field_Count_2'
     assert source_field_name(e.il, 1) == '__field_Count'
     assert source_field_name(e.il, 2) == '__field_Changed'
@@ -50,7 +50,6 @@ def test_backing_storage_is_distinct_and_collision_free():
 def test_hidden_field_access_keeps_the_declaration_selected_by_the_offset(tmp_path):
     from il2cpp import Expr, Lifter, demo
     from il2cpp.cli import _load_runtime, find_game_files
-    from test_computed_values import execute
     demo.write_demo(tmp_path)
     meta, il = _load_runtime(*find_game_files(tmp_path), False)
     child, parent = meta.typedefs[1:]
@@ -192,7 +191,7 @@ def test_generated_members_compile_and_execute(tmp_path):
     # The event type is supplied by metadata; here use a framework Action.
     old_name = e.il.type_name
     e.il.type_name = lambda t: 'System.Action' if t == ('action', 0) else old_name(t)
-    e.il.types = list(e.il.types) + [('action', 0)]
+    e.il.types.append(('action', 0))
     lines = []
     e.emit_event(td, lines, '', ('Changed', len(e.il.types)-1, 4, 5, -1))
     text = '\n'.join([
@@ -210,7 +209,7 @@ def test_generated_members_compile_and_execute(tmp_path):
 def test_explicit_interface_storage_flattens_to_one_token():
     import re
     fields = [NS(name='<IFoo.Bar>k__BackingField', type=I_INT)]
-    e, td = fixture(fields=fields, props=[('IFoo.Bar', -1, -1)])
+    e, _ = fixture(fields=fields, props=[('IFoo.Bar', -1, -1)])
     name = source_field_name(e.il, 0)
     assert name == '__field_IFoo_Bar'
     assert re.fullmatch(r'[A-Za-z_]\w*', name)

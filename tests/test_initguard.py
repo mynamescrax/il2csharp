@@ -1,11 +1,4 @@
-"""Metadata-init flag guards (`il2cpp/initguard.py`), pinned with synthetic bytes.
-
-The census that set the windows (116,178 methods, 64,017 guards on the
-fixture) is in the module docstring; these tests pin each shape the scan
-claims, with no fixture. `_old_stage1` is the pre-fix scan from
-`Decompiler._guards` (MOV/MOVZX gap within four instructions, 24-instruction
-body), kept as a comparison for guards containing only bookkeeping.
-"""
+"""Only proven metadata initialization may disappear from a conditional block."""
 import random
 
 import pytest
@@ -14,9 +7,8 @@ from il2cpp.prelude import HAVE_ICED
 
 pytestmark = pytest.mark.skipif(not HAVE_ICED, reason='iced_x86 required')
 
-from il2cpp.prelude import FlowControl, IReg, Mnemonic, OpKind  # noqa: E402
+from il2cpp.prelude import IReg, Mnemonic, OpKind  # noqa: E402
 from il2cpp.initguard import BODY_MAX, GAP_MAX, metadata_init_guards  # noqa: E402
-from il2cpp.text import imm_of  # noqa: E402
 from synth_x64 import Asm  # noqa: E402
 
 SLOT = 0x183E78BFA
@@ -86,73 +78,16 @@ def _skip(a):
     return metadata_init_guards(a.insns(), INIT)
 
 
-def _old_stage1(raw, init_meta):
-    skip = set()
-    for i, ins in enumerate(raw):
-        if ins.mnemonic == Mnemonic.CMP and ins.op0_kind == OpKind.MEMORY \
-                and ins.memory_base == IReg.RIP and ins.memory_size == 1 \
-                and imm_of(ins, 1) == 0:
-            slot = ins.ip_rel_memory_address
-            j = None
-            for k in range(i + 1, min(i + 5, len(raw))):
-                w = raw[k]
-                if w.flow_control == FlowControl.CONDITIONAL_BRANCH and w.op0_kind == OpKind.NEAR_BRANCH64:
-                    j = k
-                    break
-                if w.mnemonic not in (Mnemonic.MOV, Mnemonic.MOVZX):
-                    break
-            if j is None:
-                continue
-            T = raw[j].near_branch_target
-            found = False
-            for k in range(j + 1, min(j + 24, len(raw))):
-                w = raw[k]
-                if w.mnemonic == Mnemonic.MOV and w.op0_kind == OpKind.MEMORY \
-                        and w.memory_base == IReg.RIP and w.memory_size == 1 \
-                        and w.ip_rel_memory_address == slot and imm_of(w, 1) == 1:
-                    if w.next_ip == T or (k + 1 < len(raw) and raw[k + 1].ip == T):
-                        found = True
-                    break
-                if w.mnemonic not in (Mnemonic.LEA, Mnemonic.MOV, Mnemonic.CALL,
-                                      Mnemonic.MOVZX, Mnemonic.XOR, Mnemonic.PUSH, Mnemonic.SUB):
-                    break
-                if w.ip >= T:
-                    break
-            if not found:
-                continue
-            skip.add(ins.ip)
-            skip.add(raw[j].ip)
-            for k in range(j + 1, len(raw)):
-                w = raw[k]
-                if w.mnemonic == Mnemonic.MOV and w.op0_kind == OpKind.MEMORY \
-                        and w.memory_base == IReg.RIP and w.memory_size == 1 \
-                        and w.ip_rel_memory_address == slot:
-                    skip.add(w.ip)
-                    break
-                if w.mnemonic == Mnemonic.LEA and w.op0_register == IReg.RCX \
-                        and w.memory_base == IReg.RIP:
-                    skip.add(w.ip)
-                elif w.mnemonic == Mnemonic.CALL and w.op0_kind == OpKind.NEAR_BRANCH64 \
-                        and w.near_branch_target == init_meta:
-                    skip.add(w.ip)
-    return skip
-
-
-# ---------------------------------------------------------------- shapes
-
 def test_plain_guard_skips_exactly_its_bookkeeping():
     a = _prog()
     insns = a.insns()
     assert len(insns) == 6
     assert metadata_init_guards(insns, INIT) == _bookkeeping(insns)
-    assert metadata_init_guards(insns, INIT) == _old_stage1(insns, INIT)
 
 
 def test_gap_beyond_four_instructions_is_recognized():
-    # the jne is the sixth instruction after the cmp: the old window stopped at four
     a = _prog(gap=MOV * 5)
     insns = a.insns()
-    assert _old_stage1(insns, INIT) == set()
     assert metadata_init_guards(insns, INIT) == _bookkeeping(insns)
 
 
@@ -191,8 +126,7 @@ def test_body_longer_than_the_old_window_is_recognized():
     # 40 inlined inits put the flag store 81 instructions past the jne
     a = _prog(pairs=40)
     insns = a.insns()
-    assert len(insns) > 24 + 3
-    assert _old_stage1(insns, INIT) == set()
+    assert len(insns) == 84
     got = metadata_init_guards(insns, INIT)
     assert got == _bookkeeping(insns)
     assert sum(1 for i in insns if i.ip in got and i.mnemonic == Mnemonic.CALL) == 40
@@ -286,7 +220,6 @@ def test_barrier_after_the_init_call_is_part_of_the_guard():
     barrier = next(i for i in insns if i.mnemonic == Mnemonic.OR)
     assert barrier.ip in got
     assert got == _bookkeeping(insns) | {barrier.ip}
-    assert _old_stage1(insns, INIT) == set()
 
 
 def test_barrier_before_any_init_call_declines():
@@ -311,32 +244,30 @@ _AFTER = ['', MOV, XOR, MOVSS_LD, JE0, LOCK_OR]
 
 
 def _pick(rng, benign, menu, p=0.8):
-    """Mostly the shape the old scan accepts, sometimes anything on the menu."""
+    """Include enough valid combinations to check the exact set of skipped instructions."""
     return benign if rng.random() < p else rng.choice(menu)
 
 
 def test_keeps_established_guards_with_proven_initializers():
     rng = random.Random(0x1A2B3C)
-    recognized_by_old = 0
+    valid = 0
     for _ in range(6000):
         gap = _pick(rng, rng.choice(['', MOV, MOV * 3]), _GAPS)
         pairs = _pick(rng, rng.choice([1, 2, 5, 11]), [0, 1, 12, 30, 40])
         before = _pick(rng, rng.choice(['', MOV]), _BEFORE)
         after = _pick(rng, rng.choice(['', MOV]), _AFTER)
+        store, slot = _pick(rng, 1, [0, 2]), _pick(rng, SLOT, [SLOT2])
+        imm, tail = _pick(rng, 0, [1]), _pick(rng, 0, [1])
+        dword = rng.random() < 0.05
         a = _prog(gap=gap, pairs=pairs, before=before, after=after,
-                  store_val=_pick(rng, 1, [0, 2]), store_slot=_pick(rng, SLOT, [SLOT2]),
-                  cmp_imm=_pick(rng, 0, [1]), tail_nops=_pick(rng, 0, [1]),
-                  cmp_dword=rng.random() < 0.05)
+                  store_val=store, store_slot=slot, cmp_imm=imm, tail_nops=tail, cmp_dword=dword)
         insns = a.insns()
-        old = _old_stage1(insns, INIT)
-        new = metadata_init_guards(insns, INIT)
-        if not pairs or before or after not in ('', LOCK_OR):
-            assert not new
-            continue
-        assert old <= new, (a.assemble().hex(), sorted(old - new))
-        if old:
-            recognized_by_old += 1
-            # a single guard the old scan already took: same skip set (no barrier in these)
-            if LOCK_OR.replace(' ', '') not in a.assemble().hex():
-                assert new == old, a.assemble().hex()
-    assert recognized_by_old > 200
+        expected = set()
+        if (gap not in (ADD, XOR, CMOVNE, JE0) and pairs and not before and after in ('', LOCK_OR)
+                and store == 1 and slot == SLOT and not imm and not tail and not dword):
+            valid += 1
+            expected = _bookkeeping(insns)
+            if after == LOCK_OR:
+                expected.update(i.ip for i in insns if i.mnemonic == Mnemonic.OR)
+        assert metadata_init_guards(insns, INIT) == expected, a.assemble().hex()
+    assert 200 < valid < 5800

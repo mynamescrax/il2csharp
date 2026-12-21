@@ -1,11 +1,4 @@
-"""Audit batch 1: per-instance caches, non-negative type_sizes, ELF-gated
-registration fallback.
-
-TypeDef indices are binary-local, so a cache keyed by one and shared at class
-level hands a second Decompiler/Emitter -- a second fixture -- another
-binary's answer. `_static_field_name` then names another type's static field,
-with no marker: a confidently wrong name rather than an honest decline.
-"""
+"""Type and address caches belong to one input binary. Also check type sizes and ELF registration."""
 import struct
 from types import SimpleNamespace as NS
 
@@ -103,7 +96,7 @@ def test_pe_registration_failure_is_reported_without_android_fallback(monkeypatc
     assert 'could not read code/metadata registrations: test registration failure' in capsys.readouterr().out
 
 
-# ----------------------------------------- audit batch 3: the five missed
+# Additional cache isolation cases
 def test_runtime_caches_are_not_class_attributes():
     for name in ("_tn_cache", "_slot_cache", "_chain_cache", "_bases_cache",
                  "_sf_infl_cache", "_mod_ptr_cache"):

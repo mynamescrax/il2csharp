@@ -3,6 +3,7 @@ from struct import pack, pack_into
 
 import pytest
 
+from dotnet_case import execute
 from il2cpp import Decompiler, Lifter, demo
 from il2cpp.cli import _load_runtime, find_game_files
 from synth_x64 import Asm
@@ -86,7 +87,6 @@ def test_unrelated_type_test_after_a_handler_cannot_select_the_catch(type_name):
 
 
 def test_division_with_an_external_filter_and_empty_state_map(tmp_path):
-    from test_computed_values import execute
     lift, handler = filtered()
     demo.write_demo(tmp_path)
     meta, _ = _load_runtime(*find_game_files(tmp_path), False)
@@ -164,7 +164,6 @@ def test_two_filters_need_separate_types_and_a_complete_dispatch(tmp_path, chang
 
 
 def test_two_catches_share_a_try_and_keep_distinct_saved_and_literal_returns(tmp_path):
-    from test_computed_values import execute
     lift, _, m = two_filters(tmp_path)
     body = '\n'.join(Decompiler(lift).lift_method(m, lift.meta.typedefs[m.declaring]))
     assert body.count('try\n') == 1 and body.count('catch (') == 2, body
@@ -193,7 +192,6 @@ def test_independent_try_and_catch_calls_and_return_survive():
 
 
 def test_shared_catch_returns_on_both_paths_before_a_later_normal_call(tmp_path):
-    from test_computed_values import execute
     blocks = [
         _block(0, stmts=['Step(1);'], term=('fall', 1), succs=(1,)),
         _block(1, stmts=['Step(2);'], term=('fall', 2), succs=(2,), preds=(0,)),
@@ -323,7 +321,6 @@ def pushed_exception(tmp_path, change=''):
 
 
 def test_native_exception_stack_rethrows_the_same_object_and_preserves_the_filter(tmp_path):
-    from test_computed_values import execute
     body = pushed_exception(tmp_path)
     assert 'catch (System.DivideByZeroException)' in body and 'sub_' not in body and 'throw;' in body, body
     execute(tmp_path, '''namespace Demo { class ScoreBoard {
@@ -454,7 +451,6 @@ def cleanup_method(tmp_path, change='', mapped='', *, returning=False, helper=Fa
 
 @pytest.mark.parametrize('mapped', ['', 'same block', 'separate'])
 def test_finally_recovers_normal_and_exceptional_updates_exactly_once(tmp_path, mapped):
-    from test_computed_values import execute
     body = cleanup_method(tmp_path, mapped=mapped)
     assert 'finally' in body and body.count('this.score += 1;') == 1, body
     execute(tmp_path, '''class ScoreBoard {
@@ -474,7 +470,6 @@ def test_finally_recovers_normal_and_exceptional_updates_exactly_once(tmp_path, 
 
 @pytest.mark.parametrize('returning,helper', [(True, False), (False, True), (True, True)])
 def test_return_through_cleanup_and_saved_receiver_keep_both_exits(tmp_path, returning, helper):
-    from test_computed_values import execute
     body = cleanup_method(tmp_path, mapped='same block', returning=returning, helper=helper)
     assert body.count('finally') == 1 and body.count('this.Finish();' if helper else 'this.score += 1;') == 1, body
     receiver = 'int' if returning else 'void'
@@ -576,7 +571,6 @@ def catch_with_cleanup(tmp_path, change=''):
 
 
 def test_result_catch_and_finally_rejoin_after_one_update(tmp_path):
-    from test_computed_values import execute
     body = catch_with_cleanup(tmp_path)
     assert body.count('finally') == body.count('catch (System.DivideByZeroException)') == 1, body
     assert body.count('ScoreBoard.Count += 1;') == 1, body
@@ -604,7 +598,6 @@ def test_incomplete_cleanup_evidence_cannot_delete_the_normal_update(tmp_path, c
 
 
 def test_exception_only_cleanup_cannot_run_on_normal_completion(tmp_path):
-    from test_computed_values import execute
     body = cleanup_method(tmp_path, 'cleanup', 'separate')
     assert 'finally' not in body and 'catch' in body, body
     execute(tmp_path, '''class ScoreBoard {
@@ -624,7 +617,6 @@ def test_exception_only_cleanup_cannot_run_on_normal_completion(tmp_path):
 
 @pytest.mark.parametrize('loop', [False, True])
 def test_adjacent_regions_close_before_opening_the_next_clause(tmp_path, loop):
-    from test_computed_values import execute
     blocks = [
         _block(0, stmts=['Step(1);'], term=('fall', 1), succs=(1,)),
         _block(1, stmts=['Step(2);'], term=('jcc', 5, 2) if loop else ('fall', 2),
@@ -663,7 +655,6 @@ def test_adjacent_regions_close_before_opening_the_next_clause(tmp_path, loop):
 @pytest.mark.parametrize('extra', ['', 'call', 'store', 'unrelated', 'branch'])
 def test_adjacent_catches_share_only_the_straight_line_argument_setup(tmp_path, extra):
     from iced_x86 import Decoder
-    from test_computed_values import execute
     blocks = [
         _block(0, stmts=['Step(1);'], term=('jmp', 2), succs=(2,)),
         _block(1, stmts=['value = -1;'], term=('fall', 2), succs=(2,)),
@@ -705,7 +696,6 @@ def test_adjacent_catches_share_only_the_straight_line_argument_setup(tmp_path, 
 
 @pytest.mark.parametrize('nested', [False, True])
 def test_a_try_opening_at_the_join_does_not_protect_either_input_arm(tmp_path, nested):
-    from test_computed_values import execute
     blocks = [
         _block(0, term=('jcc', 2, 1), succs=(2, 1), cond='skip'),
         _block(1, term=('fall', 2), succs=(2,), preds=(0,), stmts=['Before();']),

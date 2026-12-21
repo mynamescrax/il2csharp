@@ -1,5 +1,3 @@
-from types import SimpleNamespace as NS
-
 from il2cpp import Expr
 from test_stack_args import make_call_lifter,INT,FLOAT
 

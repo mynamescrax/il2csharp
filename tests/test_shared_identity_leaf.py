@@ -3,6 +3,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from dotnet_case import execute
 from il2cpp import Expr, Lifter
 
 
@@ -56,7 +57,6 @@ def test_reference_comparison_leaf_has_one_meaning_at_calls_and_tails(tmp_path):
     from il2cpp import Decompiler, demo
     from il2cpp.cli import _load_runtime, find_game_files
     from test_runtime_helpers import Asm, ENTRY, HELPER, sample
-    from test_computed_values import execute
     demo.write_demo(tmp_path)
     meta, original = _load_runtime(*find_game_files(tmp_path), False)
     method = meta.methods[1]

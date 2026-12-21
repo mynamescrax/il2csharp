@@ -1,4 +1,6 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from typing import List
+
 from il2cpp.cfg import _in_string
 from il2cpp.metadata import source_params
 from il2cpp.names import emit_ident
@@ -6,53 +8,19 @@ from il2cpp.text import bit_condition, _outer_parens, mask_literals, qualified, 
 
 
 class _SugarMixin:
-    # fix 61c: a 16-bit zero-extension now spells its own mask, so the
-    # identity strip has to know both widths. fix 68: the strip itself
-    # moved off a character-class regex onto _bzext_strip's balanced-
-    # paren walk -- see its docstring, and work/patch_b68_bzext.py.
+    # Only masks marked by the lifter denote a zero extension.
     _BZEXT_ANCHOR_RX = re.compile(r' & 0xFF(?:FF)?/\*z\*/')
     _BZEXT_KW = frozenset(('if', 'while', 'switch', 'for', 'foreach',
                           'using', 'lock', 'catch', 'fixed'))
 
     @classmethod
     def _bzext_strip(cls, s, comment=False):
-        """Zero-extension of a byte is the identity (`b & 0xFF == b`
-        for both byte and bool in C#); strip the `/*z*/`-marked mask
-        wherever it survives. Two shapes (batch 58 sizing, work/
-        census_b68_bzext.py): WRAPPED -- il2csharp.py's `_mk` always
-        builds the mask as `(%s & %s/*z*/)`, so a close paren
-        immediately follows the marker by construction whenever that
-        wrapper is still there -- and BARE -- no wrapper at all,
-        because the renderer's own precedence logic (fix 61a) already
-        knew none was needed (`x = ok & 0xFF/*z*/;`).
-        For the wrapped shape, walk backward from the close paren to
-        its TRUE match (nesting-aware, so a call/cast/indexer inside
-        the masked expression is transparent to it) rather than
-        assuming the first close paren after the marker belongs to
-        the mask, then refuse to touch that pair (falling back to
-        deleting the marker text alone) whenever it is NOT actually
-        the mask's own droppable wrapper: (1) the span between the
-        parens holds a top-level comma, or goes negative-depth on a
-        stray literal paren -- an enclosing call/group with sibling
-        arguments whose own wrapper was already dropped, e.g.
-        `Resize(a, b, x & 0xFF/*z*/)` (fix 68); or (2) -- fix 68b,
-        found by a unit test, not a build -- what immediately
-        PRECEDES the open paren is itself a required delimiter: an
-        identifier/`)`/`]`/`>` touching it with no space is call/
-        indexer/generic-close syntax, and whitespace then one of
-        if/while/switch/for/foreach/using/lock/catch/fixed is a
-        statement condition -- both grammatically MANDATORY parens
-        that a single-content mask (no comma to catch it under (1))
-        can leave looking exactly like a droppable wrapper, e.g.
-        `while (canceled & 0xFF/*z*/)`. `return (`/`throw (` end in
-        a keyword too but are checked by name and left OPTIONAL --
-        C# never requires those parens. String/char literals are
-        blanked (length-preserving) before any of this -- a real
-        corpus line has a literal `(` inside a string argument that
-        would otherwise miscount the walk. Every deletion removes
-        only the marker text itself or, when the wrapper is confirmed
-        mask-owned, that plus its own matching parens -- never a
-        paren belonging to anything else."""
+        """Remove a marked zero-extension mask without consuming surrounding syntax.
+
+        Match parentheses on literal- and comment-masked text. A call argument list, control-flow
+        condition or group containing a top-level comma owns its delimiters. Remove surrounding
+        parentheses only when the mask owns both of them.
+        """
         pos = 0
         while True:
             am = cls._BZEXT_ANCHOR_RX.search(s, pos)
@@ -162,7 +130,7 @@ class _SugarMixin:
     _SF_ASSIGN_RX = re.compile(r'^([A-Za-z_]\w*)\s*=\s*(.+);$')
 
     def _single_field_assign_fold(self, lines, m):
-        """`T t = X.f` -> `T t = X` for single-field structs (F2-C1).
+        """`T t = X.f` -> `T t = X` for single-field structs.
 
         The lifter renders whole-struct value flows through field-lane
         spellings (`offset._ticks`); when the destination is that same
@@ -311,10 +279,7 @@ class _SugarMixin:
                 return None
         else:
             k = 0
-        # fix 72b: static_off_path is the lifter's own resolution
-        # authority now -- a direct hit is the field's name, a miss
-        # can resolve an inner component through the owning static
-        # field's value type (`+ zeroVector_off + 8` -> zeroVector.z).
+        # Use the same layout lookup for static addresses and direct reads.
         ent = self.L.il.static_off_path(td, k)
         return ent[0] if ent is not None else None
 
@@ -376,20 +341,11 @@ class _SugarMixin:
     _FLAG_DECL_RX = re.compile(r'^bool (flag\d+) = (.*);$')
 
     def _flag_inline(self, lines: List[str]) -> List[str]:
-        """`bool flagN = <cond>; if (flagN)` -> `if (<cond>)`: the branch
-        machinery hoists a condition result into a single-use temp
-        immediately before its only consumer, the if head (150 decls in
-        InventoryManager.cs at b38: 104 `if (flagN)`, 32 `if (!flagN)`,
-        14 `if (!(flagN))`; 2,343 AC sites). Fires only when the decl and
-        the if are the ONLY literal-aware mentions of the token in the
-        body -- any other mention (reassignment, a ternary or later-if
-        read, a shadowing redecl, an arm-body read) keeps the temp, which
-        also guarantees an impure cond is never evaluated twice. Strict
-        adjacency, exact-shape heads only. Loop heads are deliberately
-        NOT inlined: the temp holds a value set once that the loop head
-        re-reads each iteration, so inlining the condition would
-        re-evaluate it -- a semantic change. fix 44; unit mirror
-        work/flag_test.py."""
+        """Inline an adjacent Boolean temporary into its only if test.
+
+        Any other mention keeps the temporary. A loop header could repeat an expression that the
+        native code evaluated only once.
+        """
         out = []
         i = 0
         n = len(lines)

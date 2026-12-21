@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from il2cpp import Il2Cpp, Lifter, Metadata
+from il2cpp import Il2Cpp, Metadata
 from il2cpp.binary import PE, Section
 from il2cpp.equivalent_binary import equivalent_binary
 from il2cpp.metadata import MethodDef, ParamDef

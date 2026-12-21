@@ -1,4 +1,4 @@
-"""Small real-x64 instruction regressions for Review 78's TODO fixes."""
+"""Native register, pointer and memory operations on synthetic x64 instructions."""
 import struct
 from types import SimpleNamespace as NS
 

@@ -1,27 +1,47 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+import struct
+from typing import Optional
+
+from il2cpp.prelude import HAVE_ICED, IncompleteLift
 from il2cpp.boolmask import enum_mask, enum_storage, mask_seed, mask_step
 from il2cpp.initguard import _is_barrier
-from il2cpp.expr import Expr, acc_get, _ARR_BIAS_RX, _BARE_TOKEN_RX, _BOOL_TY, _INT_TY, _R4_TY, _R8_TY, _USE_BIND_MIN, _recv_fold, _recv_shaped
-from il2cpp.lifter.integer import (_INT_SIZE, _LONG_TY, address_value, bit_test, enum_lane, extend, int_lane, integer_part, read_part, repeat_store, write_part,
-                                   result_flags, return_lane, logical_lane, numeric_lane,
-                                   prior_flag, rotate, sign_high, signed_value, update_with_flags, wide_math, with_carry, write_lane)
+from il2cpp.expr import (
+    Expr, acc_get, _ARR_BIAS_RX, _BARE_TOKEN_RX, _BOOL_TY, _INT_TY, _R4_TY, _R8_TY, _USE_BIND_MIN,
+    _recv_fold, _recv_shaped,
+)
+from il2cpp.lifter.integer import (
+    _INT_SIZE, _LONG_TY, address_value, bit_test, enum_lane, extend, int_lane, integer_part,
+    read_part, repeat_store, write_part, result_flags, return_lane, logical_lane, numeric_lane,
+    prior_flag, rotate, sign_high, signed_value, update_with_flags, wide_math, with_carry, write_lane,
+)
 from il2cpp.metadata import source_params
 from il2cpp.names import repr_f32, repr_f64, safe_ident
 from il2cpp.runtime.meta import IMM_OPS, meta_lit_repr
-from il2cpp.text import bit_condition, _ATOM_PREC, _BIN_PREC, _bin_txt, _fold_bin, _int_lit, _outer_parens, _term_up, disp_add, imm_of, reg_name, sdisp, strip_outer
-from il2cpp.x64 import ARG_REGS, KLASS_VTABLE, RMW_OPS, STORE_MNEMONICS, _CMOV_AS_J, _SET_AS_J, _reg_size, compare_text, flags_dead
-try:
-    _MN_NAME = {getattr(Mnemonic, n): n for n in ('MOV', 'MOVZX', 'MOVSX', 'MOVSXD', 'CMP', 'TEST')}
-except Exception:                       # no iced (portable fakes)
-    _MN_NAME = {}
-# fix 134: bases whose raw field reads get a width mark
-_W134_BASE_RX = re.compile(r'^[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*$')
+from il2cpp.text import (
+    bit_condition, _ATOM_PREC, _BIN_PREC, _bin_txt, _fold_bin, _int_lit, _outer_parens, _term_up,
+    disp_add, imm_of, reg_name, sdisp, strip_outer,
+)
+from il2cpp.x64 import (
+    ARG_REGS, KLASS_VTABLE, RMW_OPS, STORE_MNEMONICS, _CMOV_AS_J, _SET_AS_J, _reg_size, compare_text,
+    flags_dead,
+)
+
+_RAW_LOAD_BASE_RX = re.compile(r'^[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*$')
 
 if HAVE_ICED:
+    from il2cpp.prelude import FlowControl, IReg, MemorySizeExt, Mnemonic, OpKind
     from iced_x86 import InstructionInfoFactory, MemorySize, OpAccess, RflagsBits
     _INFO = InstructionInfoFactory()
     _WRITES = (OpAccess.WRITE, OpAccess.COND_WRITE, OpAccess.READ_WRITE, OpAccess.READ_COND_WRITE)
     _GPR_MOVES = (Mnemonic.MOV, Mnemonic.MOVZX, Mnemonic.MOVSX, Mnemonic.MOVSXD)
+    # Map a proven mnemonic and memory width to the C# cast and IL2CPP type code.
+    _RAW_LOAD_TYPES = {
+        (Mnemonic.MOVZX, 2): ('ushort', 0x07), (Mnemonic.MOVSX, 1): ('sbyte', 0x04),
+        (Mnemonic.MOVSX, 2): ('short', 0x06), (Mnemonic.MOVSXD, 4): ('int', 0x08),
+        (Mnemonic.MOV, 2): ('short', 0x06), (Mnemonic.MOV, 4): ('int', 0x08),
+        (Mnemonic.CMP, 2): ('short', 0x06), (Mnemonic.CMP, 4): ('int', 0x08),
+        (Mnemonic.TEST, 2): ('short', 0x06), (Mnemonic.TEST, 4): ('int', 0x08),
+    }
     _WIDE_FLOAT_MN = frozenset((Mnemonic.ADDSS, Mnemonic.ADDSD, Mnemonic.SUBSS,
                                 Mnemonic.SUBSD, Mnemonic.MULSS, Mnemonic.MULSD,
                                 Mnemonic.DIVSS, Mnemonic.DIVSD))
@@ -30,7 +50,7 @@ else:
 
 
 def _unary_txt(op, text, prec):
-    """Fix 132e: `op text` for a prefix unary operator (`-` / `~`).
+    """`op text` for a prefix unary operator (`-` / `~`).
 
     The operand keeps its bare spelling only when it is atomic for a
     unary prefix: outer-parenthesised, or free of composed precedence
@@ -67,15 +87,7 @@ def _unary_txt(op, text, prec):
 
 class _InsnMixin:
     def _lane_value(self, origin, offset, expected):
-        """A modeled SIMD lane must be spellable as a binary operand.
-
-        `_piece_value` provenance can still carry the bare `?`/`_`
-        placeholder text (an unproven value that happens to have parts);
-        stamping it into arithmetic renders `real27 * ?`, which is
-        unparseable (LegsAnimator VA 0x180644EF0 gate). Decline those
-        to today's spelling; `unknown`-text lanes still render (they
-        parse).
-        """
+        """Only use a SIMD lane with a renderable expression as an arithmetic operand."""
         if origin is None:
             return None
         v = self._piece_value(origin, offset, 4, expected)
@@ -293,7 +305,7 @@ class _InsnMixin:
         asm = fmt.format(ins) if fmt else None
         ip = ins.ip
         self._cur_ip = ip
-        self._cur_mn = mn            # fix 60: stamped onto self.flags
+        self._cur_mn = mn            # stamped onto self.flags
         # Only the flags actually written by an instruction are replaced.
         carry = 'unknown'
         saved_flags = ()
@@ -695,14 +707,8 @@ class _InsnMixin:
                                 and not fe.text.startswith('*')):
                         self.set_reg(dst, self._mk('&' + fe.text, fe.ty, 'ptr'))
                     else:
-                        # `lea r,[reg+N]` with a constant base is how the
-                        # compiler materialises a small constant. Unfolded it
-                        # reaches every literal consumer (enum member fold,
-                        # bool fold, _fimm) as the composite text `(0 + 0x3)`,
-                        # which none of them can parse -- which is why
-                        # `FileMode.Open` printed as a bare `3`. Only a
-                        # literal base folds; a symbolic base keeps the exact
-                        # pointer text it had, including the `+ 0x0` form -- fix 88
+                        # Fold constant LEA bases for literal consumers. Preserve symbolic pointer
+                        # arithmetic.
                         dtxt = disp_add(disp)
                         fold = (_fold_bin(base.text, _ATOM_PREC, dtxt[0],
                                           dtxt[2:], _ATOM_PREC, width)
@@ -776,12 +782,8 @@ class _InsnMixin:
                   Mnemonic.XOR, Mnemonic.SHL, Mnemonic.SHR, Mnemonic.SAR):
             dst = reg_name(ins.op0_register)
             width = _reg_size(ins.op0_register)
-            # 3-operand `imul dst, src, imm` (MSVC's scaled-index
-            # idiom): the left operand is op1, NOT the destination's
-            # stale old value, and the multiplier is operand 2 --
-            # mishandled, an array held in dst renders `arr * idx`
-            # with kind 'arr' and every later [dst + base + disp]
-            # deref mangles (InputDeviceBuilder 0x1825AA5B0)
+            # Three-operand IMUL reads operand 1 and the immediate. The destination may hold an
+            # unrelated value.
             if mn == Mnemonic.IMUL and A(2) in IMM_OPS:
                 if A(1) == OpKind.MEMORY:
                     se = (None if getattr(self, '_memory_rhs_loop_guard', False)
@@ -826,13 +828,8 @@ class _InsnMixin:
                     be = lane(enum_lane(self, be), width, ins.op1_register)
                 btxt = be.text if be else '?'
             elif A(1) == OpKind.MEMORY:
-                # A register destination does not imply a register source:
-                # sub ecx,[ammo+slot*4+20h] is the real ReloadSMG capacity
-                # calculation, not subtraction of an unmodelled value.
-                # Structured direct loops replay their native header, so
-                # this operand is recomputed on every back edge (ReadSpan,
-                # mi 11974). Potential indirect dispatch still keeps the
-                # honest unknown because its hidden control flow is unproved.
+                # A register destination can have a memory source. Only replay it when the loop
+                # structure is known.
                 if not getattr(self, '_memory_rhs_loop_guard', False):
                     be = lane(enum_lane(self, self._read_int_operand(ins, asm)), width)
                 btxt = be.text if be else '?'
@@ -1452,9 +1449,7 @@ class _InsnMixin:
             return
         # --- float compares ---------------------------------------------
         if mn in (Mnemonic.COMISS, Mnemonic.UCOMISS, Mnemonic.COMISD, Mnemonic.UCOMISD):
-            # flag-operand reads render nothing: the jcc/setcc/cmov
-            # consumer counts the comparison text's single rendering,
-            # so these reads must not also count (batch 37)
+            # Only the flag consumer renders these operands.
             self._copying = True
             a = self.reg(reg_name(ins.op0_register)) if A(0) == OpKind.REGISTER else None
             if A(1) == OpKind.REGISTER:
@@ -1915,16 +1910,6 @@ class _InsnMixin:
             return meta_lit_repr(cs)
         return None
 
-    # fix 134: (mnemonic, memory bytes) -> (C# type, element type) of a
-    # load whose width the instruction proves; absent = keep raw
-    _W134 = {
-        ('MOVZX', 2): ('ushort', 0x07), ('MOVSX', 1): ('sbyte', 0x04),
-        ('MOVSX', 2): ('short', 0x06), ('MOVSXD', 4): ('int', 0x08),
-        ('MOV', 2): ('short', 0x06), ('MOV', 4): ('int', 0x08),
-        ('CMP', 2): ('short', 0x06), ('CMP', 4): ('int', 0x08),
-        ('TEST', 2): ('short', 0x06), ('TEST', 4): ('int', 0x08),
-    }
-
     def _byref_value(self, ins):
         """A complete read/write through an entry byref accesses the parameter itself."""
         if (not ins.memory_base or ins.memory_index or ins.memory_displacement or ins.has_segment_prefix or
@@ -2021,10 +2006,15 @@ class _InsnMixin:
                         seq[idx + 1].mnemonic == Mnemonic.CMOVE and seq[idx + 1].op1_kind == OpKind.REGISTER):
                     return False
                 return not self._single_compare_use(ins, seq, idx)
-        elif (base.kind != 'arr' or value.kind not in ('str', 'obj') or not value.text.endswith(']') or
-              ins.mnemonic != Mnemonic.MOV or MemorySizeExt.size(ins.memory_size) != 8 or
+        elif (value.kind not in ('str', 'obj', 'arr') or MemorySizeExt.size(ins.memory_size) != 8 or
               not self._is_ref_elem(value.ty) or value in getattr(self, '_ref_array_elements', ())):
             return False
+        elif ins.mnemonic != Mnemonic.MOV:
+            return ins.mnemonic in (Mnemonic.CMP, Mnemonic.TEST) and not self._single_compare_use(ins, seq, idx)
+        elif base.text == 'this':
+            # Shared calls use the live this.field path to identify the receiver.
+            from il2cpp.dec.ifaceprune import _dead_at
+            return _dead_at(self._blocks, self.out.block.bid, (ins.op0_register,), first=idx + 1, lift=self)
         # Simple getters already perform exactly one read at their return.
         return not (ins.mnemonic in _GPR_MOVES and idx + 1 < len(seq) and seq[idx+1].mnemonic == Mnemonic.RET and
                     reg_name(ins.op0_register) == getattr(self, '_return_reg', None) == 'RAX' and
@@ -2074,9 +2064,9 @@ class _InsnMixin:
         return self._byref_value(ins) or self._read_mem_raw(ins, asm)
 
     def _width_mark(self, ins, e, *, numeric=False):
-        """Fix 134: tag a whole raw deref `*(...)` with the width the
+        """Tag a whole raw deref `*(...)` with the width the
         instruction proves (`(__w_int)*(E + N)`, typed); else `e`."""
-        if e is None or e.ty is not None or e.kind != 'ptr':
+        if not HAVE_ICED or e is None or e.ty is not None or e.kind != 'ptr':
             return e
         t = e.text or ''
         if not t.startswith('*(') or not _outer_parens(t[1:]) or any(c in t for c in ('"', "'", '?')):
@@ -2103,16 +2093,15 @@ class _InsnMixin:
                     return Expr('(__w_short)' + t, (0, 6 << 16), 'int')
                 if width == 1:
                     return Expr(t, (0, 5 << 16), 'int')
-        name = _MN_NAME.get(ins.mnemonic)
-        if name in ('MOV', 'MOVZX', 'MOVSX', 'MOVSXD'):
+        if ins.mnemonic in _GPR_MOVES:
             if ins.op_kind(0) != OpKind.REGISTER or _reg_size(ins.op0_register) not in (2, 4, 8):
                 return e
-        elif name in ('CMP', 'TEST'):
+        elif ins.mnemonic in (Mnemonic.CMP, Mnemonic.TEST):
             if not any(ins.op_kind(k) == OpKind.MEMORY for k in range(ins.op_count)):
                 return e
         else:
             return e
-        w = self._W134.get((name, MemorySizeExt.size(ins.memory_size) or 0))
+        w = _RAW_LOAD_TYPES.get((ins.mnemonic, MemorySizeExt.size(ins.memory_size)))
         if w is None:
             return e
         return Expr('(__w_%s)%s' % (w[0], t), (0, w[1] << 16), 'int')
@@ -2134,15 +2123,7 @@ class _InsnMixin:
             if usg.get('td') is not None:
                 e._td = usg['td']
             return e
-        # fix 66: an icall thunk cell holds the NATIVE function
-        # pointer for `Type::Method`, resolved once from the
-        # signature string that fills it (scan_icall_cache).  A
-        # call through it IS a call to that managed method, so
-        # hand `_call` the identity: the `fptr` kind drops the
-        # `/*indirect*/` marker and `_mi` puts the site on the
-        # ordinary resolved-call path.  Gated on the signature
-        # having actually resolved -- an unresolved one keeps the
-        # honest `Type.Method() /*indirect*/(...)` render.
+        # A resolved icall cell carries its MethodDef into the indirect call.
         if k == 3 and usg.get('icall') \
                 and usg.get('method') is not None:
             e = Expr(usg.get('text', '?'), None, 'fptr')
@@ -2214,13 +2195,8 @@ class _InsnMixin:
             # address so [copy+N] aliases [rsp+M] of the same home; the
             # RSP-path key is identical to today's.
             var = self.slot_var(disp) if _caddr is None else self.slot_var(_caddr - self.rsp_delta)
-            # a recorded slot type restores the reload's kind the way
-            # entry classification does (state._setup_entry): a stack
-            # parameter reload keeps its declared type instead of
-            # degrading to untyped 'local' (GetChars mi 5769: the
-            # baseDecoder reload fed an untyped cmov merge). A spilled
-            # array register still resolves `&arr[i]`; other kinds
-            # follow the same entry mapping (float/arr/obj/int).
+            # Reload the original slot type so spilled pointers, references and arrays retain their
+            # meaning.
             sty = self.slot_types.get(var)
             if sty is not None:
                 if sty[1] & (1 << 29) and size == 8:
@@ -2331,7 +2307,7 @@ class _InsnMixin:
         if (not base or ins.mnemonic == Mnemonic.IMUL or ins.mnemonic in _CMOV_AS_J or
                 be.ty and self.il._type_enum(be.ty) == 0x0f):
             return self._width_mark(ins, fe, numeric=True)
-        if be.kind not in ('arr', 'str') and _W134_BASE_RX.fullmatch(be.text or ''):
+        if be.kind not in ('arr', 'str') and _RAW_LOAD_BASE_RX.fullmatch(be.text or ''):
             return self._width_mark(ins, fe)
         return fe
 
@@ -2340,11 +2316,8 @@ class _InsnMixin:
         runtime bookkeeping that should not appear in the body."""
         self._lv_ty = None
         self._lv_parts = None
-        # fix 102: native width + (base, disp) parts for a raw
-        # `*(...)` lvalue, so _write_mem/_rmw_mem can render a
-        # width-preserving cast. Bookkeeping keeps raw text.
-        # fix 103: the indexed branch additionally records
-        # (index text, scale); None for plain stores.
+        # Preserve raw store width and addressing components for both plain and read-modify-write
+        # stores.
         self._lv_width = None
         self._lv_raw_parts = None
         self._lv_raw_idx = None
@@ -2430,10 +2403,7 @@ class _InsnMixin:
                 or ('->' in fe.text):
             self._lv_ty = fe.ty
             if fe.text == '*(%s %s)' % (be.text, disp_add(disp)):
-                # fix 102c: _field_expr's raw passthrough over a
-                # dotted base (`*(this.field + disp)` on a field
-                # map miss); the raw branch below would record
-                # these identical parts. Same text either way.
+                # A dotted base can still yield a raw memory destination when field lookup fails.
                 self._lv_width = MemorySizeExt.size(ins.memory_size)
                 self._lv_raw_parts = (be.text, disp_add(disp))
             return fe.text
@@ -2621,20 +2591,10 @@ class _InsnMixin:
         return None
 
     def _wide_src_cast(self, width, src, src_ty):
-        """Pointer cast rendering a raw native-width store compilable, else None. -- fix 102
+        """Choose a C# source cast matching the native store width.
 
-        A raw `*(base + disp)` lvalue renders `((byte*)base + disp)[0]`,
-        which fails to compile whenever the stored value is not a byte.
-        The native width is ground truth from the store instruction, so a
-        same-width cast preserves address, value and width: integer
-        literals pick signedness by fit (constant expressions convert
-        implicitly when representable), float literals keep their
-        suffixed width, and register sources are accepted only when the
-        source type's size equals the native width, so every rendered
-        byte is value-determined (a narrower source would leave upper
-        bytes unexplained). Unknown, reference, enum, bool and
-        over-wide sources decline and keep today's spelling. Never
-        invents a width: only 2/4/8 native widths render.
+        Integer literals must fit the selected signed or unsigned type. Register operands must
+        supply every byte. Keep an unresolved store raw if its width or source type is uncertain.
         """
         if width not in (2, 4, 8):
             return None
@@ -2664,7 +2624,7 @@ class _InsnMixin:
         return (self._WIDE_SIGNED if sign == 's' else self._WIDE_UNSIGNED)[width]
 
     def _wide_rmw_cast(self, width, mn, src, src_ty):
-        """Pointer cast for a raw read-modify-write store, else None. -- fix 102
+        """Pointer cast for a raw read-modify-write store, else None.
 
         `C = C op S` must stay `C`: integer mnemonics take int-literal
         sources fitting the signed width (an unsigned target would
@@ -2706,7 +2666,7 @@ class _InsnMixin:
         return None
 
     def _wide_store_disp(self, ins, lv, src):
-        """Wide display lvalue for one raw plain store, else None. -- fix 102
+        """Wide display lvalue for one raw plain store, else None.
 
         Bookkeeping (kills, slots, barriers, twin dedup) keeps the raw
         `*(...)` text; only the emitted statement spells the width. The
@@ -2748,7 +2708,7 @@ class _InsnMixin:
         return '((%s*)(%s %s))[0]' % (cast, address, disp)
 
     def _wide_rmw_disp(self, ins, lv, op, src):
-        """Wide display lvalue for one raw RMW store, else None. -- fix 102"""
+        """Wide display lvalue for one raw RMW store, else None."""
         if not lv.startswith('*('):
             return None
         parts = getattr(self, '_lv_raw_parts', None)
@@ -2993,10 +2953,7 @@ class _InsnMixin:
         if v is None or not isinstance(ty, tuple):
             return src
         te = (ty[1] >> 16) & 0xFF
-        # a 0/1 immediate stored into a Boolean location is the
-        # literal (`this.InvokeRpc = 0;` -> `= false;`), and an int
-        # immediate into an enum-typed location is the member
-        # (`Stage = 4;` -> `Stage = SimulationStage.X;`) -- batch 39
+        # Use the destination type to distinguish null, Boolean and enum constants.
         if v == 0 and not ((ty[1] >> 29) & 1):
             td_index = self._td_of(ty) if te == 0x15 else None
             if te in (0x0e, 0x12, 0x14, 0x1c, 0x1d) or (td_index is not None
@@ -3004,11 +2961,7 @@ class _InsnMixin:
                 return 'null'
         if te == 0x02 and v in (0, 1):
             return 'true' if v else 'false'
-        # Signed integer immediates arrive as unsigned bit patterns at every
-        # width, not only Int16: the compiler stores -2 as 0xFFFFFFFE, which
-        # printed as `__1__state = 4294967294`. Reinterpret at the declared
-        # width; values already in range (and already-negative ones) round
-        # trip unchanged, so this only ever rewrites a genuine wrap -- fix 89
+        # Reinterpret unsigned immediate bits at the signed destination width.
         if te in (0x04, 0x06, 0x08, 0x0a):
             width = {0x04: 8, 0x06: 16, 0x08: 32, 0x0a: 64}[te]
             half = 1 << (width - 1)

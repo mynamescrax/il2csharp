@@ -34,3 +34,14 @@ def run_case(root, runner, references=()):
                          env=env, text=True, capture_output=True, timeout=120)
     assert run.returncode == 0, run.stdout + run.stderr
     return run.stdout
+
+
+def execute(tmp_path, body):
+    """Compile and run a self-contained C# example with checked arithmetic."""
+    runner = tmp_path / 'runner'
+    runner.mkdir()
+    if 'unsafe' in body:
+        (tmp_path / 'Directory.Build.props').write_text(
+            '<Project><PropertyGroup><AllowUnsafeBlocks>true</AllowUnsafeBlocks></PropertyGroup></Project>')
+    (runner / 'Program.cs').write_text('using System;\n' + body, encoding='utf-8')
+    run_case(tmp_path, runner)

@@ -1,24 +1,57 @@
 """il2csharp core, split into modules.  Public surface lives here."""
 
-from il2cpp.arm64 import (AInsn, Arm64Lifter, is_arm64_binary)
-from il2cpp.arm64_dec import (Arm64Decompiler)
-from il2cpp.binary import (Binary, ELF, PE, Section, load_binary, u8)
-from il2cpp.cfg import (Block, INT_TY, LBL, _ELSEIF_CMP_RX, _FLOWBREAK_RX, _FLOWTAIL_RX, _ITF_CALL_RX, _ITF_SLOT_RX, _ITF_TYPEOF_RX, _LBLDEF_LINE_RX, _LIT_RX, _LOOP_HDR_RX, _OBJOP_RX, _Sink, _abandon_at_region_close, _arm_open_of_close, _can_fall, _construct_arms, _ends_flow, _falls_to, _header_idx, _hoist_point, _in_string, _match_brace, _objop_fold, _split_args)
-from il2cpp.cli import (find_game_files, main, time_ms)
-from il2cpp.common import (_BACKTICK_RX, _GEN_SPLIT_RX, _MIDAT_RX, _SYS_CSHARP, align, compressed_int, csharp_type_name, i16, i32, i64, read_compressed_uint, u16, u32, u64)
-from il2cpp.csharp import (FA_HASRVA, FA_INITONLY, FA_LITERAL, FA_STATIC, FIELD_VIS, MEMBER_VIS, METH_VIS, TYPE_VIS, UsingTracker, _NAMEOF_DENY, _NAMEOF_LIT_RX, _NS_CHAIN_RX, collision_heads, field_attrs, nameof_sugar, strip_namespaces)
-from il2cpp.dec import (Decompiler)
-from il2cpp.emitter import (Emitter)
-from il2cpp.expr import (Expr, _ARR_BIAS_RX, _BARE_HINT_RX, _BARE_TOKEN_RX, _BINDABLE_KINDS, _BOOL_TY, _FLAGS_KEY, _INT_TY, _R4_TY, _R8_TY, _RECV_UNSHAPED_RX, _REFARG_RX, _RegState, _USE_BIND_MIN, _WORDCH, _byref_arg_render, _is_unresolved_gp, _mentions, _recv_fold, _recv_shaped, e_const)
-from il2cpp.headers import (HEADER_PRELUDE, HeaderEmitter)
-from il2cpp.lifter import (Lifter)
-from il2cpp.metadata import (FieldDef, HEADER_TABLES, ImageDef, Metadata, MethodDef, ParamDef, TypeDef, V_TABLES_MIN)
-from il2cpp.names import (CSHARP_KEYWORDS, _repr_special_float, repr_f32, repr_f64, safe_ident, sanitize, sanitize_qualifier)
-from il2cpp.runtime.core import (Il2Cpp)
-from il2cpp.runtime.meta import (CodeGenModule, IMM_OPS, meta_lit_repr)
-from il2cpp.stmt_text import (_CONDHEAD_RX, _DOWHILE_RX, _cond_dewrap, _dewrap_cond, _fix_cond_line, _rsplit_op, _split_top)
-from il2cpp.text import (MANGLED_IDENT_RX, REG_CANON, _ATOM_PREC, _BIN_PREC, _bin_txt, _brace_scan, _build_reg_canon, _deref_spans_all, _fold_bin, _has_top_ternary, _int_lit, _norm_twin, _outer_parens, _paren_spans_all, _term_up, disp_add, imm_of, reg_name, reindent, rty_has_value, sdisp, sign_of, strip_outer, va_in)
-from il2cpp.x64 import (ARG_REGS, ARG_XMM, GPRS, GPR_ALIAS, GPR_NAMES, KLASS_INITIALIZED, KLASS_STATIC_FIELDS, KLASS_VTABLE, RMW_OPS, STORE_MNEMONICS, VOLATILE, _CMOV_AS_J, _DBL_SETTERS, _FLOAT_SETTERS, _JNP_MN, _JNS_MN, _JP_MN, _JS_MN, _NEEDS_PAREN, _NEG_JUMPS, _PARITY_JUMPS, _SIGN_JUMPS, _SIGN_SETTERS, _TEST_MN, _UNORDERED_JUMPS, _paren, _reg_size, flag_cond)
+from il2cpp.arm64 import AInsn, Arm64Lifter, is_arm64_binary
+from il2cpp.arm64_dec import Arm64Decompiler
+from il2cpp.binary import Binary, ELF, PE, Section, load_binary, u8
+from il2cpp.cfg import (
+    Block, INT_TY, LBL, _ELSEIF_CMP_RX, _FLOWBREAK_RX, _FLOWTAIL_RX, _ITF_CALL_RX, _ITF_SLOT_RX,
+    _ITF_TYPEOF_RX, _LBLDEF_LINE_RX, _LIT_RX, _LOOP_HDR_RX, _OBJOP_RX, _Sink,
+    _abandon_at_region_close, _arm_open_of_close, _can_fall, _construct_arms, _ends_flow, _falls_to,
+    _header_idx, _hoist_point, _in_string, _match_brace, _objop_fold, _split_args,
+)
+from il2cpp.cli import find_game_files, main, time_ms
+from il2cpp.common import (
+    _BACKTICK_RX, _GEN_SPLIT_RX, _MIDAT_RX, _SYS_CSHARP, align, compressed_int, csharp_type_name, i16,
+    i32, i64, read_compressed_uint, u16, u32, u64,
+)
+from il2cpp.csharp import (
+    FA_HASRVA, FA_INITONLY, FA_LITERAL, FA_STATIC, FIELD_VIS, MEMBER_VIS, METH_VIS, TYPE_VIS,
+    UsingTracker, _NAMEOF_DENY, _NAMEOF_LIT_RX, _NS_CHAIN_RX, collision_heads, field_attrs,
+    nameof_sugar, strip_namespaces,
+)
+from il2cpp.dec import Decompiler
+from il2cpp.emitter import Emitter
+from il2cpp.expr import (
+    Expr, _ARR_BIAS_RX, _BARE_HINT_RX, _BARE_TOKEN_RX, _BINDABLE_KINDS, _BOOL_TY, _FLAGS_KEY, _INT_TY,
+    _R4_TY, _R8_TY, _RECV_UNSHAPED_RX, _REFARG_RX, _RegState, _USE_BIND_MIN, _WORDCH,
+    _byref_arg_render, _is_unresolved_gp, _mentions, _recv_fold, _recv_shaped, e_const,
+)
+from il2cpp.headers import HEADER_PRELUDE, HeaderEmitter
+from il2cpp.lifter import Lifter
+from il2cpp.metadata import (
+    FieldDef, HEADER_TABLES, ImageDef, Metadata, MethodDef, ParamDef, TypeDef, V_TABLES_MIN,
+)
+from il2cpp.names import (
+    CSHARP_KEYWORDS, _repr_special_float, repr_f32, repr_f64, safe_ident, sanitize,
+    sanitize_qualifier,
+)
+from il2cpp.runtime.core import Il2Cpp
+from il2cpp.runtime.meta import CodeGenModule, IMM_OPS, meta_lit_repr
+from il2cpp.stmt_text import (
+    _CONDHEAD_RX, _DOWHILE_RX, _cond_dewrap, _dewrap_cond, _fix_cond_line, _rsplit_op, _split_top,
+)
+from il2cpp.text import (
+    MANGLED_IDENT_RX, REG_CANON, _ATOM_PREC, _BIN_PREC, _bin_txt, _brace_scan, _build_reg_canon,
+    _deref_spans_all, _fold_bin, _has_top_ternary, _int_lit, _norm_twin, _outer_parens,
+    _paren_spans_all, _term_up, disp_add, imm_of, reg_name, reindent, rty_has_value, sdisp, sign_of,
+    strip_outer, va_in,
+)
+from il2cpp.x64 import (
+    ARG_REGS, ARG_XMM, GPRS, GPR_ALIAS, GPR_NAMES, KLASS_INITIALIZED, KLASS_STATIC_FIELDS,
+    KLASS_VTABLE, RMW_OPS, STORE_MNEMONICS, VOLATILE, _CMOV_AS_J, _DBL_SETTERS, _FLOAT_SETTERS,
+    _JNP_MN, _JNS_MN, _JP_MN, _JS_MN, _NEEDS_PAREN, _NEG_JUMPS, _PARITY_JUMPS, _SIGN_JUMPS,
+    _SIGN_SETTERS, _TEST_MN, _UNORDERED_JUMPS, _paren, _reg_size, flag_cond,
+)
 
 __all__ = [
     'AInsn',

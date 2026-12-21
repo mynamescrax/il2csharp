@@ -7,8 +7,7 @@ import pytest
 from il2cpp.emitter import Emitter
 from il2cpp.csharp import strip_namespaces
 from test_member_recovery import fixture
-from test_review114_method_flags import method
-from test_review113_type_decls import I_INT, I_VOID, P, td_base
+from emitter_case import I_INT, I_VOID, P, method, td_base
 from tools.compile_corpus import compile_tree
 
 
@@ -42,7 +41,7 @@ def test_unavailable_bodies_compile(tmp_path, mode):
     e.emit_property(td, lines, '', ('Item', 4, 5))
     e.emit_property(td, lines, '', ('Count', 8, -1))
     action = len(e.il.types)
-    e.il.types = list(e.il.types) + [('action', 0)]
+    e.il.types.append(('action', 0))
     type_name = e.il.type_name
     e.il.type_name = lambda t: 'System.Action' if t == ('action', 0) else type_name(t)
     e.emit_event(td, lines, '', ('Changed', action, 6, 7, -1))

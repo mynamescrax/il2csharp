@@ -2,10 +2,13 @@
 from il2cpp.binary import PE
 from il2cpp.metadata import source_params
 from il2cpp.names import safe_ident
-from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.runtime.meta import IMM_OPS
 from il2cpp.text import reg_name
 from il2cpp.x64 import ARG_REGS, VOLATILE, _reg_size
+
+if HAVE_ICED:
+    from il2cpp.prelude import FlowControl, IReg, MemorySizeExt, Mnemonic, OpKind
 
 
 def entry_ref_args(lift, method, insns):

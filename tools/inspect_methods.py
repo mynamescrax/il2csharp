@@ -24,8 +24,7 @@ def main():
     if args.save:
         check_destinations([args.metadata, args.binary], [args.save])
     il = load(args.source, args.metadata, args.binary)
-    from il2cpp import Lifter
-    from il2cpp import Decompiler
+    from il2cpp import Decompiler, Lifter
 
     dec = Decompiler(Lifter(il))
     results = []

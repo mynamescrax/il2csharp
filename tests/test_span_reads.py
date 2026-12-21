@@ -3,9 +3,10 @@ from copy import copy
 
 import pytest
 
+from dotnet_case import execute
 from il2cpp import FieldDef
 from synth_x64 import Asm
-from test_computed_values import native, execute
+from test_computed_values import native
 
 
 def span_type(lift, change='', *, element=3, writable=False):

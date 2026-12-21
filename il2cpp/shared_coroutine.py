@@ -1,10 +1,15 @@
 """Equivalent public coroutine entry after proving the native wrapper's forwarding ABI."""
+import re
+
 from il2cpp.binary import PE
 from il2cpp.expr import _recv_fold
 from il2cpp.sret_copy import _own_field
-from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.text import reg_name, sdisp
 from il2cpp.x64 import VOLATILE, _reg_size
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, FlowControl, IReg, MemorySizeExt, Mnemonic, OpKind
 
 _OWNER = 'UnityEngine.MonoBehaviour'
 _CHECK = _OWNER + '::IsObjectMonoBehaviour_Injected(System.IntPtr)'

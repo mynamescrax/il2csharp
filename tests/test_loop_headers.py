@@ -1,13 +1,8 @@
 """Structured-loop regressions: header replay and legal shared tails."""
-import sys
-from pathlib import Path
-
 from iced_x86 import Decoder
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_native_values import lifter
-
 from il2cpp import Block, Decompiler
+from test_native_values import lifter
 
 
 def _insn(ip):

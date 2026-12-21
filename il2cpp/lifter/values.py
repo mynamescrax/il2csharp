@@ -1,10 +1,22 @@
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+from typing import Optional
+
+from il2cpp.prelude import HAVE_ICED, IncompleteLift
 from il2cpp.lifter.integer import _INT_SIZE, _LONG_TY, return_lane
 from il2cpp.metadata import parameter_modifier
 from il2cpp.csharp import declares_member_name
-from il2cpp.expr import Expr, _BARE_HINT_RX, _BARE_TOKEN_RX, _INT_TY, _byref_arg_render, _is_unresolved_gp, _mentions, _merge_arr_proof, _recv_fold, same_value
+from il2cpp.expr import (
+    Expr, _BARE_HINT_RX, _BARE_TOKEN_RX, _INT_TY, _byref_arg_render, _is_unresolved_gp, _mentions,
+    _merge_arr_proof, _recv_fold, same_value,
+)
 from il2cpp.text import bit_condition, _int_lit, disp_add, mask_literals, reg_name, strip_outer
-from il2cpp.x64 import ARG_XMM, KLASS_ELEMENT_CLASS, KLASS_INITIALIZED, KLASS_STATIC_FIELDS, KLASS_VTABLE, _reg_size
+from il2cpp.x64 import (
+    ARG_XMM, KLASS_ELEMENT_CLASS, KLASS_INITIALIZED, KLASS_STATIC_FIELDS, KLASS_VTABLE, _reg_size,
+)
+
+if HAVE_ICED:
+    from il2cpp.prelude import MemorySizeExt, Mnemonic
+
 
 class _ValuesMixin:
     def _stack_argument(self, slot, tail):
@@ -202,24 +214,12 @@ class _ValuesMixin:
                 if predicate := bit_condition(at):
                     args[ai] = '(%s)' % predicate
                     continue
-                # fix 48 (todo lead #3): a Boolean parameter fed the
-                # raw int literal the lifter renders for xor edx,edx /
-                # mov edx,1 -- the machine passed false/true
+                # A Boolean parameter gives zero and one their literal spellings.
                 if at in ('0', '1'):
                     args[ai] = 'true' if at == '1' else 'false'
                     continue
-            # fix 85: an enum-typed parameter fed a raw integer literal
-            # names the member -- the SAME metadata proof the store path
-            # (`_fimm`) and the jcc compare path (decompiler.py) have
-            # used since batch 39, which the argument path never
-            # applied. `new FileStream(text2, 3)` is really
-            # `new FileStream(text2, FileMode.Open)`, and the bare 3 is
-            # a magic number the reader cannot resolve. Declines unless
-            # a constant matches EXACTLY, so a [Flags] combination with
-            # no single named member keeps its integer instead of
-            # inventing a name. Byref params are excluded exactly as the
-            # bool fold above excludes them: their argument renders an
-            # address, not a value.
+            # Use an enum name only for an exact constant match on a by-value parameter. A combination
+            # of flags may lack a named value.
             if (bits >> 16) & 0xFF in (0x11, 0x12, 0x15) \
                     and not ((bits >> 29) & 1):
                 ev = _int_lit(at)
@@ -287,13 +287,8 @@ class _ValuesMixin:
                         if nm.startswith('s_'):
                             self.slot_types.setdefault(nm, pt)
                             self._type_hints.setdefault(nm, pt)
-                # fix 54: now that the declared parameter is in hand,
-                # spell the `&` the way C# would. The old render came
-                # from decompiler.py's `_ADDR_LOCAL_RX`, whose lookbehind
-                # is `(?<=[(,])` while args join with ', ' -- so only the
-                # argument right after `(` could ever become `ref`, and
-                # all 21,955 such renders in b47_out1 were 'argument 0'
-                # regardless of the signature.
+                # Use the declared parameter to distinguish a byref argument from a private struct
+                # copy.
                 rep = _byref_arg_render(
                     at, bool(((bits >> 29) & 1) or (bits >> 16) & 0xFF == 0x10),
                     self._byval_struct(pt), trust, modifier=modifier or 'ref ')
@@ -673,10 +668,7 @@ class _ValuesMixin:
     def _field_expr(self, base: Expr, disp: int, size: int, elem_fold=False) -> Expr:
         _ifm = getattr(base, '_ifm', None)
         if _ifm is not None and len(_ifm) == 4 and disp in (0, 8) and size == 8:
-            # fix 139: VirtualInvokeData.{methodPtr, method} of a resolved
-            # interface slot; `_call` renders `call reg` through the first,
-            # the second is the hidden MethodInfo the arity trim drops.
-            # Neither may bind a temp when it rides an argument register.
+            # Keep both pointers of a resolved VirtualInvokeData attached to the same interface entry.
             pe = Expr('*(%s %s)' % (base.text, disp_add(disp)), None, 'ptr')
             pe._ifm = _ifm + ('methodPtr' if disp == 0 else 'method',)
             pe._no_bind = True
@@ -757,16 +749,11 @@ class _ValuesMixin:
             nm = None
             fty = None
             if td_idx is not None:
-                # fix 72: static_off_path resolves an inner component
-                # through the owning static field's own value type
-                # (unboxed blob storage) where the raw base-offset map
-                # missed -- zeroVector.z, upVector.y, matrix elements.
+                # A static offset can point inside an unboxed struct.
                 ent = self.il.static_off_path(td_idx, disp,
                                                 base.ty)
                 if ent is not None:
-                    # fix 74: the second element is the field's
-                    # Il2CppType tuple itself (a substituted
-                    # genericinst field has no field-table index)
+                    # A substituted generic field can have a type tuple without a field-table index.
                     nm, fty = ent
             if nm:
                 fte = self.il._type_enum(fty)
@@ -830,19 +817,9 @@ class _ValuesMixin:
                 return Expr('%s.Length' % _recv_fold(text), _INT_TY, 'int')
             if 0x14 <= disp < 0x100000 and not disp % 2 and size == 2:
                 return Expr('%s[%d]' % (_recv_fold(text), (disp - 0x14) // 2), (0, 3 << 16), 'int')
-        # instance fields by type offsets (whole inheritance chain).
-        # A PTR/BYREF base (a typed native pointer -- `SimulationMessage*
-        # obj10` off Allocate's typed return; ground truth BabyDoll.
-        # Rpc_ChangeHittableHealth 0x18060A690) resolves members through
-        # its POINTEE. Unwrap HERE, at the member-resolution site, not in
-        # _td_of (which feeds receiver folding and vtable dispatch, where
-        # a pointer must not silently act as its pointee). An unmanaged T*
-        # to a value type targets UNBOXED data (Allocate allocates
-        # capacity + sizeof(T): the struct sits at raw 0, payload after),
-        # so it shares the local-slot boxed-offset convention (disp+0x10);
-        # a T* to a class targets the object and uses raw disp. Pointer
-        # members render `->`; offsets past the struct (variable-length
-        # payload) miss the chain and keep the honest raw deref.
+        # Unwrap a native pointer only for member lookup. Struct offsets include a boxed header, while
+        # an unmanaged pointer addresses the unboxed value. Keep the original pointer for virtual
+        # dispatch.
         _ptr_base = ty is not None and self.il._type_enum(ty) in (0x0f, 0x10)
         td_idx = None
         if _ptr_base:
@@ -1142,7 +1119,7 @@ class _ValuesMixin:
         return None
 
     def _type_param_owners(self, ty, out, depth=0):
-        """Fix 133b: collect the generic-container owner of every VAR in
+        """Collect the generic-container owner of every VAR in
         `ty` into `out`; False when an MVAR occurs or a shape is
         unreadable (the caller then declines)."""
         if depth > 8 or ty is None or not isinstance(ty, tuple) or len(ty) != 2:
@@ -1168,7 +1145,7 @@ class _ValuesMixin:
         return True
 
     def _recv_member_ty(self, td_idx, recv_ty, fty):
-        """Fix 133b: a member's field type as seen through its receiver.
+        """A member's field type as seen through its receiver.
 
         Closed field types pass through. An open one (`T[]`) is kept
         only when all its parameters belong to the receiver typedef's
@@ -1201,7 +1178,7 @@ class _ValuesMixin:
             return None
 
     def _is_ref_elem(self, ty):
-        """Fix 133b: a non-byref reference type (class, string, object,
+        """A non-byref reference type (class, string, object,
         array, class GENERICINST) -- covariant into `object[]`."""
         if ty is None or (ty[1] >> 29) & 1:
             return False
@@ -1213,7 +1190,7 @@ class _ValuesMixin:
         return False
 
     def _closed_szarray_row(self, elem):
-        """Fix 133b: the binary's non-byref SZARRAY row whose element is
+        """The binary's non-byref SZARRAY row whose element is
         structurally `elem` (closed), else None. Index built once."""
         if elem is None:
             return None
@@ -1367,13 +1344,11 @@ class _ValuesMixin:
         return actual
 
     def _byval_struct(self, ty):
-        """fix 54: True when `ty` is a non-byref VALUETYPE -- including a
-        GENERICINST whose open type is a struct (ReadOnlySpan<char>,
-        Nullable<T>, the 616+595 -site shapes in the b48 census). The
-        0x15 unwrap mirrors `_td_of` exactly. A generic CLASS
-        instantiation (List<int>) is a reference passed in the register
-        directly and is deliberately excluded: a `&` at such a slot
-        means the mapping is wrong, not that the struct is big."""
+        """Identify a by-value struct, including a generic instance with a value-type definition.
+
+        A generic class travels as an object reference. An address at that slot cannot establish a
+        by-value struct argument.
+        """
         if ty is None:
             return False
         bits = ty[1]

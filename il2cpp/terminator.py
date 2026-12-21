@@ -1,31 +1,12 @@
-"""First-terminator proof for a native routine: does it come back? (fix 143)
+"""Scan forward to the first return or trap in a candidate exception helper.
 
-An il2cpp throw helper is noreturn by construction: its call site is
-followed by int3 padding, and the helper itself ends in one. Deciding
-"this routine returns" from a fixed-size window gives the wrong answer for
-a routine whose first `ret` lies past the window -- the old screen read 256
-bytes / 64 instructions, so a routine with its `ret` at instruction 87 was
-published as a throw helper and every call to it rendered as a throw. The
-verdict here is a property of the routine, not of the window: decode
-forward to the first of
-
-    ret          the routine returns            -> RET
-    int3 / ud2   a trap, noreturn               -> TRAP
-    undecodable  the bytes are not code         -> INVALID  (unknown)
-    caps         512 instructions / 8192 bytes  -> CAP      (unknown)
-
-and only `RET` is evidence against a throw helper. INVALID, CAP and
-UNREADABLE never change output: the caller keeps today's accept. A
-conditional or unconditional jump does not end the scan; it is the same
-linear walk the old screen did, extended, so a verdict can only move from
-"accepted" to "returns" where a `ret` is actually reached.
-
-Census on the fixture (69 candidate targets, `work/overnight/
-probe_noreturn.py`): 19 RET, 49 TRAP, and one target the old window gave up
-on -- 0x18205f580, 87 instructions with a loop, `ret` at instruction 87 --
-now RET.
+A return disqualifies the helper. INT3 and UD2 stop the linear scan. An invalid instruction, an
+unreadable address or a scan limit leaves the outcome unknown. Jumps do not terminate this scan.
 """
-from il2cpp.prelude import *  # noqa: F401,F403
+from il2cpp.prelude import HAVE_ICED
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, DecoderOptions, Mnemonic
 
 MAX_INSNS = 512
 MAX_BYTES = 8192

@@ -16,7 +16,8 @@ from pathlib import Path
 import re
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from il2cpp import _mentions
 from il2cpp.text import mask_literals
 

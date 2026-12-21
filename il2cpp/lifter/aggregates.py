@@ -1,5 +1,8 @@
 """Byte-range provenance for stack copies of metadata-proven value types."""
-from il2cpp.prelude import *  # noqa: F401,F403
+import re
+import struct
+
+from il2cpp.prelude import HAVE_ICED
 from il2cpp.csharp import FA_INITONLY
 from il2cpp.expr import Expr, _recv_fold, acc_get
 from il2cpp.text import sdisp, reg_name, _int_lit
@@ -8,6 +11,7 @@ from il2cpp.metadata import parameter_modifier, source_params
 from il2cpp.runtime.meta import IMM_OPS
 
 if HAVE_ICED:
+    from il2cpp.prelude import IReg, MemorySizeExt, Mnemonic, OpKind
     from iced_x86 import RegisterExt
     _VECTOR_MOVES = (Mnemonic.MOVAPS, Mnemonic.MOVUPS, Mnemonic.MOVAPD,
                      Mnemonic.MOVUPD, Mnemonic.MOVDQU, Mnemonic.MOVDQA)

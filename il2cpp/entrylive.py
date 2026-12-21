@@ -1,38 +1,19 @@
-"""Fix 132: entry-live argument registers of an unresolved native callee.
+"""Find Win64 argument registers read before their first write at an unresolved call target.
 
-A plain `sub_VA` call has no metadata signature, so the lifter used to
-print the four Win64 integer argument registers (RCX, RDX, R8, R9) as
-they stood at the call -- whatever they held, including clobber
-placeholders nothing defines -- and dropped every XMM argument once four
-GPR texts were present. A float helper such as `atan2f` therefore read
-`sub_1804d05a8(v, obj2, obj3, obj4)` instead of its two XMM operands.
-
-The callee's own code is the proof. Walking every path from its entry, a
-Win64 argument position `i` is live when RCX/RDX/R8/R9 (`g`) or
-XMM0-XMM3 (`x`) of that position is read before it is written. The walk
-is conservative everywhere it cannot see:
-
-* a direct call or out-of-extent jump reads whatever arg registers the
-  target reads (recursively, memoized, depth-bounded); an unprovable
-  target reads every register still holding its entry value;
-* an indirect call/jump reads every register still holding its entry
-  value;
-* only a WRITE access defines a register (iced's READ_WRITE merges such
-  as `movss xmm0,xmm1` count as reads), and an 8/16-bit GPR write never
-  does;
-* the stack pointer is tracked; a read of the caller's stack-argument
-  area (entry offset >= 0x28) -- or any stack-pointer arithmetic the
-  walk cannot follow, falling off the function extent, or a tail jump
-  into an unprovable target -- declines the whole proof (None), since
-  a fifth-or-later argument makes every register position real.
-
-The result is a tuple of four entries, each '' (dead), 'g' or 'x'
-(read), or 'gx' (both read: not a plain Win64 signature; callers
-decline). None = no proof; the caller keeps today's spelling.
+Walk all paths. Partial writes and read-modify-write operations depend on the incoming value.
+Direct calls inherit the target’s register usage when known. Unknown calls conservatively consume
+all surviving input registers. Decline when stack arguments, stack movement or control flow are
+uncertain.
+Each of four positions is empty, g for a general register, x for a floating-point register, or gx
+for an ambiguous pair. None means that the analysis could not establish the argument layout.
 """
 from bisect import bisect_left
 from functools import lru_cache
-from il2cpp.prelude import *  # noqa: F401,F403
+
+from il2cpp.prelude import HAVE_ICED
+
+if HAVE_ICED:
+    from il2cpp.prelude import Decoder, DecoderOptions, FlowControl, IReg, Mnemonic, OpKind
 
 try:
     from iced_x86 import InstructionInfoFactory, OpAccess, RegisterExt, Code
@@ -421,7 +402,7 @@ def _xnum(r):
 
 
 def xmm0_result_width(binary, ip, window=24):
-    """Fix 132b: 4 (float) / 8 (double) when the code right after a call
+    """4 (float) / 8 (double) when the code right after a call
     at `ip` reads the call's XMM0 result without reading the call's
     RAX value; None otherwise. XMM0 is volatile, so a read of it right after a
     call only means the call's result.

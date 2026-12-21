@@ -104,8 +104,8 @@ def main():
     ap.add_argument("--binary", required=True)
     ap.add_argument("--sweep-report", required=True)
     ap.add_argument("--parse-report", required=True)
-    ap.add_argument("--focus-indices", default=None,
-                    help="comma-separated MethodDef rows; preserves existing focus rows when replacing")
+    ap.add_argument("--focus-indices",
+                    help="comma-separated MethodDef rows; defaults to an even sample or the existing focus rows on replacement")
     ap.add_argument("--count", type=int, default=64)
     ap.add_argument("--output", help=f"hash-only default: {DEFAULT_OUTPUT}")
     ap.add_argument("--description", default="Focused native regressions plus a deterministic corpus spread; not a semantic oracle.")
@@ -137,8 +137,7 @@ def main():
         if sha256(getattr(args, kind)) != sweep[kind + "_sha256"]:
             raise SystemExit(f"Fixture changed after the sweep: {kind}")
     il = load(args.source, args.metadata, args.binary)
-    from il2cpp import Lifter
-    from il2cpp import Decompiler
+    from il2cpp import Decompiler, Lifter
 
     if args.focus_indices is not None:
         focus = [int(x) for x in args.focus_indices.split(",") if x.strip()]
@@ -147,7 +146,7 @@ def main():
             raise SystemExit("Different fixture: provide --focus-indices explicitly (empty string for spread only).")
         focus = previous.get("focus_indices", [])
     else:
-        focus = [1354, 2157, 2158]  # the supplied Windows fixture's native float-tail checks
+        focus = []
     indices = select_indices(il.meta.methods, args.count, focus)
     manifest, hashes = require_coverage(args.sweep_report, sweep, indices)
     check_destinations([manifest], [target], replace=args.replace)

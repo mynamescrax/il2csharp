@@ -1,12 +1,17 @@
 import operator
+import re
+from typing import List
 
-from il2cpp.prelude import *  # noqa: F401,F403
-from il2cpp.cfg import LBL, _ends_flow, _ITF_CALL_RX, _ITF_SLOT_RX, _ITF_TYPEOF_RX, _LOOP_HDR_RX, _can_fall, _construct_arms, _falls_to, _header_idx, _hoist_point, _match_brace, _split_args
+from il2cpp.cfg import (
+    LBL, _ends_flow, _ITF_CALL_RX, _ITF_SLOT_RX, _ITF_TYPEOF_RX, _LOOP_HDR_RX, _can_fall,
+    _construct_arms, _falls_to, _header_idx, _hoist_point, _match_brace, _split_args,
+)
 from il2cpp.expr import _recv_fold, _recv_shaped
 from il2cpp.metadata import source_params
 from il2cpp.runtime.meta import meta_lit_repr
 from il2cpp.names import safe_ident
 from il2cpp.text import _outer_parens, mask_literals, sub_code
+
 
 class _FlowMixin:
     _GOTO_RX = re.compile(r'^goto (L_[0-9a-fA-F]+);$')
@@ -107,18 +112,9 @@ class _FlowMixin:
         return lines
 
     def _elseif_flatten(self, lines: List[str]) -> List[str]:
-        """Flatten a right-nested if/else compare chain into a flat
-        else-if chain (todo lead 2). See this patch's module docstring
-        for the two cases and why each is a pure boolean identity --
-        no data-flow or CFG reasoning needed, unlike lead 1a's hoist/
-        duplicate work on the same source shape."""
+        """Flatten nested comparison chains without changing the order of the tests."""
         def wholly_empty(lo, hi):
-            """No non-blank line at all in lines[lo:hi] -- the
-            shape _render's own empty-if/else collapse expects to
-            see and handle on its own; declined here rather than
-            risk placing our merged 'else if (...)' where that
-            logic's exact-text 'else' lookahead doesn't recognize
-            it (see this patch's module docstring)."""
+            """Leave empty arms for the renderer, which expects a separate else token."""
             return all(not lines[x].strip() for x in range(lo, hi))
 
         def lone_if(lo, hi):
@@ -213,11 +209,7 @@ class _FlowMixin:
             k += 1
         return out
 
-    # fix 72e: the case-body emitter for _switch_synth -- verbatim
-    # arm body one indent level deeper, a synthetic break unless the
-    # body's last statement is itself a flow transfer (an EMPTY body
-    # gets one: an empty case block falls through, the if-chain's
-    # empty arm did not).
+    # A switch case needs a break even for an empty arm unless control already transfers.
     _SWITCH_FLOW_RX = re.compile(r'^(?:return\b|throw\b|goto\b|break;|continue;)')
 
     def _emit_case_body(self, out, lines, lo, hi, indent):
@@ -585,26 +577,11 @@ class _FlowMixin:
         return None
 
     def _name_interface_dispatch(self, lines: List[str]) -> List[str]:
-        """todo lead #3: name an interface-dispatch call il2cpp made
-        through its runtime interfaceOffsets search (typeof(IFace) +
-        a linear scan of klass->interfaceOffsets[] for a matching
-        interfaceType, landing on the absolute class-vtable slot
-        where that interface's OWN method block begins). Ground
-        truth: GameManager.CheckAllReady VA 0x1806DF770 -- three
-        back-to-back searches for IEnumerable<PlayerRef>/IEnumerator/
-        IEnumerator<PlayerRef> resolve to GetEnumerator/MoveNext/
-        get_Current exactly (Il2Cpp.interface_method_by_offset's
-        docstring has the offset-arithmetic proof).
+        """Resolve an interface call through the receiver’s interface-offset lookup.
 
-        Purely textual, no CFG reasoning: given a call site, walk
-        backward for the nearest same-token slot-address assignment,
-        then further back for the nearest typeof() decl actually
-        referenced inside that span (so an unrelated typeof several
-        statements earlier can't be picked up by accident). Declines
-        silently -- leaving the honest /*indirect*/ marker -- whenever
-        any link in the chain doesn't hold, or the receiver doesn't
-        fold cleanly; a wrong name is worse than an honest unknown
-        (CLAUDE.md's sub_x/*shared body*/ precedent)."""
+        Follow the slot assignment back to a referenced typeof declaration. Keep the indirect call
+        if the receiver, slot, or interface cannot be established.
+        """
         il = self.L.il
         meta = il.meta
         out = list(lines)
@@ -632,9 +609,7 @@ class _FlowMixin:
                     continue
                 tok, txt = tm.groups()
                 ref = re.compile(r'(?<![\w.])%s(?![\w])' % re.escape(tok))
-                # the typeof token is usually referenced at the call
-                # itself (mi 25368: obj17 appears only at the call),
-                # so search through the call line, not just the slot.
+                # The call itself may be the only use of the typeof token.
                 if any(ref.search(out[k2]) for k2 in range(j + 1, i + 1)):
                     iface_text = txt
                 break
@@ -828,28 +803,11 @@ class _FlowMixin:
             return False
 
     def _null_zero_rewrite(self, lines, m=None):
-        """`X == 0` -> `X == null` for proven reference locals (interface-zero).
+        """Rewrite comparisons with zero after local reference types are known.
 
-        Lift-time root (mi 5694 `AppendFormatHelper`): `GetFormat` returns
-        through an indirect `call rax`, so its result temp is untyped with
-        int kind; the TEST parks a `'null'` rhs that analyze's kind gate
-        re-picks as `'0'` (a None type passes the string-only exemption).
-        By render time the temp carries an interface-typed declaration,
-        and `Iface == 0` never compiles -- the native was a null test.
-
-        Runs outermost, after the last rename: needs final identifiers
-        and final declaration spellings. Fires only when X has exactly
-        one declaration spelling (decls, foreach/catch binders and exact
-        method-param types all count; clashes decline), that spelling
-        resolves to a non-valuetype non-enum non-Object type, no
-        `&X`/`ref`/`out`/`in` escape exists, and no store to X carries a
-        provably-primitive value (nonzero numerics, `true`/`false`,
-        string/char literals, primitive-declared single-identifier RHS;
-        lone-`0`, `null` and `default` stores are null-shaped and fine,
-        as are unresolvable RHSs). Yoda and `!=` shapes fold in place;
-        literals/comments never match (mask-then-splice). Primitives,
-        `object`, valuetypes, enums, unresolvable spellings, member
-        bases (`a.X`, `X.Y`) and keyword operands keep today's spelling.
+        Require one unambiguous declaration, no address or byref escape and no conflicting
+        primitive store. Exclude value types, enums, object, member expressions and keywords. The
+        test may have zero on either side.
         """
         try:
             L = getattr(self, 'L', None)
@@ -1266,26 +1224,17 @@ class _FlowMixin:
                     arms_c = _construct_arms(lines, arm)
                     region_start = _header_idx(lines, arms_c[0][0]) \
                         if arms_c else -1
-                    # fix 51c: the classic path needs the funnel
-                    # just as much as the LCA path (the pass
-                    # shipped without classify_into2's
-                    # arm_fallthread and a 51-hoist once
-                    # unblocked a leaky classic cascade)
+                    # Check all fall-through paths even when the label’s own arm supplies a hoist
+                    # point.
                     if region_start >= 0 and not self._funnel_ok(
                             lines, stack, li, ac, region_start, H,
                             into, lstack):
-                        # falls_to already proved every into-goto
-                        # reaches H cleanly -- only funnel_ok (a
-                        # HOISTING-specific concern about OTHER,
-                        # non-participant paths leaking into a
-                        # MOVED tail) rejected the move; duplication
-                        # never touches those paths (todo lead 1a)
+                        # Each jump reaches H cleanly. Duplication leaves the other paths untouched.
                         dup_ok = True
                         region_start = -1
                 else:
-                    # fix 51: the classic point (from the label's own
-                    # arm) is unreachable from some into-goto -- try
-                    # the LCA of every participant stack instead
+                    # Try the common ancestor if an incoming jump cannot reach the end of the label’s
+                    # arm.
                     H, region_start = self._lca_hoist_plan(lines, stack,
                                                            li, lstack,
                                                            into)
@@ -1294,21 +1243,8 @@ class _FlowMixin:
                             lines, stack, li, lstack, into,
                             until_funnel=True)[0] >= 0
                 if H < 0 or region_start < 0:
-                    # NEW (todo lead 1a): no sound hoist point --
-                    # duplicate the tail into each into-goto site
-                    # instead of moving it once. `dup_ok` is only
-                    # ever set once _falls_to (classic) or
-                    # _lca_hoist_plan's own structural+falls_to
-                    # checks (LCA) already proved the goto's own
-                    # unwind is clean -- the SAME li+1..ac tail
-                    # hoisting would have used, at the goto's own
-                    # position, is always behaviorally identical to
-                    # what the goto already does (nothing else
-                    # jumps INTO a goto's own spot); the nested-
-                    # label guard above already covers this exact
-                    # li+1..ac range. Ground-truthed against
-                    # InventoryManager.PickupNewObj, VA
-                    # 0x1807018d0 (work/probe_b42_hoist.py).
+                    # Copy the tail at the jump sites only after proving each jump can leave its scope
+                    # cleanly.
                     if dup_ok:
                         for k in range(li + 1, ac):
                             if 'goto ' not in lines[k]:
@@ -1327,43 +1263,14 @@ class _FlowMixin:
                                 break
                         dtail = [lines[k] for k in range(li + 1, ac)
                                  if lines[k].strip()]
-                        # hardening (still fix 56): a tail containing
-                        # its OWN try/finally/catch (e.g. a
-                        # Monitor.Enter guard region) must not be
-                        # duplicated -- a second occurrence of the
-                        # guard shape elsewhere in the method
-                        # corrupts an UNRELATED dead-arm collapse at
-                        # an entirely different position in the SAME
-                        # method (live, disasm-confirmed:
-                        # XmlDownloadManager's async MoveNext, VA
-                        # 0x18235e500 -- a valid `if/else if/else`
-                        # guard chain degenerated into a dangling
-                        # `else if` with no `if` once a second
-                        # Monitor.Enter region existed). Leave these
-                        # as an honest goto until that separate
-                        # interaction is root-caused.
+                        # Duplicating exception regions can invalidate the pairing of cleanup guards
+                        # and their handlers.
                         if any(ln.strip() in ('try', 'finally')
                                or ln.strip().startswith('catch')
                                for ln in dtail):
                             continue
-                        # fix 56 (todo lead 1a-a): every copy is the
-                        # SAME text, so a tail-local decl (`obj4 = ...`)
-                        # re-declares the identical token in each copy
-                        # -- legal C# (each copy sits in its own block
-                        # scope) but it breaks every later single-
-                        # assignment-only pass (_value_cse: `assigns[tok] != 1` now sees 2+
-                        # and drops the token from folding ENTIRELY,
-                        # not partially) -- root cause of the 108->324
-                        # InventoryManager.AssignTemplates balloon that
-                        # motivated the old 24-line cap this replaces
-                        # (VA 0x1806faf40, work/probe_b48_relift.py).
-                        # Mint each copy its own fresh number for every
-                        # token declared ONLY inside the tail (one
-                        # never read outside [li+1, ac) pre-
-                        # duplication); a token also read outside the
-                        # tail (an outer singleton fetch the tail
-                        # merely reads) names one shared value and
-                        # stays untouched.
+                        # Give each copy fresh names for tail-private locals so later passes still see
+                        # one definition. Keep any local used outside the tail shared.
                         outside, inside, maxnum = set(), {}, {}
                         comment = False
                         for oi, ln in enumerate(lines):
@@ -1446,10 +1353,7 @@ class _FlowMixin:
                         changed = True
                         break
                     continue
-                # fix 51a: a goto inside the tail must not target a
-                # label that stays inside the hoisted-over region --
-                # the moved goto would jump backward into a block (a
-                # newly minted into-block goto)
+                # Moving a jump away from a label inside the region would create another inward jump.
                 tailgoto_bad = False
                 for k in range(li + 1, ac):
                     if 'goto ' not in lines[k]:
@@ -1499,22 +1403,13 @@ class _FlowMixin:
 
     def _funnel_ok(self, lines, stack, li, ac, region_start, H, into,
                    lstack):
-        """Fix 51 funnel (v4, the spine model): after hoisting the tail
-        (li, ac) to H, every path that falls out of the hoisted-over
-        region must already have executed the tail -- passed the label
-        or one of the dropped gotos. The participants are the last
-        statement of their chains at every level (_falls_to and the
-        label-side checks guarantee it), so inside a participant arm
-        everything before the carrying LINK construct funnels into it.
-        Only the link's own arms can leak: a non-participant link arm
-        that can fall exits the region without the tail; a no-else or
-        loop/switch/SEH link bypasses or exits past a participant it
-        holds. Arms inside the tail move with it."""
+        """Check that every path falling through the region already executes the tail.
+
+        The label and incoming jumps must finish their respective arms. An unrelated arm that
+        falls through, or a construct that can bypass its participating arm, prevents hoisting.
+        """
         parts = [li] + list(into)
-        # fix 51f: a single `return;` hoisted to the end of the
-        # statement list is sound for every path -- falling out of the
-        # region and executing it is identical to the implicit
-        # fall-off-the-end those paths had before
+        # A final return in a void method has the same effect as falling off the end.
         tail = [k for k in range(li + 1, ac) if lines[k].strip()]
         if len(tail) == 1 and lines[tail[0]].strip() == 'return;' \
                 and all(not lines[k].strip()
@@ -1567,16 +1462,12 @@ class _FlowMixin:
 
     def _lca_hoist_plan(self, lines, stack, li, lstack, into,
                         until_funnel=False):
-        """Fix 51: hoist point for the goto-convergence case the
-        classic point (the label's own arm) cannot serve -- the end of
-        the smallest construct containing the label AND every
-        into-goto, with the strict funnel validated. Returns
-        (H, region_start) or (-1, -1); region_start bounds the fix-51a
-        tail-goto guard. until_funnel=True (todo lead 1a) stops right
-        before the funnel_ok call and returns the structurally-clean,
-        falls_to-proven H anyway -- funnel_ok is a HOISTING-specific
-        check (do OTHER, non-participant paths leak into a MOVED
-        tail?) that the tail-duplication fallback doesn't need."""
+        """Find the smallest enclosing construct for the label and all incoming jumps.
+
+        Return the hoist point and the start of the affected region, or (-1, -1). With
+        until_funnel=True, check only whether each jump can reach the point cleanly. Duplicating a
+        tail leaves unrelated paths unchanged.
+        """
         n = len(lstack)
         ac = _match_brace(lines, lstack[-1])
         for lvl in range(n - 1, -1, -1):
@@ -1612,7 +1503,6 @@ class _FlowMixin:
                 return -1, -1
             if until_funnel:
                 return H, hdr_i
-            # fix 51c: region-wide funnel (v2)
             if not self._funnel_ok(lines, stack, li, ac, hdr_i, H,
                                     into, lstack):
                 return -1, -1

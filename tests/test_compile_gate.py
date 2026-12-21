@@ -5,9 +5,8 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-
-from compile_gate import iter_sources, run_gate
+from tools import compile_gate
+from tools.compile_gate import iter_sources, run_gate
 
 
 @pytest.mark.skipif(not shutil.which('dotnet'), reason='Roslyn required')
@@ -40,14 +39,12 @@ def test_run_gate_no_sources(tmp_path):
 
 def test_run_gate_no_compiler(tmp_path, monkeypatch):
     (tmp_path / "A.cs").write_text("class A{}", encoding="utf-8")
-    import compile_gate
     monkeypatch.setattr(compile_gate, "find_csc", lambda explicit=None: None)
     rep = run_gate(str(tmp_path))
     assert rep["tool_error"] == "no compiler found"
 
 
 def test_failed_compiler_cannot_be_a_clean_gate(tmp_path, monkeypatch):
-    import compile_gate
     (tmp_path / 'A.cs').write_text('class A {')
     assert run_gate(tmp_path, sys.executable)['tool_error']
     compiler = tmp_path / 'csc.dll'

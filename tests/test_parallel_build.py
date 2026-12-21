@@ -1,18 +1,4 @@
-"""`--workers`: the same tree from a process pool, and the combinations
-that must decline to run in one.
-
-An image owns its output directory, its `__SharedBodyStubs.cs` and its
-`.csproj`, and reads nothing another image wrote, so the emitted tree does
-not depend on the schedule. What does depend on the schedule is the
-*accounting*: the serial build prints one running `bodies` total, so each
-worker reports per-image deltas and the parent accumulates them in image
-order -- otherwise a parallel log would report a different total than the
-tree contains, which is exactly the kind of plausible-wrong-number this
-repo refuses to ship.
-
-The declines matter as much as the pool: `--max-methods` is a whole-build
-brake, and a per-worker cap would lift up to N times the bodies asked for.
-"""
+"""Worker selection and serial accounting for whole-build limits."""
 from types import SimpleNamespace as NS
 
 from il2cpp.cli import _auto_workers, _emit_assemblies, _worker_count
